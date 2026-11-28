@@ -18,24 +18,46 @@ const PROVIDERS = [
     id: 'codex',
     label: 'Codex',
     binaries: ['codex'],
-    defaultModel: 'gpt-5.4',
-    models: ['gpt-5.4', 'gpt-5.3-codex', 'o3', 'gpt-5.2'],
+    fallbackModels: [],
   },
   {
     id: 'claude',
     label: 'Claude Code',
     binaries: ['claude'],
-    defaultModel: 'sonnet',
-    models: ['sonnet', 'opus', 'haiku'],
+    fallbackModels: [
+      { id: 'sonnet', name: 'Sonnet', isDefault: true },
+      { id: 'opus', name: 'Opus' },
+      { id: 'haiku', name: 'Haiku' },
+    ],
   },
   {
     id: 'antigravity',
     label: 'Google Antigravity',
     binaries: ['antigravity', 'agy', 'gemini'],
-    defaultModel: 'gemini-2.5-pro',
-    models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3-pro'],
+    fallbackModels: [],
   },
 ]
+
+const FAKE_MODELS = {
+  codex: [
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', isDefault: true },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
+    { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' },
+  ],
+  claude: [
+    { id: 'sonnet', name: 'Sonnet 5.5', isDefault: true },
+    { id: 'opus', name: 'Opus 5.5' },
+    { id: 'haiku', name: 'Haiku 5.5' },
+  ],
+  antigravity: [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', isDefault: true },
+    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+    { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+  ],
+}
+
+const PROBE_TIMEOUT_MS = 8_000
+const MODEL_CACHE_TTL_MS = 5 * 60_000
 
 function buildEnv() {
   const cur = process.env.PATH || ''
@@ -66,21 +88,78 @@ function findBinary(names) {
   return ''
 }
 
-function detectProviders(fakeMode) {
-  return PROVIDERS.map((p) => {
-    const found = fakeMode ? p.binaries[0] : findBinary(p.binaries)
-    return {
-      id: p.id,
-      label: p.label,
-      installed: Boolean(found),
-      command: found || p.binaries[0],
-      defaultModel: p.defaultModel,
-      models: p.models,
+function isExecutable(filePath) {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function findManagedAntigravity() {
+  const home = os.homedir()
+  const platformArch = `${process.platform}-${process.arch}`
+  const base = path.join(home, '.t3', 'tools', 'antigravity-acp', platformArch)
+  const activeFile = path.join(base, 'active.json')
+  try {
+    const active = JSON.parse(fs.readFileSync(activeFile, 'utf8'))
+    if (!active || typeof active.releaseId !== 'string' || !active.releaseId.trim()) return null
+    const dir = path.join(base, 'versions', active.releaseId.trim())
+    const binName = process.platform === 'win32' ? 'agy_acp_server.exe' : 'agy_acp_server.par'
+    const harnessName = process.platform === 'win32' ? 'localharness_external.exe' : 'localharness_external'
+    const bin = path.join(dir, binName)
+    const harness = path.join(dir, harnessName)
+    if (!isExecutable(bin) || !isExecutable(harness)) return null
+    let profileDir = ''
+    const profilesRoot = path.join(home, '.t3', 'userdata', 'providers', 'antigravity')
+    if (fs.existsSync(profilesRoot)) {
+      const entries = fs.readdirSync(profilesRoot).filter((d) => !d.startsWith('.'))
+      if (entries[0]) profileDir = path.join(profilesRoot, entries[0])
     }
-  })
+    return { bin, harness, profileDir, acp: true }
+  } catch {
+    return null
+  }
+}
+
+function isAcpAntigravityBin(bin) {
+  const base = path.basename(bin).toLowerCase()
+  return (
+    base === 'antigravity' ||
+    base === 'agy' ||
+    base === 'agy.exe' ||
+    base === 'antigravity.exe' ||
+    base === 'agy_acp_server.par' ||
+    base === 'agy_acp_server.exe'
+  )
+}
+
+function resolveAntigravityRuntime(custom) {
+  if (custom && custom.trim()) {
+    const bin = findBinary([custom.trim()]) || custom.trim()
+    const base = path.basename(bin).toLowerCase()
+    if (base === 'agy_acp_server.par' || base === 'agy_acp_server.exe') {
+      const harness = path.join(path.dirname(bin), process.platform === 'win32' ? 'localharness_external.exe' : 'localharness_external')
+      return { bin, harness: isExecutable(harness) ? harness : '', profileDir: '', acp: true }
+    }
+    return { bin, harness: '', profileDir: '', acp: isAcpAntigravityBin(bin) }
+  }
+  const cli = findBinary(['antigravity', 'agy'])
+  if (cli) return { bin: cli, harness: '', profileDir: '', acp: true }
+  const managed = findManagedAntigravity()
+  if (managed) return managed
+  const gemini = findBinary(['gemini'])
+  if (gemini) return { bin: gemini, harness: '', profileDir: '', acp: false }
+  return null
 }
 
 function resolveCommand(providerId, custom) {
+  if (providerId === 'antigravity') {
+    const rt = resolveAntigravityRuntime(custom)
+    if (!rt) throw new Error('Google Antigravity CLI (antigravity, agy, or gemini) was not found. Install it or set a custom command in Connections.')
+    return rt.bin
+  }
   if (custom && custom.trim()) {
     const hit = findBinary([custom.trim()])
     return hit || custom.trim()
@@ -92,8 +171,409 @@ function resolveCommand(providerId, custom) {
   return hit
 }
 
+// ─── Dynamic model catalog parsing & discovery (modeled on T3 Code) ──────────
+
+function normalizeModelOptions(raw) {
+  const seen = new Set()
+  const out = []
+  for (const item of raw || []) {
+    const id = typeof item?.id === 'string' ? item.id.trim() : ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const name = typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : id
+    out.push({ id, name, ...(item.isDefault ? { isDefault: true } : {}) })
+  }
+  if (out.length && !out.some((m) => m.isDefault)) out[0].isDefault = true
+  return out
+}
+
+function parseCodexModelList(data) {
+  if (!Array.isArray(data)) return []
+  return normalizeModelOptions(
+    data
+      .filter((m) => m && typeof m.model === 'string' && !m.hidden)
+      .map((m) => ({
+        id: m.model,
+        name: m.displayName || m.model,
+        isDefault: Boolean(m.isDefault),
+      })),
+  )
+}
+
+function parseCodexModelsCache(rawJson) {
+  try {
+    const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson
+    const list = Array.isArray(parsed?.models) ? parsed.models : Array.isArray(parsed) ? parsed : []
+    const visible = list
+      .filter((m) => m && typeof m.slug === 'string' && m.visibility !== 'hide' && m.supported_in_api !== false)
+      .sort((a, b) => (Number(a.priority) || 999) - (Number(b.priority) || 999))
+    return normalizeModelOptions(
+      visible.map((m, idx) => ({
+        id: m.slug,
+        name: m.display_name || m.slug,
+        isDefault: idx === 0,
+      })),
+    )
+  } catch {
+    return []
+  }
+}
+
+function readCodexModelsCache(env) {
+  const codexHome = (env?.CODEX_HOME && env.CODEX_HOME.trim()) || path.join(os.homedir(), '.codex')
+  const cachePath = path.join(codexHome, 'models_cache.json')
+  try {
+    return parseCodexModelsCache(fs.readFileSync(cachePath, 'utf8'))
+  } catch {
+    return []
+  }
+}
+
+function parseClaudeInitModels(list) {
+  if (!Array.isArray(list)) return []
+  const filtered = list
+    .filter((m) => m && typeof m.value === 'string' && m.value.trim() && m.value.trim().toLowerCase() !== 'default')
+    .map((m) => ({
+      id: m.value.trim(),
+      name: (typeof m.displayName === 'string' && m.displayName.trim()) || m.value.trim(),
+      isDefault: m.value.trim() === 'sonnet',
+    }))
+  return normalizeModelOptions(filtered)
+}
+
+function parseAntigravitySessionModels(result) {
+  if (!result || typeof result !== 'object') return []
+  const config = Array.isArray(result.configOptions)
+    ? result.configOptions.find((o) => o && (o.id === 'model' || o.category === 'model'))
+    : undefined
+  const currentId = config?.type === 'select' ? config.currentValue : result.models?.currentModelId
+  let entries = []
+  if (config?.type === 'select' && Array.isArray(config.options)) {
+    entries = config.options.flatMap((entry) => (entry && 'value' in entry ? [entry] : Array.isArray(entry?.options) ? entry.options : []))
+  } else if (Array.isArray(result.models?.availableModels)) {
+    entries = result.models.availableModels.map((m) => ({ value: m.modelId, name: m.name }))
+  }
+  return normalizeModelOptions(
+    entries
+      .filter((e) => e && typeof e.value === 'string' && e.value.trim())
+      .map((e) => ({
+        id: e.value.trim(),
+        name: (typeof e.name === 'string' && e.name.trim()) || e.value.trim(),
+        isDefault: Boolean(currentId && e.value.trim() === currentId),
+      })),
+  )
+}
+
+function killQuietly(child) {
+  try {
+    child.kill('SIGTERM')
+  } catch {
+    /* already exited */
+  }
+}
+
+/** Queries live models from `codex app-server` via JSON-RPC `model/list`, falling back to `~/.codex/models_cache.json`. */
+function discoverCodexModels(bin, env) {
+  return new Promise((resolve) => {
+    const models = []
+    let settled = false
+    const done = (list) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killQuietly(child)
+      const normalized = parseCodexModelList(list)
+      resolve(normalized.length ? normalized : readCodexModelsCache(env))
+    }
+
+    let child
+    try {
+      child = spawn(bin, ['app-server'], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+    } catch {
+      resolve(readCodexModelsCache(env))
+      return
+    }
+
+    const timer = setTimeout(() => done(models), PROBE_TIMEOUT_MS)
+    let buf = ''
+    let nextId = 2
+    const pendingListIds = new Set()
+
+    const send = (obj) => {
+      try {
+        child.stdin.write(JSON.stringify(obj) + '\n')
+      } catch {
+        done(models)
+      }
+    }
+
+    const requestPage = (cursor) => {
+      const id = nextId++
+      pendingListIds.add(id)
+      send({ jsonrpc: '2.0', id, method: 'model/list', params: cursor ? { cursor } : {} })
+    }
+
+    child.stdout.on('data', (chunk) => {
+      buf += String(chunk)
+      let nl
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line.startsWith('{')) continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id === 1) {
+            if (msg.error) {
+              done([])
+              return
+            }
+            send({ jsonrpc: '2.0', method: 'initialized' })
+            requestPage(undefined)
+          } else if (pendingListIds.has(msg.id)) {
+            pendingListIds.delete(msg.id)
+            if (Array.isArray(msg.result?.data)) models.push(...msg.result.data)
+            if (msg.result?.nextCursor) requestPage(msg.result.nextCursor)
+            else done(models)
+          }
+        } catch {
+          /* ignore non-JSON line */
+        }
+      }
+    })
+    child.on('error', () => done(models))
+    child.on('close', () => done(models))
+
+    send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        clientInfo: { name: 'codeboard', title: 'Codeboard', version: '0.1.0' },
+        capabilities: { experimentalApi: true },
+      },
+    })
+  })
+}
+
+/** Queries live models from Claude Code's local stream-json `initialize` handshake (no API turn). */
+function discoverClaudeModels(bin, env) {
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (list) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killQuietly(child)
+      resolve(parseClaudeInitModels(list))
+    }
+
+    let child
+    try {
+      child = spawn(
+        bin,
+        ['--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose', '--permission-mode', 'default', '--setting-sources', 'user'],
+        { env, stdio: ['pipe', 'pipe', 'pipe'] },
+      )
+    } catch {
+      resolve([])
+      return
+    }
+
+    const timer = setTimeout(() => done([]), PROBE_TIMEOUT_MS)
+    let buf = ''
+
+    child.stdout.on('data', (chunk) => {
+      buf += String(chunk)
+      let nl
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line.startsWith('{')) continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.type === 'control_response' && msg.response?.request_id === 'init-1') {
+            done(msg.response?.response?.models || [])
+            return
+          }
+        } catch {
+          /* ignore non-JSON line */
+        }
+      }
+    })
+    child.on('error', () => done([]))
+    child.on('close', () => done([]))
+
+    try {
+      child.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'init-1', request: { subtype: 'initialize' } }) + '\n')
+    } catch {
+      done([])
+    }
+  })
+}
+
+function antigravitySpawnConfig(rt, env) {
+  const args = rt.harness ? (process.platform === 'linux' ? ['--uid='] : []) : ['acp']
+  const spawnEnv = {
+    ...env,
+    ...(rt.harness ? { ANTIGRAVITY_HARNESS_PATH: rt.harness } : {}),
+    ...(rt.profileDir && !env.GEMINI_CLI_HOME ? { GEMINI_CLI_HOME: rt.profileDir } : {}),
+  }
+  return { args, env: spawnEnv }
+}
+
+/** Queries live models from Antigravity ACP (`initialize` -> `authenticate` -> `session/new`). */
+function discoverAntigravityModels(rt, env) {
+  if (!rt?.acp) return Promise.resolve([])
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (list) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killQuietly(child)
+      resolve(list)
+    }
+
+    const cfg = antigravitySpawnConfig(rt, env)
+    let child
+    try {
+      child = spawn(rt.bin, cfg.args, { cwd: os.tmpdir(), env: cfg.env, stdio: ['pipe', 'pipe', 'pipe'] })
+    } catch {
+      resolve([])
+      return
+    }
+
+    const timer = setTimeout(() => done([]), PROBE_TIMEOUT_MS)
+    let buf = ''
+    const send = (obj) => {
+      try {
+        child.stdin.write(JSON.stringify(obj) + '\n')
+      } catch {
+        done([])
+      }
+    }
+
+    child.stdout.on('data', (chunk) => {
+      buf += String(chunk)
+      let nl
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line.startsWith('{')) continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id === 1) {
+            if (msg.error) {
+              done([])
+              return
+            }
+            send({ jsonrpc: '2.0', id: 2, method: 'authenticate', params: { methodId: 'oauth-personal' } })
+          } else if (msg.id === 2) {
+            // Even if auth reports already authenticated or errors, still attempt session/new only when ok.
+            if (msg.error) {
+              done([])
+              return
+            }
+            send({
+              jsonrpc: '2.0',
+              id: 3,
+              method: 'session/new',
+              params: { cwd: os.tmpdir(), mcpServers: [], _meta: { antigravity: { disabledTools: ['run_workflow'] } } },
+            })
+          } else if (msg.id === 3) {
+            done(msg.error ? [] : parseAntigravitySessionModels(msg.result))
+            return
+          }
+        } catch {
+          /* ignore non-JSON line */
+        }
+      }
+    })
+    child.on('error', () => done([]))
+    child.on('close', () => done([]))
+
+    send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: 1, clientInfo: { name: 'zed', version: '0.0.0' }, clientCapabilities: {} },
+    })
+  })
+}
+
+let cachedProviders = null
+let cachedProvidersAt = 0
+
+async function detectProviders(fakeMode, opts = {}) {
+  if (fakeMode) {
+    return PROVIDERS.map((p) => {
+      const modelOptions = FAKE_MODELS[p.id] || []
+      const def = modelOptions.find((m) => m.isDefault) || modelOptions[0]
+      return {
+        id: p.id,
+        label: p.label,
+        installed: true,
+        command: p.binaries[0],
+        defaultModel: def?.id || '',
+        models: modelOptions.map((m) => m.id),
+        modelOptions,
+        live: true,
+      }
+    })
+  }
+
+  if (!opts.refresh && cachedProviders && Date.now() - cachedProvidersAt < MODEL_CACHE_TTL_MS) {
+    return cachedProviders
+  }
+
+  const env = buildEnv()
+  const results = await Promise.all(
+    PROVIDERS.map(async (p) => {
+      if (p.id === 'antigravity') {
+        const rt = resolveAntigravityRuntime('')
+        const discovered = rt ? await discoverAntigravityModels(rt, env) : []
+        const modelOptions = discovered.length ? discovered : p.fallbackModels
+        const def = modelOptions.find((m) => m.isDefault) || modelOptions[0]
+        return {
+          id: p.id,
+          label: p.label,
+          installed: Boolean(rt),
+          command: rt?.bin || p.binaries[0],
+          defaultModel: def?.id || '',
+          models: modelOptions.map((m) => m.id),
+          modelOptions,
+          live: discovered.length > 0,
+        }
+      }
+      const found = findBinary(p.binaries)
+      let discovered = []
+      if (found && p.id === 'codex') discovered = await discoverCodexModels(found, env)
+      else if (found && p.id === 'claude') discovered = await discoverClaudeModels(found, env)
+      const modelOptions = discovered.length ? discovered : p.fallbackModels
+      const def = modelOptions.find((m) => m.isDefault) || modelOptions[0]
+      return {
+        id: p.id,
+        label: p.label,
+        installed: Boolean(found),
+        command: found || p.binaries[0],
+        defaultModel: def?.id || '',
+        models: modelOptions.map((m) => m.id),
+        modelOptions,
+        live: discovered.length > 0,
+      }
+    }),
+  )
+
+  cachedProviders = results
+  cachedProvidersAt = Date.now()
+  return results
+}
+
+// ─── Turn output parsers & runners ───────────────────────────────────────────
+
 function parseCodexOutput(stdout) {
   let sessionId = ''
+  let error = ''
   const messages = []
   for (const raw of stdout.split('\n')) {
     const line = raw.trim()
@@ -105,12 +585,19 @@ function parseCodexOutput(stdout) {
         if (ev.item.type === 'agent_message' && typeof ev.item.text === 'string') messages.push(ev.item.text)
         else if (typeof ev.item.text === 'string' && ev.item.role === 'assistant') messages.push(ev.item.text)
       }
+      if (ev.type === 'turn.failed') {
+        const msg = ev.error?.message || ev.message
+        if (typeof msg === 'string' && msg.trim()) error = msg.trim()
+      } else if (ev.type === 'error') {
+        const msg = ev.message || ev.error?.message
+        if (typeof msg === 'string' && msg.trim() && !error) error = msg.trim()
+      }
       if (typeof ev.result === 'string' && ev.result.trim()) messages.push(ev.result)
     } catch {
       /* ignore non-JSON line */
     }
   }
-  return { sessionId, text: messages.at(-1)?.trim() || stdout.trim() }
+  return { sessionId, text: messages.at(-1)?.trim() || (error ? '' : stdout.trim()), error }
 }
 
 function parseClaudeOutput(stdout) {
@@ -140,7 +627,147 @@ function parseGenericOutput(stdout) {
   return { sessionId: '', text: trimmed }
 }
 
+function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env }) {
+  return new Promise((resolve, reject) => {
+    const cfg = antigravitySpawnConfig(rt, env)
+    const child = spawn(rt.bin, cfg.args, { cwd, env: cfg.env, stdio: ['pipe', 'pipe', 'pipe'] })
+    children.add(child)
+
+    let settled = false
+    let buf = ''
+    let stderr = ''
+    let activeSessionId = sessionId || ''
+    let reply = ''
+    let nextId = 2
+    const inflight = new Map()
+
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      children.delete(child)
+      killQuietly(child)
+      if (err) reject(err)
+      else resolve(value)
+    }
+
+    const send = (obj) => {
+      try {
+        child.stdin.write(JSON.stringify(obj) + '\n')
+      } catch (e) {
+        finish(e)
+      }
+    }
+
+    const request = (method, params) =>
+      new Promise((res, rej) => {
+        const id = nextId++
+        inflight.set(id, { res, rej })
+        send({ jsonrpc: '2.0', id, method, params })
+      })
+
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+
+    child.stdout.on('data', (chunk) => {
+      buf += String(chunk)
+      let nl
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line.startsWith('{')) continue
+        let msg
+        try {
+          msg = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (msg.method === 'session/update') {
+          const u = msg.params?.update
+          if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
+            reply += u.content.text
+          }
+          continue
+        }
+        if (msg.method === 'session/request_permission' && msg.id !== undefined) {
+          const opts = Array.isArray(msg.params?.options) ? msg.params.options : []
+          const pick = opts.find((o) => o.kind === 'allow_always') || opts.find((o) => o.kind === 'allow_once') || opts[0]
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: pick ? { outcome: { outcome: 'selected', optionId: pick.optionId } } : { outcome: { outcome: 'cancelled' } },
+          })
+          continue
+        }
+        if (msg.id !== undefined && inflight.has(msg.id)) {
+          const { res, rej } = inflight.get(msg.id)
+          inflight.delete(msg.id)
+          if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)))
+          else res(msg.result)
+        }
+      }
+    })
+
+    child.on('error', (err) => finish(err))
+    child.on('close', (code) => {
+      if (!settled) {
+        const detail = stderr.trim().split('\n').slice(-4).join(' ')
+        finish(new Error(detail || `Google Antigravity exited with status ${code}`))
+      }
+    })
+
+    ;(async () => {
+      try {
+        await request('initialize', { protocolVersion: 1, clientInfo: { name: 'zed', version: '0.0.0' }, clientCapabilities: {} })
+        await request('authenticate', { methodId: 'oauth-personal' })
+        let setup
+        const sessionMeta = { antigravity: { disabledTools: ['run_workflow'] } }
+        if (activeSessionId) {
+          try {
+            setup = await request('session/resume', { sessionId: activeSessionId, cwd, mcpServers: [], _meta: sessionMeta })
+          } catch {
+            activeSessionId = ''
+          }
+        }
+        if (!activeSessionId) {
+          setup = await request('session/new', { cwd, mcpServers: [], _meta: sessionMeta })
+          activeSessionId = String(setup?.sessionId || '')
+        }
+        const wantedModel = model && model !== 'default' ? model : ''
+        if (wantedModel && activeSessionId) {
+          const hasConfigModel = Array.isArray(setup?.configOptions) && setup.configOptions.some((o) => o.id === 'model')
+          if (hasConfigModel) {
+            await request('session/set_config_option', { sessionId: activeSessionId, configId: 'model', value: wantedModel })
+          } else {
+            await request('session/set_model', { sessionId: activeSessionId, modelId: wantedModel })
+          }
+        }
+        await request('session/prompt', { sessionId: activeSessionId, prompt: [{ type: 'text', text: message }] })
+        finish(null, { sessionId: activeSessionId, text: reply.trim() })
+      } catch (err) {
+        finish(err)
+      }
+    })()
+  })
+}
+
 function runCli({ provider, model, command, message, cwd, planDir, sessionId, children }) {
+  const workdir = cwd && fs.existsSync(cwd) ? cwd : planDir && fs.existsSync(planDir) ? planDir : os.homedir()
+  const env = buildEnv()
+  const cleanModel = model && model.trim() && model.trim() !== 'default' ? model.trim() : ''
+
+  if (provider === 'antigravity') {
+    const rt = resolveAntigravityRuntime(command)
+    if (!rt) {
+      return Promise.reject(
+        new Error('Google Antigravity CLI (antigravity, agy, or gemini) was not found. Install it or set a custom command in Connections.'),
+      )
+    }
+    if (rt.acp) {
+      return runAntigravityAcp({ rt, model: cleanModel, message, cwd: workdir, sessionId, children, env })
+    }
+  }
+
   return new Promise((resolve, reject) => {
     let bin
     try {
@@ -149,21 +776,32 @@ function runCli({ provider, model, command, message, cwd, planDir, sessionId, ch
       reject(e)
       return
     }
-    const workdir = cwd && fs.existsSync(cwd) ? cwd : planDir && fs.existsSync(planDir) ? planDir : os.homedir()
-    const env = buildEnv()
     let args = []
     let useStdin = true
 
     if (provider === 'codex') {
       if (sessionId) {
-        args = ['exec', 'resume', '--json', '--skip-git-repo-check', ...(model ? ['-m', model] : []), sessionId, '-']
+        args = [
+          'exec',
+          'resume',
+          '--json',
+          '--skip-git-repo-check',
+          '-c',
+          'sandbox_mode="workspace-write"',
+          ...(planDir ? ['-c', `sandbox_workspace_write.writable_roots=${JSON.stringify([planDir])}`] : []),
+          ...(cleanModel ? ['-m', cleanModel] : []),
+          sessionId,
+          '-',
+        ]
       } else {
         args = [
           'exec',
           '--json',
           '--skip-git-repo-check',
+          '--sandbox',
+          'workspace-write',
           ...(planDir ? ['--add-dir', planDir] : []),
-          ...(model ? ['-m', model] : []),
+          ...(cleanModel ? ['-m', cleanModel] : []),
           '-',
         ]
       }
@@ -175,12 +813,12 @@ function runCli({ provider, model, command, message, cwd, planDir, sessionId, ch
         '--permission-mode',
         'acceptEdits',
         ...(planDir ? ['--add-dir', planDir] : []),
-        ...(model ? ['--model', model] : []),
+        ...(cleanModel ? ['--model', cleanModel] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
       ]
     } else {
-      // Google Antigravity / Gemini CLI
-      args = [...(model ? ['-m', model] : []), '-p', message]
+      // Plain Gemini / custom CLI fallback
+      args = [...(cleanModel ? ['-m', cleanModel] : []), '-p', message]
       useStdin = false
     }
 
@@ -200,20 +838,40 @@ function runCli({ provider, model, command, message, cwd, planDir, sessionId, ch
     })
     child.on('close', (code) => {
       children.delete(child)
+      if (provider === 'codex') {
+        const out = parseCodexOutput(stdout)
+        if (out.error) {
+          reject(new Error(out.error))
+          return
+        }
+        if (code !== 0) {
+          const detail = (stderr || stdout).trim().split('\n').slice(-4).join(' ')
+          reject(new Error(detail || `codex exited with status ${code}`))
+          return
+        }
+        resolve(out)
+        return
+      }
+      if (provider === 'claude') {
+        const out = parseClaudeOutput(stdout)
+        if (out.error) {
+          reject(new Error(out.error))
+          return
+        }
+        if (code !== 0) {
+          const detail = (stderr || stdout).trim().split('\n').slice(-4).join(' ')
+          reject(new Error(detail || `claude exited with status ${code}`))
+          return
+        }
+        resolve(out)
+        return
+      }
       if (code !== 0) {
         const detail = (stderr || stdout).trim().split('\n').slice(-4).join(' ')
         reject(new Error(detail || `${provider} exited with status ${code}`))
         return
       }
-      if (provider === 'codex') {
-        resolve(parseCodexOutput(stdout))
-      } else if (provider === 'claude') {
-        const out = parseClaudeOutput(stdout)
-        if (out.error) reject(new Error(out.error))
-        else resolve(out)
-      } else {
-        resolve(parseGenericOutput(stdout))
-      }
+      resolve(parseGenericOutput(stdout))
     })
     if (useStdin) child.stdin.end(message)
     else child.stdin.end()
@@ -480,7 +1138,7 @@ function createFakeRunner() {
 
   return {
     async handle(op, args = {}) {
-      if (op === 'detect') return { ok: true, value: { mode: 'fake', providers: detectProviders(true), lastConnection } }
+      if (op === 'detect') return { ok: true, value: { mode: 'fake', providers: await detectProviders(true), lastConnection } }
       if (op === 'pickFolder') {
         const dir = process.env.CODEBOARD_FAKE_FOLDER || path.join(os.tmpdir(), 'sample-shop')
         fs.mkdirSync(dir, { recursive: true })
@@ -573,7 +1231,7 @@ function createAgentBridge(dialog) {
     async handle(op, args = {}) {
       try {
         if (op === 'detect') {
-          return { ok: true, value: { mode: 'live', providers: detectProviders(false) } }
+          return { ok: true, value: { mode: 'live', providers: await detectProviders(false, { refresh: Boolean(args.refresh) }) } }
         }
         if (op === 'pickFolder') {
           const res = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
@@ -661,4 +1319,11 @@ function createAgentBridge(dialog) {
   }
 }
 
-module.exports = { createAgentBridge }
+module.exports = {
+  createAgentBridge,
+  parseCodexOutput,
+  parseCodexModelList,
+  parseCodexModelsCache,
+  parseClaudeInitModels,
+  parseAntigravitySessionModels,
+}

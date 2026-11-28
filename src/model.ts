@@ -12,9 +12,9 @@ export type Connection = {
 }
 
 export const PROVIDER_DEFAULTS: Record<ProviderKind, { label: string; defaultModel: string; models: string[] }> = {
-  codex: { label: 'Codex', defaultModel: 'gpt-5.4', models: ['gpt-5.4', 'gpt-5.3-codex', 'o3', 'gpt-5.2'] },
+  codex: { label: 'Codex', defaultModel: '', models: [] },
   claude: { label: 'Claude Code', defaultModel: 'sonnet', models: ['sonnet', 'opus', 'haiku'] },
-  antigravity: { label: 'Google Antigravity', defaultModel: 'gemini-2.5-pro', models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3-pro'] },
+  antigravity: { label: 'Google Antigravity', defaultModel: '', models: [] },
 }
 
 export function defaultConnections(): Connection[] {
@@ -27,6 +27,29 @@ export function defaultConnections(): Connection[] {
 
 export function activeConnectionOf(ws: Workspace): Connection {
   return ws.connections.find((c) => c.id === ws.activeConnection) ?? ws.connections[0] ?? defaultConnections()[0]
+}
+
+/** Upgrades empty or stale models on saved connections once live provider catalogs are discovered. */
+export function reconcileConnections(
+  connections: Connection[],
+  providers: Array<{ id: ProviderKind; defaultModel: string; models: string[]; live?: boolean }>,
+): Connection[] {
+  let changed = false
+  const next = connections.map((c) => {
+    if (c.command?.trim()) return c
+    const prov = providers.find((p) => p.id === c.provider)
+    if (!prov || !prov.defaultModel) return c
+    const cur = c.model.trim()
+    const valid = cur !== '' && prov.models.includes(cur)
+    if (!cur || (prov.live && prov.models.length > 0 && !valid)) {
+      if (cur !== prov.defaultModel) {
+        changed = true
+        return { ...c, model: prov.defaultModel }
+      }
+    }
+    return c
+  })
+  return changed ? next : connections
 }
 
 /** An agent session thread. `runs` is the run we last asked for; `seen` the last one we read. */

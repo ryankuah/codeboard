@@ -1,14 +1,34 @@
-import React, { useState } from 'react'
-import { Plus, Settings2, Trash2 } from 'lucide-react'
+import React, { useEffect, useState } from 'react'
+import { Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react'
 import { PROVIDER_DEFAULTS } from './model'
 import type { Connection, ProviderKind } from './model'
-import type { ProviderStatus } from './live'
+import type { ProviderModel, ProviderStatus } from './live'
 
 const PROVIDERS: ProviderKind[] = ['codex', 'claude', 'antigravity']
 
-function modelsFor(c: Connection, providers: ProviderStatus[]): string[] {
-  const base = providers.find((p) => p.id === c.provider)?.models ?? PROVIDER_DEFAULTS[c.provider].models
-  return base.includes(c.model) ? base : [c.model, ...base]
+function optionsForProvider(provider: ProviderKind, providers: ProviderStatus[]): ProviderModel[] {
+  const status = providers.find((p) => p.id === provider)
+  if (status?.modelOptions?.length) return status.modelOptions
+  const ids = status?.models?.length ? status.models : PROVIDER_DEFAULTS[provider].models
+  return ids.map((id) => ({ id, name: id }))
+}
+
+function defaultModelFor(provider: ProviderKind, providers: ProviderStatus[]): string {
+  const status = providers.find((p) => p.id === provider)
+  return status?.defaultModel || optionsForProvider(provider, providers)[0]?.id || PROVIDER_DEFAULTS[provider].defaultModel
+}
+
+function modelsFor(c: Connection, providers: ProviderStatus[]): ProviderModel[] {
+  const base = optionsForProvider(c.provider, providers)
+  const cur = c.model.trim()
+  if (!cur) return base
+  return base.some((m) => m.id === cur) ? base : [{ id: cur, name: cur }, ...base]
+}
+
+function modelLabel(c: Connection, providers: ProviderStatus[]): string {
+  const cur = c.model.trim()
+  if (!cur) return 'default'
+  return optionsForProvider(c.provider, providers).find((m) => m.id === cur)?.name ?? cur
 }
 
 function isInstalled(c: Connection, providers: ProviderStatus[]): boolean | undefined {
@@ -22,17 +42,21 @@ export function ConnectionPanel({
   connections,
   activeId,
   providers,
+  refreshing,
   error,
   onSelect,
   onModelChange,
+  onRefresh,
   onManage,
 }: {
   connections: Connection[]
   activeId: string
   providers: ProviderStatus[]
+  refreshing?: boolean
   error?: string
   onSelect: (id: string) => void
   onModelChange: (id: string, model: string) => void
+  onRefresh?: () => void
   onManage: () => void
 }) {
   const active = connections.find((c) => c.id === activeId) ?? connections[0]
@@ -40,7 +64,11 @@ export function ConnectionPanel({
   const installed = isInstalled(active, providers)
   const models = modelsFor(active, providers)
   const dot = error ? 'red' : installed === false ? 'amber' : 'green'
-  const statusTitle = error || (installed === false ? `${PROVIDER_DEFAULTS[active.provider].label} CLI not found on PATH` : `${active.name} · ${active.model}`)
+  const statusTitle =
+    error ||
+    (installed === false
+      ? `${PROVIDER_DEFAULTS[active.provider].label} CLI not found on PATH`
+      : `${active.name} · ${modelLabel(active, providers)}`)
 
   return (
     <div className="connpanel" aria-label="Agent connection">
@@ -49,9 +77,22 @@ export function ConnectionPanel({
           <i className={'dot ' + dot} />
           Agent
         </span>
-        <button className="iconbtn" title="Add or manage connections" aria-label="Manage connections" onClick={onManage}>
-          <Settings2 size={14} />
-        </button>
+        <span className="connheadactions">
+          {onRefresh && (
+            <button
+              className="iconbtn"
+              title="Refresh available models"
+              aria-label="Refresh models"
+              disabled={refreshing}
+              onClick={onRefresh}
+            >
+              <RefreshCw size={13} className={refreshing ? 'spin' : undefined} />
+            </button>
+          )}
+          <button className="iconbtn" title="Add or manage connections" aria-label="Manage connections" onClick={onManage}>
+            <Settings2 size={14} />
+          </button>
+        </span>
       </div>
       <select aria-label="Connection" value={active.id} onChange={(e) => onSelect(e.target.value)}>
         {connections.map((c) => (
@@ -61,9 +102,12 @@ export function ConnectionPanel({
         ))}
       </select>
       <select aria-label="Model" value={active.model} onChange={(e) => onModelChange(active.id, e.target.value)}>
+        {!models.length && (
+          <option value="">{refreshing ? 'Loading models…' : 'Default model'}</option>
+        )}
         {models.map((m) => (
-          <option key={m} value={m}>
-            {m}
+          <option key={m.id} value={m.id}>
+            {m.name}
           </option>
         ))}
       </select>
@@ -81,31 +125,41 @@ export function ConnectionsModal({
   connections,
   activeId,
   providers,
+  refreshing,
   onSelect,
   onAdd,
   onRemove,
+  onRefresh,
 }: {
   connections: Connection[]
   activeId: string
   providers: ProviderStatus[]
+  refreshing?: boolean
   onSelect: (id: string) => void
   onAdd: (c: Connection) => void
   onRemove: (id: string) => void
+  onRefresh?: () => void
 }) {
   const [provider, setProvider] = useState<ProviderKind>('codex')
   const [name, setName] = useState('')
-  const [model, setModel] = useState(PROVIDER_DEFAULTS.codex.defaultModel)
+  const [model, setModel] = useState(() => defaultModelFor('codex', providers))
+  const [modelDirty, setModelDirty] = useState(false)
   const [command, setCommand] = useState('')
+
+  useEffect(() => {
+    if (!modelDirty) setModel(defaultModelFor(provider, providers))
+  }, [provider, providers, modelDirty])
 
   function pickProvider(next: ProviderKind) {
     setProvider(next)
-    setModel(PROVIDER_DEFAULTS[next].defaultModel)
+    setModelDirty(false)
+    setModel(defaultModelFor(next, providers))
   }
 
   function submit(e: React.FormEvent) {
     e.preventDefault()
-    const trimmedModel = model.trim() || PROVIDER_DEFAULTS[provider].defaultModel
-    const trimmedName = name.trim() || `${PROVIDER_DEFAULTS[provider].label} (${trimmedModel})`
+    const trimmedModel = model.trim() || defaultModelFor(provider, providers)
+    const trimmedName = name.trim() || (trimmedModel ? `${PROVIDER_DEFAULTS[provider].label} (${trimmedModel})` : PROVIDER_DEFAULTS[provider].label)
     const conn: Connection = {
       id: crypto.randomUUID(),
       provider,
@@ -116,9 +170,10 @@ export function ConnectionsModal({
     onAdd(conn)
     setName('')
     setCommand('')
+    setModelDirty(false)
   }
 
-  const presetModels = providers.find((p) => p.id === provider)?.models ?? PROVIDER_DEFAULTS[provider].models
+  const presetModels = optionsForProvider(provider, providers)
 
   return (
     <div className="connmodal">
@@ -133,7 +188,7 @@ export function ConnectionsModal({
                 <span className="connrowtext">
                   <strong>{c.name}</strong>
                   <small className="mono">
-                    {PROVIDER_DEFAULTS[c.provider].label} · {c.model}
+                    {PROVIDER_DEFAULTS[c.provider].label} · {modelLabel(c, providers)}
                     {c.command ? ` · ${c.command}` : ''}
                     {installed === false ? ' · CLI not found' : ''}
                   </small>
@@ -150,7 +205,15 @@ export function ConnectionsModal({
       </div>
 
       <form className="connform" onSubmit={submit}>
-        <h3>Add connection</h3>
+        <div className="connhead">
+          <h3>Add connection</h3>
+          {onRefresh && (
+            <button type="button" className="linkish" disabled={refreshing} onClick={onRefresh}>
+              <RefreshCw size={12} className={refreshing ? 'spin' : undefined} />
+              {refreshing ? 'Refreshing…' : 'Refresh models'}
+            </button>
+          )}
+        </div>
         <div className="seg" role="group" aria-label="Provider">
           {PROVIDERS.map((id) => (
             <button key={id} type="button" aria-pressed={provider === id} onClick={() => pickProvider(id)}>
@@ -165,10 +228,19 @@ export function ConnectionsModal({
           </div>
           <div>
             <label htmlFor="conn-model">Model</label>
-            <input id="conn-model" list="conn-models" value={model} onChange={(e) => setModel(e.target.value)} />
+            <input
+              id="conn-model"
+              list="conn-models"
+              value={model}
+              placeholder={defaultModelFor(provider, providers) || 'Default'}
+              onChange={(e) => {
+                setModelDirty(true)
+                setModel(e.target.value)
+              }}
+            />
             <datalist id="conn-models">
               {presetModels.map((m) => (
-                <option key={m} value={m} />
+                <option key={m.id} value={m.id} label={m.name !== m.id ? m.name : undefined} />
               ))}
             </datalist>
           </div>

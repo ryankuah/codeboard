@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { ArrowUp, Folder, Plus, Scale, Terminal, X } from 'lucide-react'
 import '@fontsource-variable/geist'
 import '@fontsource/ibm-plex-mono/latin-400.css'
-import { accept, ask, conflictsOf, defaultConnections, readingOf, readyOf, rootOf } from './model'
+import { accept, ask, conflictsOf, defaultConnections, readingOf, readyOf, reconcileConnections, rootOf } from './model'
 import type { Connection, FeedItem, Project, Workspace } from './model'
 import { Canvas } from './canvas'
 import { Runner, bridge, onPlanChanged } from './live'
@@ -35,6 +35,7 @@ function App() {
   const initial = useRef(load())
   const [ws, setWs] = useState<Workspace>(initial.current.ws)
   const [providers, setProviders] = useState<ProviderStatus[]>([])
+  const [refreshingProviders, setRefreshingProviders] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [hereMap, setHereMap] = useState<Record<string, string>>({})
   const [focusRequest, setFocusRequest] = useState(0)
@@ -57,24 +58,36 @@ function App() {
     }
   }, [ws])
 
-  useEffect(() => {
+  function refreshProviders(force = false) {
     if (!agent) return
+    setRefreshingProviders(true)
     agent
-      .detect()
+      .detect({ refresh: force })
       .then((res) => {
         setProviders(res.providers)
-        if (initial.current.fresh) {
-          setWs((old) => {
-            const cur = old.connections.find((c) => c.id === old.activeConnection)
+        setWs((old) => {
+          const connections = reconcileConnections(old.connections, res.providers)
+          let activeConnection = old.activeConnection
+          if (initial.current.fresh && !force) {
+            const cur = connections.find((c) => c.id === activeConnection)
             const curOk = cur && res.providers.find((x) => x.id === cur.provider)?.installed
-            if (curOk) return old
-            const firstOk = res.providers.find((x) => x.installed)
-            const match = firstOk && old.connections.find((c) => c.provider === firstOk.id)
-            return match ? { ...old, activeConnection: match.id } : old
-          })
-        }
+            if (!curOk) {
+              const firstOk = res.providers.find((x) => x.installed)
+              const match = firstOk && connections.find((c) => c.provider === firstOk.id)
+              if (match) activeConnection = match.id
+            }
+          }
+          if (connections === old.connections && activeConnection === old.activeConnection) return old
+          return { ...old, connections, activeConnection }
+        })
       })
       .catch(() => undefined)
+      .finally(() => setRefreshingProviders(false))
+  }
+
+  useEffect(() => {
+    if (!agent) return
+    refreshProviders(false)
 
     const reloadPlan = (id: string) =>
       agent.plan
@@ -204,11 +217,13 @@ function App() {
             connections={ws.connections}
             activeId={ws.activeConnection}
             providers={providers}
+            refreshing={refreshingProviders}
             error={p ? liveError[p.id] : undefined}
             onSelect={(id) => setWs((old) => ({ ...old, activeConnection: id }))}
             onModelChange={(id, model) =>
               setWs((old) => ({ ...old, connections: old.connections.map((c) => (c.id === id ? { ...c, model } : c)) }))
             }
+            onRefresh={() => refreshProviders(true)}
             onManage={() => setDialog('connections')}
           />
         </div>
@@ -307,6 +322,7 @@ function App() {
                 connections={ws.connections}
                 activeId={ws.activeConnection}
                 providers={providers}
+                refreshing={refreshingProviders}
                 onSelect={(id) => setWs((old) => ({ ...old, activeConnection: id }))}
                 onAdd={(conn) => setWs((old) => ({ ...old, connections: [...old.connections, conn], activeConnection: conn.id }))}
                 onRemove={(id) =>
@@ -317,6 +333,7 @@ function App() {
                     return { ...old, connections: next, activeConnection }
                   })
                 }
+                onRefresh={() => refreshProviders(true)}
               />
             )}
           </>

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ask, defaultConnections } from './model.ts'
+import { createRequire } from 'node:module'
+import { ask, defaultConnections, reconcileConnections } from './model.ts'
 import type { Connection, Project } from './model.ts'
 import {
   beginPlanner,
@@ -226,3 +227,89 @@ test('an unapproved branch in the final write is rolled back and the approved dr
   p = leadShown(p, show('completed', 2, null, [[2, 'Done']]), T, { map: [MAP_FILES[0]], turns: [] })
   assert.equal(p.live!.map, 'done', 'a root-only map is a valid user decision')
 })
+
+test('reconcileConnections migrates empty or stale models to live discovered defaults', () => {
+  const saved: Connection[] = [
+    { id: 'c1', provider: 'codex', name: 'Codex', model: 'gpt-5.2' },
+    { id: 'c2', provider: 'codex', name: 'Codex Custom', model: 'my-local-model', command: '/usr/local/bin/my-codex' },
+    { id: 'c3', provider: 'claude', name: 'Claude Code', model: 'opus' },
+    { id: 'c4', provider: 'antigravity', name: 'Google Antigravity', model: '' },
+  ]
+  const next = reconcileConnections(saved, [
+    { id: 'codex', defaultModel: 'gpt-6.2-sol', models: ['gpt-6.2-sol', 'gpt-6.2-astra'], live: true },
+    { id: 'claude', defaultModel: 'sonnet', models: ['sonnet', 'opus', 'haiku'], live: true },
+    { id: 'antigravity', defaultModel: 'gemini-4-neon', models: ['gemini-4-neon', 'gemini-4-carbon'], live: true },
+  ])
+  assert.equal(next[0].model, 'gpt-6.2-sol', 'stale codex model upgrades to live default')
+  assert.equal(next[1].model, 'my-local-model', 'custom CLI override is left untouched')
+  assert.equal(next[2].model, 'opus', 'valid live selection is preserved')
+  assert.equal(next[3].model, 'gemini-4-neon', 'empty model fills with discovered default')
+})
+
+test('agent model discovery and Codex output parsers handle live payloads and turn failures', () => {
+  const req = createRequire(import.meta.url)
+  const agent = req('../electron/agent.cjs')
+
+  const codexModels = agent.parseCodexModelList([
+    { model: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', isDefault: true },
+    { model: 'gpt-hidden', displayName: 'Hidden', hidden: true },
+    { model: 'gpt-6.2-astra', displayName: 'GPT-6.2-Astra', isDefault: false },
+  ])
+  assert.deepEqual(codexModels, [
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', isDefault: true },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
+  ])
+
+  const cached = agent.parseCodexModelsCache(
+    JSON.stringify({
+      models: [
+        { slug: 'gpt-reserve', display_name: 'Reserve', visibility: 'hide', priority: 1, supported_in_api: true },
+        { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', visibility: 'list', priority: 2, supported_in_api: true },
+        { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list', priority: 1, supported_in_api: true },
+      ],
+    }),
+  )
+  assert.deepEqual(cached, [
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', isDefault: true },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
+  ])
+
+  const claudeModels = agent.parseClaudeInitModels([
+    { value: 'default', displayName: 'Default' },
+    { value: 'opus', displayName: 'Opus 5.5' },
+    { value: 'sonnet', displayName: 'Sonnet 5.5' },
+  ])
+  assert.deepEqual(claudeModels, [
+    { id: 'opus', name: 'Opus 5.5' },
+    { id: 'sonnet', name: 'Sonnet 5.5', isDefault: true },
+  ])
+
+  const agyModels = agent.parseAntigravitySessionModels({
+    configOptions: [
+      {
+        id: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-neon',
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(agyModels, [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', isDefault: true },
+    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+  ])
+
+  const failed = agent.parseCodexOutput(
+    [
+      '{"type":"thread.started","thread_id":"th-1"}',
+      '{"type":"error","message":"The gpt-5.2 model is not supported."}',
+      '{"type":"turn.failed","error":{"message":"The gpt-5.2 model is not supported."}}',
+    ].join('\n'),
+  )
+  assert.equal(failed.sessionId, 'th-1')
+  assert.equal(failed.error, 'The gpt-5.2 model is not supported.')
+})
+

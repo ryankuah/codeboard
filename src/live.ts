@@ -9,6 +9,12 @@ import type { PlanFile, PlanStore } from './planfs.ts'
 
 // ─── Agent bridge ────────────────────────────────────────────────────────────
 
+export type ProviderModel = {
+  id: string
+  name: string
+  isDefault?: boolean
+}
+
 export type ProviderStatus = {
   id: ProviderKind
   label: string
@@ -16,6 +22,8 @@ export type ProviderStatus = {
   command: string
   defaultModel: string
   models: string[]
+  modelOptions?: ProviderModel[]
+  live?: boolean
 }
 
 export type DetectResult = {
@@ -39,7 +47,7 @@ export type Show = {
 export type Started = { threadId: string; runId?: string }
 
 export interface Bridge {
-  detect(): Promise<DetectResult>
+  detect(opts?: { refresh?: boolean }): Promise<DetectResult>
   pickFolder(): Promise<{ folder: string }>
   start(a: { root: string; planDir: string; title: string; message: string; connection: Connection }): Promise<Started>
   send(a: { thread: string; root: string; planDir: string; runs?: number; message: string; connection: Connection }): Promise<Started>
@@ -58,7 +66,7 @@ export function bridge(): Bridge | undefined {
     return r.value as T
   }
   return {
-    detect: () => call('detect'),
+    detect: (opts) => call('detect', opts ?? {}),
     pickFolder: () => call('pickFolder'),
     start: (a) => call('start', a),
     send: (a) => call('send', a),
