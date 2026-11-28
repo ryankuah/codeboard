@@ -1,0 +1,31 @@
+{
+  "name": "codeboard",
+  "productName": "Codeboard",
+  "version": "0.1.0",
+  "description": "Visual idea & architecture planner for AI-era software — because code is commoditized, ideas are what matter.",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "start": "npm run build && node electron/start.cjs",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test src/planfs.test.ts src/lead.test.ts src/live.test.ts",
+    "test:desktop": "npm run build && node tests/desktop.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "^5.3.0",
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "lucide-react": "^1.80.0",
+    "marked": "18.1.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.2",
+    "@types/react-dom": "^19.3.0",
+    "electron": "^45.5.0",
+    "playwright-core": "^1.65.1",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8"
+  }
+}
