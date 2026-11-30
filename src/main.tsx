@@ -9,8 +9,7 @@ import { Canvas } from './canvas'
 import { Runner, beginPlanner, bridge, onPlanChanged } from './live'
 import type { ProviderStatus } from './live'
 import { loadPlan } from './lead'
-import { addTree, ancestorsOf, treeOfNode, treeOfTurn, treesOf } from './trees'
-import { participantsOf } from './systems'
+import { addTree, ancestorsOf, treeOfNode, treeOfTurn, treesOf, treesOfTurn } from './trees'
 import type { Review } from './review'
 import { previewAreas, unresolved } from './review'
 import { reviewBusy } from './routing'
@@ -56,7 +55,6 @@ function App() {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [hereMap, setHereMap] = useState<Record<string, string>>({})
   const [chatOpen, setChatOpen] = useState(() => localStorage.getItem('codeboard.planner.collapsed') !== 'true')
-  const [pinned, setPinned] = useState<{ project: string; tree: string }>()
   const [inspection, setInspection] = useState<{ id: string; status: Review['status'] }>()
   const [reveal, setReveal] = useState(0)
   function toggleChat(open: boolean) {
@@ -180,30 +178,27 @@ function App() {
   }
 
   const trees = treesOf(p)
-  const tree = trees.find((t) => t.id === p.activeTree) ?? trees[0]
-  const scope = JSON.stringify([p.id, tree?.id])
-  const chatTree = (pinned?.project === p.id && trees.find(t => t.id === pinned.tree)) || tree
-  const turns = p.feed.filter(f => f.role === 'lead' && treeOfTurn(f) === chatTree?.id)
+  const turns = p.feed.filter(f => f.role === 'lead')
   const inspectedTurn = p.feed.find(f => f.id === inspection?.id)
   const review = inspectedTurn?.turn?.review
   const preview = review && review.status === inspection?.status ? review : undefined
   const areas = useMemo(() => preview ? previewAreas(p.areas, preview) : p.areas, [p.areas, preview])
-  const selected = areas.find(a => a.id === hereMap[scope] && treeOfNode(a.id) === tree?.id)
-  const here = selected?.id ?? tree?.id
-  const chatScope = JSON.stringify([p.id, chatTree?.id])
-  const targetId = preview ? inspectedTurn?.here : hereMap[chatScope]
-  const chatNode = p.areas.find(a => a.id === targetId) ?? p.areas.find(a => a.id === chatTree?.id)
-  const hereTitle = chatNode?.name ?? chatTree?.name
+  const places = new Map<string, string>([...trees, ...areas].map(x => [x.id, x.name]))
+  const here = places.has(hereMap[p.id]) ? hereMap[p.id] : undefined
+  // A node that exists only in a preview cannot be written to yet.
+  const wanted = preview ? inspectedTurn?.here : here
+  const target = [...trees, ...p.areas].some(x => x.id === wanted) ? wanted : undefined
+  const hereTitle = target ? places.get(target)! : p.name
   const sectionIds = new Set(p.areas.filter(a => a.shared || a.section).map(a => a.id))
-  const inSystem = chatNode && [chatNode.id, ...ancestorsOf(p.areas, chatNode.id)].some(id => sectionIds.has(id))
-  const draftKey = JSON.stringify([chatScope, creation])
+  const inSystem = target && [target, ...ancestorsOf(p.areas, target)].some(id => sectionIds.has(id))
+  const draftKey = JSON.stringify([p.id, creation])
   const draft = drafts[draftKey] ?? ''
   const setDraft = (text: string) => setDrafts(old => ({ ...old, [draftKey]: text }))
   const focus = (id: string, addChild = false, revealNode = false, visibleAreas = areas) => {
-    const target = treeOfNode(id)
+    const tree = treeOfNode(id)
     setCreation(addChild ? { under: id } : undefined)
     if (revealNode) setReveal(n => n + 1)
-    setHereMap((old) => ({ ...old, [JSON.stringify([p.id, target])]: id }))
+    setHereMap((old) => ({ ...old, [p.id]: id }))
     update((project) => {
       const ancestors = ancestorsOf(visibleAreas, id)
       const collapsed = project.collapsed?.filter((parent) => {
@@ -213,7 +208,7 @@ function App() {
       const systemFilters = { ...project.systemFilters }
       if (revealNode || addChild) for (const parent of ancestors) delete systemFilters[parent]
       if (addChild) delete systemFilters[id]
-      return { ...project, activeTree: target, collapsed, systemFilters }
+      return { ...project, activeTree: tree, collapsed, systemFilters }
     })
   }
 
@@ -234,11 +229,11 @@ function App() {
 
   function send(message: string) {
     const text = message.trim()
-    if (!text || !chatTree) return
+    if (!text) return
     if (!ws.activeConnection) { manage(); return }
     resumePlanning()
     update((project) => ask(project, text, {
-      tree: chatTree.id, here: chatNode?.id ?? chatTree.id, create: creation,
+      ...(target ? { tree: treeOfNode(target), here: target } : {}), create: creation,
     }).p)
     setDraft('')
     setCreation(undefined)
@@ -247,14 +242,12 @@ function App() {
 
   function resetChatView() {
     setCreation(undefined)
-    setPinned(undefined)
     setInspection(undefined)
   }
   function visit(item: FeedItem, id: string, showPreview: boolean) {
     const proposal = showPreview ? item.turn?.review : undefined
     const visible = proposal ? previewAreas(p.areas, proposal) : p.areas
     if (!visible.some(a => a.id === id)) return
-    setPinned({ project: p.id, tree: treeOfTurn(item) })
     setInspection(proposal ? { id: item.id, status: proposal.status } : undefined)
     focus(id, false, true, visible)
   }
@@ -273,7 +266,7 @@ function App() {
       if (unresolved(review)) return project
       if (action === 'apply' && (review.status !== 'ready' || review.conflicts.length)) return project
       return ask(out, action === 'apply' ? 'Apply changes' : source.message!, {
-        tree: treeOfTurn(source), here: source.here, create: source.create,
+        tree: source.tree, here: source.here, create: source.create,
         ...(action === 'apply' ? { applies: source.id } : { revises: source.id }),
       }).p
     })
@@ -322,12 +315,15 @@ function App() {
               <button className="iconbtn" title="New tree" aria-label={'New tree in ' + project.name} onClick={() => newTree(project.id)}><Plus size={14} /></button>
             </div>
             {treesOf(project).map((t) => {
-              const current = p.id === project.id && tree?.id === t.id
-              const waiting = conflictsOf(project).some((f) => treeOfTurn(f) === t.id)
+              const current = p.id === project.id && project.activeTree === t.id
+              const waiting = conflictsOf(project).some((f) => treesOfTurn(f).has(t.id))
               return <button key={t.id} aria-label={t.name} aria-description={waiting ? 'Decision needed' : undefined} className={'project tree-link' + (current ? ' chosen' : '')} aria-current={current ? 'page' : undefined}
                 onClick={() => {
                   setWs((old) => ({ ...old, active: project.id, projects: old.projects.map((x) => x.id === project.id ? { ...x, activeTree: t.id } : x) }))
-                  resetChatView()
+                  setHereMap(old => ({ ...old, [project.id]: t.id }))
+                  setReveal(n => n + 1)
+                  if (project.id !== p.id) resetChatView()
+                  else setCreation(undefined)
                 }}>
                 <GitBranch size={14} /><span>{t.name}</span>{waiting && <i className="dot amber" title="Decision needed" />}
               </button>
@@ -352,12 +348,13 @@ function App() {
       <main>
         <div className="dragstrip drag" aria-hidden="true" />
         {saveError && <div className="receipt" role="alert">Local saving is unavailable</div>}
-        {tree && here ?
+        {trees.length ?
           <div className="body">
-            <Canvas p={{ ...p, areas }} tree={tree} here={here} onSelect={id => { setPinned(undefined); focus(id) }}
+            <Canvas key={p.id} p={{ ...p, areas }} trees={treesOf({ ...p, areas })} here={here}
+              onSelect={id => { if (id) focus(id); else { setCreation(undefined); setHereMap(old => ({ ...old, [p.id]: '' })) } }}
               reveal={reveal} preview={preview && new Map(preview.edits.map(e => [e.node, e.kind]))}
               onToggleChat={() => toggleChat(!chatOpen)} onExitPreview={() => setInspection(undefined)}
-              chat={chatOpen && chatTree && <TreeChat key={chatScope} tree={chatTree.name} turns={turns} areas={p.areas}
+              chat={chatOpen && <TreeChat key={p.id} project={p.name} trees={trees} turns={turns} areas={p.areas}
                 isBusy={id => reviewBusy(p, id)} onClose={() => toggleChat(false)} onVisit={visit} onAction={reviewAction} onAnswer={answer}
                 onResume={paused.has(p.id) && turns.some(f => f.pending !== undefined && !f.applies && !f.relationship && f.leadRun === undefined) ? () => {
                   if (!ws.activeConnection) { manage(); return }
@@ -369,8 +366,8 @@ function App() {
                   update(project => ask(project, value, { tree: treeOfTurn(item), here: item.here, answering: item.id }).p)
                 }}>
                 <div className="compose-target"><span>{creation ? 'New child of ' + hereTitle : hereTitle}</span>
-                  {!inSystem && !creation && <button className="compose-add" aria-label={'Add child to ' + hereTitle}
-                    onClick={() => { focus(chatNode?.id ?? chatTree.id, true); input.current?.focus() }}><Plus size={12} />Add child</button>}
+                  {target && !inSystem && !creation && <button className="compose-add" aria-label={'Add child to ' + hereTitle}
+                    onClick={() => { focus(target, true); input.current?.focus() }}><Plus size={12} />Add child</button>}
                   {creation && <button className="iconbtn" aria-label="Cancel new node" onClick={() => setCreation(undefined)}><X size={13} /></button>}
                 </div>
                 <div className="composer">
@@ -396,21 +393,11 @@ function App() {
               onNavigate={id => focus(id, false, true)}
               onFilter={(id, filters, target) => {
                 focus(target)
-                update(project => {
-                  const opened = new Set([id])
-                  for (const section of project.areas.filter(a => a.section && filters.includes(a.id))) {
-                    for (const member of participantsOf(section)) {
-                      const path = ancestorsOf(project.areas, member)
-                      const ownerIndex = path.indexOf(id)
-                      if (ownerIndex >= 0) path.slice(0, ownerIndex).forEach(n => opened.add(n))
-                    }
-                  }
-                  return { ...project, collapsed: project.collapsed?.filter(n => !opened.has(n)),
-                    systemFilters: { ...project.systemFilters, [id]: filters } }
-                })
+                update(project => ({ ...project, collapsed: project.collapsed?.filter(n => n !== id),
+                  systemFilters: { ...project.systemFilters, [id]: filters } }))
               }}
               onFold={(id) => {
-                if (!p.collapsed?.includes(id) && ancestorsOf(p.areas, here).includes(id)) focus(id)
+                if (here && !p.collapsed?.includes(id) && ancestorsOf(p.areas, here).includes(id)) focus(id)
                 update((x) => ({ ...x, systemFilters: { ...x.systemFilters, [id]: [] }, collapsed: x.collapsed?.includes(id) ? x.collapsed.filter((n) => n !== id) : [...(x.collapsed ?? []), id] }))
               }} />
           </div> : <section className="blank-project">
@@ -424,7 +411,12 @@ function App() {
           e.preventDefault()
           const name = treeName.trim()
           if (!name || !creating) return
-          setWs((old) => ({ ...old, active: creating, projects: old.projects.map((x) => x.id === creating ? addTree(x, name) : x) }))
+          const owner = ws.projects.find(x => x.id === creating)
+          if (!owner) return
+          const added = addTree(owner, name)
+          setWs((old) => ({ ...old, active: creating, projects: old.projects.map((x) => x.id === creating ? { ...x, trees: added.trees, activeTree: added.activeTree } : x) }))
+          setHereMap(old => ({ ...old, [creating]: added.activeTree! }))
+          setReveal(n => n + 1)
           resetChatView()
           createDialog.current?.close()
         }}>

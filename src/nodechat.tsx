@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, ArrowUpRight, Check, ChevronRight, FilePenLine, ListChecks, Loader, MessageSquare, PanelRightClose, Plus, Trash2 } from 'lucide-react'
-import type { Area, FeedItem } from './model'
+import type { Area, FeedItem, PlanTree } from './model'
 import type { Decision } from './review'
 import { NodeText } from './text'
 import { unresolved } from './review'
+import { treeOfNode } from './trees'
 
 type Props = {
-  tree: string; turns: FeedItem[]; areas: Area[]; isBusy: (id: string) => boolean; children: React.ReactNode
+  project: string; trees: PlanTree[]; turns: FeedItem[]; areas: Area[]; isBusy: (id: string) => boolean; children: React.ReactNode
   onResume?: () => void
   onClose: () => void
   onVisit: (item: FeedItem, node: string, preview: boolean) => void
@@ -34,13 +35,14 @@ function ConflictRow({ conflict, name, locked, onVisit, onAnswer }: {
   </section>
 }
 
-export function TreeChat({ tree, turns, areas, isBusy, children, onClose, onResume, onVisit, onAnswer, onLegacyAnswer, onAction }: Props) {
+export function TreeChat({ project, trees, turns, areas, isBusy, children, onClose, onResume, onVisit, onAnswer, onLegacyAnswer, onAction }: Props) {
   const conversation = useRef<HTMLDivElement>(null)
   const answers = turns.filter(f => f.turn?.kind === 'answer')
   useEffect(() => {
     if (conversation.current) conversation.current.scrollTop = conversation.current.scrollHeight
   }, [answers.length])
   const names = new Map(areas.map(a => [a.id, a.name]))
+  const treeName = (id: string) => trees.length > 1 && treeOfNode(id) !== id ? trees.find(t => t.id === treeOfNode(id))?.name : undefined
   const pending = turns.filter(f => f.pending !== undefined)
   const current: FeedItem[] = []
   const history: FeedItem[] = []
@@ -73,7 +75,7 @@ export function TreeChat({ tree, turns, areas, isBusy, children, onClose, onResu
             const preview = editable || !names.has(edit.node)
             return <button key={edit.node} className="edit-row" title={edit.node}
               aria-label={edit.kind + ' ' + edit.name} onClick={() => onVisit(f, edit.node, preview)}>
-              <Icon size={14} /><span><small>{edit.kind}</small><strong>{edit.name}</strong>{edit.detail && <span className="edit-detail">{edit.detail}</span>}</span><ChevronRight size={14} />
+              <Icon size={14} /><span><small>{edit.kind}</small><strong>{edit.name}</strong>{treeName(edit.node) && <em>{treeName(edit.node)}</em>}{edit.detail && <span className="edit-detail">{edit.detail}</span>}</span><ChevronRight size={14} />
             </button>
           })}
         </div>}
@@ -90,14 +92,14 @@ export function TreeChat({ tree, turns, areas, isBusy, children, onClose, onResu
           {!!unresolved(review) && <small>{unresolved(review)} unresolved</small>}
         </div> : <p className="review-state">{review.status === 'applied' && <Check size={13} />}{review.status === 'applied' ? 'Applied' : review.status === 'discarded' ? 'Discarded' : 'Revised'}</p>}
       </>}
-      {legacy && <ConflictRow conflict={{ ...legacy, node: f.turn?.node ?? '.', answer: legacy.answered }} name={names.get(f.turn?.node ?? '.') ?? tree}
+      {legacy && <ConflictRow conflict={{ ...legacy, node: f.turn?.node ?? '.', answer: legacy.answered }} name={names.get(f.turn?.node ?? '.') ?? project}
         locked={!!legacy.answered || busy} onVisit={() => onVisit(f, f.turn?.node ?? '.', false)} onAnswer={s => onLegacyAnswer(f, s)} />}
       {!!f.turn?.changes.length && <ul className="ncchanges">{f.turn.changes.map((c,i) => <li key={i}>{c}</li>)}</ul>}
     </section>
   }
   return <div id="planner-sidebar" className="planner-panels">
     <aside className="planner-panel review-panel" aria-label="Suggestions and conflicts">
-      <header className="planner-heading"><ListChecks size={17} /><div><h2>Suggestions &amp; conflicts</h2><span>{tree}</span></div>
+      <header className="planner-heading"><ListChecks size={17} /><div><h2>Suggestions &amp; conflicts</h2><span>{project}</span></div>
         <button className="iconbtn" title="Collapse planner" aria-label="Collapse planner" onClick={onClose}><PanelRightClose size={17} /></button>
       </header>
       {!!pending.length && <div className="planner-activity" role="status" aria-label="Planner activity">

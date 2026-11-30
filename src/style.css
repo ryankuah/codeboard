@@ -554,7 +554,7 @@ form textarea {
 .tree-scroll { flex: 1; min-height: 0; overflow: auto; }
 .branches { list-style: none; margin: 0; padding: 0 0 0 34px; }
 .branches > li { display: flex; align-items: center; position: relative; padding: 6px 0; }
-.tree-root { width: max-content; min-height: 100%; display: flex; align-items: center; padding: 24px 40px 52px; }
+.tree-root { width: max-content; min-height: 100%; display: flex; align-items: center; padding: 24px 0; }
 .branches:not(.tree-root) > li::before, .branches:not(.tree-root) > li::after {
   content: ''; position: absolute; left: -17px; border-left: 1px solid #4a4845;
 }
@@ -575,7 +575,7 @@ form textarea {
 .tree-workspace { flex: 1; min-height: 0; display: flex; position: relative; }
 .tree-heading { border-bottom: 1px solid var(--line); background: var(--bg); padding-block: 18px; }
 .planner-toggle { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; margin-left: auto; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
-.plan-layout { display: flex; align-items: flex-start; width: max-content; min-height: 100%; }
+.plan-layout { position: relative; display: flex; align-items: flex-start; gap: 70px; width: max-content; min-width: 100%; min-height: 100%; padding: 24px; }
 .plan-layout > .tree-root { align-self: stretch; }
 .canvas-zoom { display: flex; align-items: center; gap: 2px; flex-shrink: 0; border: 1px solid var(--line); border-radius: 6px; padding: 2px; }
 .canvas-zoom .iconbtn { width: 24px; height: 24px; }
@@ -592,7 +592,34 @@ form textarea {
 .flat-section .node-notes { margin-top: 5px; }
 .source-location { color: var(--muted); font-size: 11px; }
 .source-location:hover { text-decoration: underline; }
-.linked-child { text-align: left; }
+.tree-scroll::-webkit-scrollbar-corner { background: transparent; }
+.tree-scroll { cursor: grab; }
+.tree-scroll:active { cursor: grabbing; }
+.treecard { cursor: default; z-index: 1; }
+.treecard.connected { z-index: 2; }
+.treecard:active { cursor: default; }
+
+/* Connections of the selected node. */
+.link-lines { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.link-line { fill: none; stroke: #d99a66; stroke-width: calc(1.5px / var(--zoom, 1)); opacity: .85; }
+.link-lines marker path { fill: #d99a66; }
+.treecard.faded { opacity: .3; }
+.treecard.faded:hover { opacity: .75; }
+.treecard.connected { border-color: #b98459; }
+.link-label { position: absolute; z-index: 2; left: 10px; bottom: calc(100% - 9px); max-width: calc(100% + 20px); display: flex; gap: 5px; padding: 1px 6px; border-radius: 5px; background: #3a2c22; color: #f3c8a4; font-size: 11px; line-height: 1.35; white-space: nowrap; }
+.link-label span { overflow: hidden; text-overflow: ellipsis; }
+.link-label b { font-weight: 600; }
+.link-summary { display: inline-flex; align-items: center; gap: 2px; border: 1px solid #5a4636; border-radius: 6px; padding: 2px; font-size: 12px; color: #f0c29f; min-width: 0; }
+.link-summary > button:first-child { display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link-summary .iconbtn { width: 22px; height: 22px; }
+
+/* Zoomed out, a card is its title. */
+.overview .card-detail, .overview .cardhead .iconbtn { display: none; }
+.overview .treecard { width: 270px; }
+.overview .node-name { font-size: 25px; line-height: 1.2; }
+.overview .link-label { font-size: 17px; max-width: 390px; }
+.overview .preview-tag { font-size: 19px; }
+.edit-row em { margin-left: 6px; color: var(--muted); font-size: 11px; font-style: normal; }
 
 /* Reviews and conversation scroll independently beside the tree. */
 .planner-panels {

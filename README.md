@@ -16,10 +16,11 @@ The planner points back to the pickup rule and asks how the two should fit toget
 
 ## How it works
 
-- **Start with a blank tree.** Give it a subject, such as game design, story lore, or architecture. A project can hold several trees. You can start planning before you have a codebase.
+- **Start with a blank tree.** Give it a subject, such as game design, story lore, or architecture. A project can hold several trees side by side on one canvas. Create one from the sidebar or ask the planner for it. You can start planning before you have a codebase.
 - **Think out loud.** Add something you forgot, change your mind, or ask what you might be missing. You can keep talking while the planner works. Corrections steer the relevant request, dependent questions wait for its answer, and separate ideas run in parallel.
 - **Keep shared decisions in one place.** When the same rule turns up in several branches, the planner asks whether it should become a shared default. Each child can record what differs. The planner follows links across trees when checking what a change would affect.
-- **Review suggestions and conflicts.** Questions and answers appear in **Chat**. A separate panel shows working requests and groups proposed edits by request. Click an edit to visit its node. If it conflicts with an earlier decision, follow the link to that rule and choose a resolution or write your own. **Apply changes** saves the edits you reviewed.
+- **See what connects.** Each node has one home. Select a node, and lines show what it connects to in every tree while the rest fades. A screen in a UI tree can point at the game rule it shows. Zoom out and cards shrink to their titles.
+- **Review suggestions and conflicts.** Questions and answers appear in **Chat**. A separate panel shows working requests and groups proposed edits by request. Click an edit to visit its node. If it conflicts with an earlier decision, follow the link to that rule and choose a resolution or write your own. **Apply changes** saves the edits you reviewed. Other proposals stay ready unless something they rely on changed.
 
 ## Install on macOS
 

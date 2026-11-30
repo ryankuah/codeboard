@@ -1,5 +1,4 @@
 import type { FeedItem, Project } from './model.ts'
-import { treeOfTurn } from './trees.ts'
 
 export function requestChain(feed: FeedItem[], item?: FeedItem) {
   const result: FeedItem[] = []
@@ -27,8 +26,8 @@ export function workContext(p: Project, item: FeedItem): string {
   const candidates = p.feed.filter(f => item.candidates?.includes(f.id))
   if (!candidates.length) return ''
   return [
-    'Before using tools, decide whether the new message continues one of these in-flight requests. Match the actual topic, intent and references. A common tree alone is insufficient.',
-    ...candidates.map(f => JSON.stringify({ id: f.id, tree: treeOfTurn(f), node: f.here, requests: requestChain(p.feed, f).map(x => x.message) })),
+    'Before using tools, decide whether the new message continues one of these in-flight requests. Match the actual topic, intent and references. A shared branch alone is insufficient.',
+    ...candidates.map(f => JSON.stringify({ id: f.id, node: f.here, requests: requestChain(p.feed, f).map(x => x.message) })),
     'For a correction, replacement or clarification that changes ongoing work, return only "@route steer ID". For an additional step or question that depends on its result, return only "@route queue ID". Use the exact matching request ID. In either case stop before editing.',
     'For independent work, proceed immediately in this draft and return the normal proposal or answer. Do not incorporate unrelated unfinished work.',
   ].join('\n')

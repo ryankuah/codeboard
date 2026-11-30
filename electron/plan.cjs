@@ -57,7 +57,6 @@ function draftDir(project, work) {
   return path.join(app.getPath('userData'), 'planner-drafts', path.basename(dirOf(project)))
 }
 const indexFiles = files => new Map(files.map(f => [f.path, f.text]))
-const sameFiles = (a, b) => a.size === b.size && [...a].every(([key, value]) => b.get(key) === value)
 
 // Keep the review recoverable even if the app closes between two node writes.
 const journalOf = project => path.join(dirOf(project), '.git', 'codeboard-applying.json')
@@ -153,20 +152,17 @@ const ops = {
   readDraft({ project, work }) {
     return readTree(draftDir(project, work))
   },
-  applyReview({ project, base, edits }) {
+  applyReview({ project, base, edits, depends = [] }) {
     const baseline = indexFiles(ops.readAt({ project, commit: base }))
-    const expected = new Map(baseline)
     for (const edit of edits) {
       const parts = edit.path.split('/')
       if (parts.pop()?.toLowerCase() !== 'readme.md' || parts.some(p => !p || p.startsWith('.') || p.includes('\\'))) throw new Error('Invalid node path')
       inside(project, edit.path)
-      if (edit.text === null) expected.delete(edit.path)
-      else if (typeof edit.text === 'string') expected.set(edit.path, edit.text)
-      else throw new Error('Invalid node content')
+      if (edit.text !== null && typeof edit.text !== 'string') throw new Error('Invalid node content')
     }
     const current = indexFiles(ops.read({ project }))
-    if (sameFiles(current, expected)) return 'applied'
-    if (!sameFiles(current, baseline)) return 'stale'
+    if (edits.every(edit => (current.get(edit.path) ?? null) === edit.text)) return 'applied'
+    if ([...edits.map(edit => edit.path), ...depends].some(p => current.get(p) !== baseline.get(p))) return 'stale'
     const journal = journalOf(project)
     replaceText(journal, JSON.stringify(edits.map(edit => ({ ...edit, before: current.get(edit.path) ?? null }))))
     try {

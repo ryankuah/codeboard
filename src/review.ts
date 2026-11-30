@@ -1,6 +1,7 @@
 import type { Area } from './model.ts'
 import { planChanges, treeFromFiles } from './planfs.ts'
 import type { DraftSeed, PlanFile } from './planfs.ts'
+import { dependenciesOf } from './links.ts'
 import { treeOfNode } from './trees.ts'
 
 export type Decision = { node: string; question: string; options: string[]; answer?: string }
@@ -66,12 +67,13 @@ export function buildReview(base: string, before: PlanFile[], draft: PlanFile[],
   const areas = new Map(treeFromFiles(draft).areas.map(a => [a.id, a]))
   if (annotations.conflicts.some(c => !prior.has(c.node))) throw new Error('A conflict refers to an unknown rule.')
   const roots = new Set([...prior.keys()].map(treeOfNode))
+  const started = new Set([...areas.keys()].filter(id => /^trees\/[^/]+$/.test(id)))
   const edits: NodeEdit[] = []
   for (const path of new Set([...next.keys(), ...old.keys()])) {
     if (next.get(path) === old.get(path)) continue
     const node = path.replace(/\/?README\.md$/i, '') || '.'
     const kind = !old.has(path) ? 'Add' : !next.has(path) ? 'Remove' : 'Change'
-    if ((roots.size && !roots.has(treeOfNode(node))) || (kind === 'Remove' && roots.has(node))) throw new Error('Draft changes must stay inside existing trees.')
+    if ((roots.size && !roots.has(treeOfNode(node)) && !started.has(treeOfNode(node))) || (kind === 'Remove' && roots.has(node))) throw new Error('Draft changes must stay inside a tree.')
     const area = areas.get(node)
     const previous = prior.get(node)
     const existingQuestions = new Set(previous?.items?.filter(i => i.kind === 'open').map(i => i.text))
@@ -84,6 +86,23 @@ export function buildReview(base: string, before: PlanFile[], draft: PlanFile[],
   if (annotations.verdict === 'blocked' && !annotations.conflicts.length) throw new Error('The planner flagged a conflict without identifying its rule.')
   if (edits.length && !annotations.conflicts.length && annotations.verdict !== 'ready') throw new Error('The planner did not complete its conflict check.')
   return { base, steps: annotations.steps, edits, conflicts: annotations.conflicts, status: 'ready' }
+}
+
+/** Files that must be unchanged for this proposal to still hold. Edits elsewhere leave it ready to apply. */
+export function dependencyPaths(before: PlanFile[], current: PlanFile[], review: Review): string[] {
+  const proposed = new Map(before.map(f => [f.path, f.text]))
+  for (const edit of review.edits) {
+    if (edit.text === null) proposed.delete(edit.path)
+    else proposed.set(edit.path, edit.text)
+  }
+  const nodes = [...review.edits, ...review.conflicts].map(x => x.node)
+  const after = [...proposed].map(([path, text]) => ({ path, text }))
+  const needed = new Set<string>()
+  // The current tree is included so a rule added since the proposal was drafted is also checked.
+  for (const files of [before, current, after]) {
+    for (const id of dependenciesOf(treeFromFiles(files).areas, nodes)) needed.add(id)
+  }
+  return [...new Set([...before, ...current].map(f => f.path))].filter(path => needed.has(path.replace(/\/?README\.md$/i, '') || '.'))
 }
 
 /** Overlay only while inspecting a review. Include removed nodes so their rows have a destination. */

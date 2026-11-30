@@ -14,7 +14,9 @@ import {
 } from './live.ts'
 import type { Bridge, Show } from './live.ts'
 import { turnPrompt } from './lead.ts'
-import { memoryPlan } from './planfs.ts'
+import { memoryPlan, treeFromFiles } from './planfs.ts'
+import { linksOf, shownAt } from './links.ts'
+import { buildReview, dependencyPaths, readAnnotations } from './review.ts'
 import type { PlanFile } from './planfs.ts'
 
 const T = Date.UTC(2026, 10, 26, 9)
@@ -352,4 +354,55 @@ test('only user-added connections survive loading and offline trees still initia
   assert.equal(jobsFor(p, undefined, T)[0]?.key, p.id + ':plan')
   const { p: initialized } = ready()
   assert.deepEqual(jobsFor(ask(initialized, 'Please plan').p, undefined, T), [])
+})
+
+const LIFE: PlanFile[] = [
+  ['trees/game', '# Game'],
+  ['trees/game/people', '# People'],
+  ['trees/game/people/hearts', '---\nshared: true\n---\n# Hearts'],
+  ['trees/game/people/borrowing', '---\nshared: true\n---\n# Borrowing\n\n## Relationships\n### sets limits using\n- [[trees/game/people/hearts]]'],
+  ['trees/game/people/parents', '# Parents\n\n## Adds to [[trees/game/people/hearts]]\n\nAt least 7.'],
+  ['trees/game/time', '# Time'],
+  ['trees/ui', '# UI'],
+  ['trees/ui/menu', '# People menu\n\n## Relationships\n### shows\n- [[trees/game/people/borrowing]]'],
+].map(([id, text]) => ({ path: id + '/README.md', text }))
+
+test('selecting a node finds its connections in every tree, and folded ends fall back to a drawn ancestor', () => {
+  const { areas } = treeFromFiles(LIFE)
+  const text = (id: string) => linksOf(areas, id).map(l => [l.source, l.reason, l.target].join(' '))
+  const shows = 'trees/ui/menu shows trees/game/people/borrowing'
+  assert.deepEqual(text('trees/ui/menu'), [shows])
+  assert.deepEqual(text('trees/game/people'), [shows], 'a card includes its sections, without redrawing its own branch')
+  assert.deepEqual(text('trees/game/people/borrowing'), ['trees/game/people/borrowing sets limits using trees/game/people/hearts', shows])
+  assert.deepEqual(text('trees/game/time'), [])
+  assert.equal(shownAt(areas, new Set(['trees/game', 'trees/ui']), 'trees/game/people/borrowing'), 'trees/game')
+})
+
+test('a proposal goes stale only when something it edits or depends on changed', async () => {
+  const propose = (path: string, text: string) => {
+    const draft = [...LIFE.filter(f => f.path !== path), { path, text }]
+    return buildReview('base', LIFE, draft, readAnnotations('@review ready'))
+  }
+  async function outcome(changed: PlanFile, review: ReturnType<typeof propose>) {
+    const plan = memoryPlan()
+    await plan.init('p', LIFE)
+    const base = await plan.snapshot('p', 'base')
+    await plan.write('p', changed.path, { text: changed.text })
+    const depends = dependencyPaths(LIFE, await plan.read('p'), review)
+    const result = await plan.applyReview('p', base, review.edits, depends)
+    assert.equal(plan.files('p').get(changed.path), changed.text, 'the other edit is kept')
+    return result
+  }
+  const parents = propose('trees/game/people/parents/README.md', '# Parents\n\n## Adds to [[trees/game/people/hearts]]\n\nAt least 6.')
+  const at = (id: string, text: string) => ({ path: id + '/README.md', text })
+  assert.equal(await outcome(at('trees/ui/menu', '# Contacts'), parents), 'applied')
+  assert.equal(await outcome(at('trees/game/time', '# Clock'), parents), 'applied')
+  assert.equal(await outcome(at('trees/game/people/hearts', '---\nshared: true\n---\n# Hearts\n\nCapped at 5.'), parents), 'stale')
+  assert.equal(await outcome(at('trees/game/people/parents', '# Guardians'), parents), 'stale')
+  assert.equal(await outcome(at('trees/game/people/gifts', '---\nshared: true\n---\n# Gifts'), parents), 'stale', 'a new rule on an ancestor reaches it')
+  const screen = propose('trees/ui/loan/README.md', '# Loan screen\n\n## Relationships\n### shows\n- [[trees/game/people/borrowing]]')
+  assert.equal(await outcome(at('trees/game/people/borrowing', '---\nshared: true\n---\n# Lending'), screen), 'stale', 'a link added by the proposal counts')
+  assert.equal(await outcome(at('trees/game/people/parents', '# Guardians'), screen), 'applied')
+  assert.equal(propose('trees/sound/README.md', '# Sound').edits[0].kind, 'Add')
+  assert.throws(() => propose('loose/README.md', '# Loose'), /inside a tree/)
 })

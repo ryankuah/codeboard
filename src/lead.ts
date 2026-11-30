@@ -20,7 +20,9 @@ export type Turn = {
 
 /** The project with its nodes read from the plan folder. */
 export function loadPlan(project: Project, files: PlanFile[], now = Date.now()): Project {
-  return { ...structuredClone(project), areas: treeFromFiles(files, project.areas, now).areas }
+  const out = { ...structuredClone(project), areas: treeFromFiles(files, project.areas, now).areas }
+  out.treeOrder = treesOf(out).map(t => t.id)
+  return out
 }
 
 // ─── What the lead sees ─────────────────────────────────────────────────────
@@ -32,9 +34,7 @@ export const LEAD_ROLE = [
 
 export function turnPrompt(p: Project, f: FeedItem, dir: string, first: boolean) {
   const trees = treesOf(p)
-  const tree = treeOfTurn(f)
-  const name = trees.find((t) => t.id === tree)?.name ?? p.name
-  const node = f.here ?? tree
+  const node = f.here
   const systems = systemsOf(p.areas)
   const prior = p.feed.find((x) => x.id === f.answering)
   const previous = p.feed.find(x => x.id === f.revises)
@@ -47,21 +47,19 @@ export function turnPrompt(p: Project, f: FeedItem, dir: string, first: boolean)
     ancestor = p.feed.find(x => x.id === ancestor?.revises)
   }
   const history = p.feed.slice(0, p.feed.findIndex((item) => item.id === f.id))
-    .filter((item) => item.turn && treeOfTurn(item) === tree).slice(-6)
+    .filter((item) => item.turn).slice(-6)
   return [
     ...(first ? [LEAD_ROLE, PLAN_FORMAT] : []),
     'New message from the user:',
     `“${f.message}”`,
     `The plan is the folder ${dir}`,
-    `Active tree: ${tree}`,
-    `Tree title: ${name}`,
-    `Selected node: ${node}`,
+    node ? `Selected node: ${node}` : 'Selected node: none',
     ...(f.create ? [`Create a child of ${f.create.under ?? node} using the user's description.`] : []),
     ...(previous?.turn?.review ? [
       'Revise the original proposal against this fresh copy. Carry forward the entire request and all choices. Stage the resulting edits, including effects on related nodes.',
       ...decisions,
     ] : []),
-    ...(history.length ? ['Recent conversation in the active tree:', ...history.flatMap(item => {
+    ...(history.length ? ['Recent conversation:', ...history.flatMap(item => {
       const review = item.turn?.review
       return [
         `User: ${item.message}\nPlanner: ${item.text}`,
@@ -84,9 +82,9 @@ export function turnPrompt(p: Project, f: FeedItem, dir: string, first: boolean)
     ]),
     'When proposing a change, read the owning node and follow relevant named relationships in either direction, including across branches. Trace through intermediate decisions where the effect continues. Explain which local rules would be affected and why, preserving their thresholds and exceptions unless the user changes them.',
     'Read relevant plan node files across all trees, including their full text. Use only established decisions as constraints. Open questions are undecided.',
-    'Build within the active tree. Its root README.md uses the tree title. Place each new child inside its parent folder. Put shared rules on their owner and use-specific decisions on the relevant child. Answer questions without inventing decisions.',
+    'The user sees every tree on one canvas. The selected node is where they are looking, and a message may concern other trees. Put each decision in the tree whose subject it belongs to. One request may edit several trees. A tree root README.md uses the tree title. Place each new child inside its parent folder. Put shared rules on their owner and use-specific decisions on the relevant child. Answer questions without inventing decisions.',
     prior?.turn?.conflict
-      ? `The user is resolving this conflict: “${prior.turn.conflict.question}”. The existing rule is in ${prior.turn.node ?? tree}. Their original proposal was “${prior.message}”. Apply the chosen resolution. Keeping the rule leaves it intact. Record a scoped exception where it applies and link it to the rule it qualifies if the owner is another node. A rule change updates the owning node even if it is in a sibling tree. Mention other decisions that may need review.`
+      ? `The user is resolving this conflict: “${prior.turn.conflict.question}”. The existing rule is in ${prior.turn.node ?? treeOfTurn(prior)}. Their original proposal was “${prior.message}”. Apply the chosen resolution. Keeping the rule leaves it intact. Record a scoped exception where it applies and link it to the rule it qualifies if the owner is another node. A rule change updates the owning node even if it is in a sibling tree. Mention other decisions that may need review.`
       : 'Identify every contradiction with established decisions. Name the exact existing rule and the requested change. Offer concrete alternatives for each, including a scoped exception when appropriate and changing the owning rule when warranted. Check effective defaults and exclusions.',
     'First break the request into concrete decisions. Then explore the relevant README files, parent sections, participants and linked branches. The folder is an isolated draft. Stage the proposed additions and edits there, including a tentative version of contested changes. Never access a different folder. For a question alone, answer without editing.',
     'Choose the output by intent. When the user only wants information, explanation, or advice, answer in plain language without editing the draft. End with a separate @answer line and no proposal annotations. A request such as “could you add this?” is a change, even if phrased as a question. If the user asks for both an explanation and a change, return a proposal.',

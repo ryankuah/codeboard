@@ -5,7 +5,7 @@ export type PlanFile = { path: string; text: string }
 export const ROOT = '.'
 
 export const PLAN_FORMAT = [
-  'Each tree has a named root folder. Its README.md describes the root. A child lives in a subfolder of its parent and has its own README.md. Use short kebab-case folder names. Never move or rename a tree root folder.',
+  'Each tree has a named root folder. Its README.md describes the root. A child lives in a subfolder of its parent and has its own README.md. Use short kebab-case folder names. Never move or rename a tree root folder. Start a new tree, as trees/<name>/README.md, only when the user asks for one. All trees share one canvas and every node has exactly one home. When a node in one tree concerns a node in another, such as a screen that shows a game rule, link to it under ## Relationships. Never copy the other decision.',
   'Write a # title, a short description, and a ## Notes list. Keep each decision on its owning node. Keep unresolved questions in the planner conversation.',
   'For an agreed shared default, choose the lowest parent where it applies. Give the system one child folder there with YAML frontmatter shared: true. Its README holds the common rules. All sections are flat and always visible on their owner card. Write component details directly into the section description or Notes. Never create subsections. Keep the section folder ID stable for links and edits. Ordinary children, including future children, inherit it through their branch. Shared definitions start a separate scope.',
   'For a local rule or one shared by specific participants, use section: true instead of shared: true. Its owner is its parent folder. Under ## Relationships use ### applies to and exact target ID bullets for each confirmed participant. This targets only the named nodes, including across branches. A section with no targets describes the owner alone. Preserve the difference between a confirmed participant and a hypothetical one.',
@@ -368,7 +368,8 @@ export interface PlanStore {
   restore(project: string, commit: string): Promise<void>
   prepareDraft(project: string, message: string, work?: string, inherit?: DraftSeed, round?: number): Promise<{ base: string; dir: string; files: PlanFile[]; inherited: boolean }>
   readDraft(project: string, work?: string): Promise<PlanFile[]>
-  applyReview(project: string, base: string, edits: { path: string; text: string | null }[]): Promise<'applied' | 'stale'>
+  /** Stale when an edited file, or one it depends on, has changed since `base`. */
+  applyReview(project: string, base: string, edits: { path: string; text: string | null }[], depends: string[]): Promise<'applied' | 'stale'>
   watch?(project: string): Promise<void>
 }
 
@@ -412,17 +413,15 @@ export function memoryPlan() {
       return { base, dir: '/drafts/' + key, files: seed, inherited }
     },
     async readDraft(project, work) { return list('draft:' + project + (work ? '/' + work : '')) },
-    async applyReview(project, base, edits) {
+    async applyReview(project, base, edits, depends) {
       const current = of(project)
       const original = new Map(snaps.get(base)?.map(f => [f.path, f.text]))
-      const expected = new Map(original)
+      if (edits.every(e => (current.get(e.path) ?? null) === e.text)) return 'applied'
+      if ([...edits.map(e => e.path), ...depends].some(path => current.get(path) !== original.get(path))) return 'stale'
       for (const e of edits) {
-        if (e.text === null) expected.delete(e.path)
-        else expected.set(e.path, e.text)
+        if (e.text === null) current.delete(e.path)
+        else current.set(e.path, e.text)
       }
-      const matches = (m: Map<string, string>) => m.size === current.size && [...m].every(([k, v]) => current.get(k) === v)
-      if (!matches(expected) && !matches(original)) return 'stale'
-      files.set(project, expected)
       return 'applied'
     },
     async readAt(_project, commit) {

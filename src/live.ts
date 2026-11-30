@@ -4,7 +4,7 @@ import { currentTarget, readRoute, requestChain, waitingForContext, workContext 
 import type { Area, Connection, FeedItem, Project, ProviderKind, ThreadRef, Workspace } from './model.ts'
 import { applyReply, loadPlan, parseReply, turnPrompt } from './lead.ts'
 import { connectInFile, readmeOf, treeFromFiles } from './planfs.ts'
-import { buildReview, readAnnotations, unchangedDraft, unresolved } from './review.ts'
+import { buildReview, dependencyPaths, readAnnotations, unchangedDraft, unresolved } from './review.ts'
 import type { PlanFile, PlanStore } from './planfs.ts'
 
 // ─── Agent bridge ────────────────────────────────────────────────────────────
@@ -99,7 +99,7 @@ export function planStore(): PlanStore | undefined {
     restore: (project, commit) => call('restore', { project, commit }),
     prepareDraft: (project, message, work, inherit, round) => call('prepareDraft', { project, message, work, inherit, round }),
     readDraft: (project, work) => call('readDraft', { project, work }),
-    applyReview: (project, base, edits) => call('applyReview', { project, base, edits }),
+    applyReview: (project, base, edits, depends) => call('applyReview', { project, base, edits, depends }),
     watch: (project) => call('watch', { project }),
   }
 }
@@ -277,7 +277,8 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
         if (next.applies) {
           const review = p.feed.find(x => x.id === next.applies)?.turn?.review
           const allowed = review && review.status === 'ready' && !review.conflicts.length && review.edits.length
-          const status = allowed ? await b.plan.applyReview(p.id, review.base, review.edits.map(({ path, text }) => ({ path, text }))) : undefined
+          const status = allowed ? await b.plan.applyReview(p.id, review.base, review.edits.map(({ path, text }) => ({ path, text })),
+            dependencyPaths(await b.plan.readAt(p.id, review.base), await b.plan.read(p.id), review)) : undefined
           const files = await b.plan.read(p.id)
           return project => {
             const out = loadPlan(project, files)

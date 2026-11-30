@@ -13,7 +13,9 @@ export function treesOf(p: Project): PlanTree[] {
     if (!trees.has(id)) trees.set(id, { id, name: p.areas.find((a) => a.id === id)?.name ?? (id === ROOT ? p.name : id.split('/').pop()!) })
   }
   if (!trees.size && p.feed.some((f) => f.message)) trees.set(ROOT, { id: ROOT, name: p.name })
-  return [...trees.values()]
+  const order = p.treeOrder ?? []
+  const at = (id: string) => order.includes(id) ? order.indexOf(id) : order.length
+  return [...trees.values()].sort((a, b) => at(a.id) - at(b.id))
 }
 
 export function addTree(p: Project, name: string): Project {
@@ -22,6 +24,13 @@ export function addTree(p: Project, name: string): Project {
   let id = base
   for (let n = 2; used.has(id); n++) id = base + '-' + n
   return { ...p, trees: [...(p.trees ?? []), { id, name }], activeTree: id }
+}
+
+/** Every tree a message concerns: what it was sent about, what it would edit, and the rules it conflicts with. */
+export function treesOfTurn(f: FeedItem): Set<string> {
+  const review = f.turn?.review
+  const nodes = review ? [...review.edits, ...review.conflicts].map(x => x.node) : []
+  return new Set(nodes.length ? nodes.map(treeOfNode) : [treeOfTurn(f)])
 }
 
 export function treeOfTurn(f: FeedItem) {
@@ -40,6 +49,11 @@ export function ancestorsOf(areas: Area[], id: string): string[] {
     if (current === root || byId.has(current)) parents.push(current)
   }
   return parents
+}
+
+/** The node one step up, or undefined at a tree root. */
+export function parentOf(areas: Area[], id: string): string | undefined {
+  return ancestorsOf(areas, id)[0]
 }
 
 // Older plan folders can contain intermediate directories without a node file.

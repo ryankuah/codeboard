@@ -130,6 +130,8 @@ export type Project = {
   live?: LiveLink
   trees?: PlanTree[]
   activeTree?: string
+  /** Left to right on the canvas. New trees join at the end. */
+  treeOrder?: string[]
   collapsed?: string[]
   systemFilters?: Record<string, string[]>
 }
