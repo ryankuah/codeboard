@@ -48,9 +48,9 @@ test('a new project is empty; trees are user-named and have independent folders'
 test('folder ancestry builds a tree and isolates siblings; legacy plans retain their root', () => {
   const p = loadPlan(blank(), [...rules, { path: 'README.md', text: '# Earlier plan' },
     { path: 'systems/checkout/README.md', text: '# Checkout' }])
-  assert.deepEqual(treesOf(p).map((t) => t.name), ['Earlier plan', 'Quests', 'Story lore'])
+  assert.deepEqual(treesOf(p).map((t) => t.name), ['Story lore', 'Earlier plan', 'Quests'])
   const added = loadPlan(p, [...rules, { path: 'README.md', text: '# Earlier plan' }, { path: 'trees/art/README.md', text: '# Art' }])
-  assert.deepEqual(treesOf(added).map((t) => t.name), ['Earlier plan', 'Quests', 'Story lore', 'Art'], 'a new tree joins at the end')
+  assert.deepEqual(treesOf(added).map((t) => t.name), ['Story lore', 'Earlier plan', 'Quests', 'Art'], 'a new tree joins at the end')
   const branches = branchesOf(p.areas, lore)
   assert.deepEqual([...branches.keys()], [lore, lore + '/magic'])
   assert.equal(branches.get(lore + '/magic')?.[0].id, healing)

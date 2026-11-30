@@ -130,8 +130,8 @@ export type Project = {
   live?: LiveLink
   trees?: PlanTree[]
   activeTree?: string
-  /** Left to right on the canvas. New trees join at the end. */
-  treeOrder?: string[]
+  /** Left to right on the canvas. Starts with the largest tree; new trees join at the end. */
+  canvasOrder?: string[]
   collapsed?: string[]
   /** Sections filtering the canvas. */
   filters?: string[]

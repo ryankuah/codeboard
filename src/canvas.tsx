@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
-import { ChevronDown, ChevronRight, Link2, ListFilter, MessageSquare, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, GitBranch, Link2, ListFilter, MessageSquare, X } from 'lucide-react'
 import type { Area, PlanTree, Project } from './model'
 import { NodeText } from './text'
 import type { PlanContext } from './text'
@@ -57,9 +57,7 @@ export function Canvas({ p, trees, here, onSelect, onNavigate, onFilter, onFold,
   const zoom = useRef<ZoomHandle>(null)
   const drag = useRef<{ x: number; y: number; left: number; top: number; moved: boolean }>(undefined)
   const filled = p.areas.length > 0
-  useEffect(() => {
-    if (filled && !here) viewport.current?.querySelector('[data-node="' + CSS.escape(p.activeTree ?? trees[0].id) + '"]')?.scrollIntoView({ block: 'center', inline: 'start' })
-  }, [filled])
+  useEffect(() => { if (filled && !here) zoom.current?.fit() }, [filled])
   useEffect(() => {
     if (reveal && here) viewport.current?.querySelector('[data-node="' + CSS.escape(here) + '"]')?.scrollIntoView({ block: 'center', inline: 'center' })
   }, [reveal])
@@ -170,12 +168,13 @@ export function Canvas({ p, trees, here, onSelect, onNavigate, onFilter, onFold,
     }
     const connected = labels.get(id) ?? (labels.size ? undefined : view?.linked.get(id))
     return <li key={id}>
-      <article className={'treecard' + (here === id ? ' selected' : '') + (connected ? ' connected' : '') + (faded(id) ? ' faded' : '')}
+      <article className={'treecard' + (trees.some(t => t.id === id) ? ' root' : '') + (here === id ? ' selected' : '') + (connected ? ' connected' : '') + (faded(id) ? ' faded' : '')}
         aria-label={name} data-node={id} onClick={() => onSelect(id)}>
         {connected && <div className="link-label" title={connected.join('\n')}>
           <span>{connected[0]}</span>{connected.length > 1 && <b>+{connected.length - 1}</b>}
         </div>}
         <div className="cardhead">
+          {trees.some(t => t.id === id) && <GitBranch size={14} />}
           <button className="node-name" aria-pressed={here === id} onClick={e => { e.stopPropagation(); onSelect(id) }}>{name}</button>
           {foldable && <button className="iconbtn" aria-label={(open ? 'Collapse ' : 'Expand ') + name}
             aria-expanded={open} onClick={e => { e.stopPropagation(); onFold(id) }}>

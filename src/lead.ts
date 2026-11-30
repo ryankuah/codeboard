@@ -21,7 +21,7 @@ export type Turn = {
 /** The project with its nodes read from the plan folder. */
 export function loadPlan(project: Project, files: PlanFile[], now = Date.now()): Project {
   const out = { ...structuredClone(project), areas: treeFromFiles(files, project.areas, now).areas }
-  out.treeOrder = treesOf(out).map(t => t.id)
+  out.canvasOrder = treesOf(out).map(t => t.id)
   return out
 }
 

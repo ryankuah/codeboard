@@ -564,7 +564,13 @@ form textarea {
 .branches > li:last-child::after { display: none; }
 .treecard:has(+ .branches)::after { content: ''; position: absolute; right: -18px; top: 50%; width: 17px; border-top: 1px solid #4a4845; }
 .treecard { position: relative; width: 235px; padding: 12px 15px; border: 1px solid #38393f; border-radius: 9px; background: #1c1d20; font-size: 13px; line-height: 1.48; overflow-wrap: anywhere; }
-.treecard.selected { border-color: #967154; }
+.treecard.root { background: #26211d; border-color: #57483c; }
+.treecard.root > .cardhead > svg { color: var(--orange); }
+.overview .treecard.root > .cardhead > svg { width: 24px; height: 24px; }
+/* A rule between trees. */
+.tree-root + .tree-root { position: relative; }
+.tree-root + .tree-root::before { content: ''; position: absolute; left: -75px; top: 0; bottom: 0; border-left: calc(1px / var(--zoom, 1)) dashed #4a4845; }
+.treecard.selected { border-color: #b98459; }
 .cardhead { display: flex; align-items: center; gap: 6px; }
 .node-name { flex: 1; padding: 0; text-align: left; font-weight: 600; overflow-wrap: anywhere; }
 .treecard p, .node-page { margin-top: 8px; color: #b8bac1; }
@@ -575,7 +581,7 @@ form textarea {
 .tree-workspace { flex: 1; min-height: 0; display: flex; position: relative; }
 .tree-heading { border-bottom: 1px solid var(--line); background: var(--bg); padding-block: 18px; }
 .planner-toggle { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; margin-left: auto; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
-.plan-layout { position: relative; display: flex; align-items: flex-start; gap: 70px; width: max-content; min-width: 100%; min-height: 100%; padding: 24px; }
+.plan-layout { position: relative; display: flex; align-items: flex-start; gap: 150px; width: max-content; min-width: 100%; min-height: 100%; padding: 24px; }
 .plan-layout > .tree-root { align-self: stretch; }
 .canvas-zoom { display: flex; align-items: center; gap: 2px; flex-shrink: 0; border: 1px solid var(--line); border-radius: 6px; padding: 2px; }
 .canvas-zoom .iconbtn { width: 24px; height: 24px; }

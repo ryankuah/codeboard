@@ -13,8 +13,9 @@ export function treesOf(p: Project): PlanTree[] {
     if (!trees.has(id)) trees.set(id, { id, name: p.areas.find((a) => a.id === id)?.name ?? (id === ROOT ? p.name : id.split('/').pop()!) })
   }
   if (!trees.size && p.feed.some((f) => f.message)) trees.set(ROOT, { id: ROOT, name: p.name })
-  const order = p.treeOrder ?? []
-  const at = (id: string) => order.includes(id) ? order.indexOf(id) : order.length
+  const order = p.canvasOrder
+  const size = (id: string) => p.areas.filter(a => treeOfNode(a.id) === id).length
+  const at = (id: string) => !order ? -size(id) : order.includes(id) ? order.indexOf(id) : order.length
   return [...trees.values()].sort((a, b) => at(a.id) - at(b.id))
 }
 
