@@ -128,7 +128,7 @@ const ops = {
     const dir = draftDir(project, work)
     const previous = prepared.get(dir)
     if (work && previous?.round === round) {
-      return { base: previous.base, dir, files: ops.readAt({ project, commit: previous.base }) }
+      return { base: previous.base, inherited: previous.inherited, dir, files: ops.readAt({ project, commit: previous.base }) }
     }
     recoverReview(project)
     const base = ops.snapshot({ project, message })
@@ -140,14 +140,15 @@ const ops = {
       fs.mkdirSync(path.dirname(at), { recursive: true })
       fs.writeFileSync(at, f.text)
     }
-    if (inherit && /^[0-9a-f]{7,40}$/.test(inherit.base) && git(dirOf(project), 'rev-parse', base + '^{tree}') === git(dirOf(project), 'rev-parse', inherit.base + '^{tree}')) {
+    const inherited = !!inherit && /^[0-9a-f]{7,40}$/.test(inherit.base) && git(dirOf(project), 'rev-parse', base + '^{tree}') === git(dirOf(project), 'rev-parse', inherit.base + '^{tree}')
+    if (inherited) {
       for (const edit of inherit.edits) {
         const target = path.join(dir, path.relative(dirOf(project), inside(project, edit.path)))
         replaceText(target, edit.text)
       }
     }
-    if (work) prepared.set(dir, { round, base })
-    return { base, dir, files }
+    if (work) prepared.set(dir, { round, base, inherited })
+    return { base, dir, files, inherited }
   },
   readDraft({ project, work }) {
     return readTree(draftDir(project, work))

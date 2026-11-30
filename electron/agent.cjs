@@ -1,7 +1,8 @@
 // Direct agent runner for Codex, Claude Code, and Google Antigravity.
 // Replaces the T3 Code bridge: spawns the selected local agent CLI per turn,
 // applying the globally active connection & model to all planner chats.
-const { spawn } = require('node:child_process')
+const { spawn, execFile } = require('node:child_process')
+const exec = require('node:util').promisify(execFile)
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -39,7 +40,7 @@ const PROVIDERS = [
 ]
 
 const PROBE_TIMEOUT_MS = 8_000
-const MODEL_CACHE_TTL_MS = 5 * 60_000
+const SIGN_IN_TIMEOUT_MS = 5 * 60_000
 
 function buildEnv() {
   const cur = process.env.PATH || ''
@@ -255,7 +256,7 @@ function killQuietly(child) {
 }
 
 /** Queries live models from `codex app-server` via JSON-RPC `model/list`, falling back to `~/.codex/models_cache.json`. */
-function discoverCodexModels(bin, env) {
+function discoverCodexModels(bin, env, signal) {
   return new Promise((resolve) => {
     const models = []
     let settled = false
@@ -270,7 +271,7 @@ function discoverCodexModels(bin, env) {
 
     let child
     try {
-      child = spawn(bin, ['app-server'], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+      child = spawn(bin, ['app-server'], { env, signal, cwd: os.tmpdir(), stdio: ['pipe', 'pipe', 'pipe'] })
     } catch {
       resolve(readCodexModelsCache(env))
       return
@@ -322,6 +323,7 @@ function discoverCodexModels(bin, env) {
         }
       }
     })
+    child.stdin.on('error', () => done([]))
     child.on('error', () => done(models))
     child.on('close', () => done(models))
 
@@ -338,7 +340,7 @@ function discoverCodexModels(bin, env) {
 }
 
 /** Queries live models from Claude Code's local stream-json `initialize` handshake (no API turn). */
-function discoverClaudeModels(bin, env) {
+function discoverClaudeModels(bin, env, signal) {
   return new Promise((resolve) => {
     let settled = false
     const done = (list) => {
@@ -354,7 +356,7 @@ function discoverClaudeModels(bin, env) {
       child = spawn(
         bin,
         ['--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose', '--permission-mode', 'default', '--setting-sources', 'user'],
-        { env, stdio: ['pipe', 'pipe', 'pipe'] },
+        { env, signal, cwd: os.tmpdir(), stdio: ['pipe', 'pipe', 'pipe'] },
       )
     } catch {
       resolve([])
@@ -382,6 +384,7 @@ function discoverClaudeModels(bin, env) {
         }
       }
     })
+    child.stdin.on('error', () => done([]))
     child.on('error', () => done([]))
     child.on('close', () => done([]))
 
@@ -394,7 +397,7 @@ function discoverClaudeModels(bin, env) {
 }
 
 function antigravitySpawnConfig(rt, env) {
-  const args = rt.harness ? (process.platform === 'linux' ? ['--uid='] : []) : ['acp']
+  const args = rt.harness ? (process.platform === 'linux' ? ['--uid='] : []) : rt.acp ? ['acp'] : ['--acp']
   const spawnEnv = {
     ...env,
     ...(rt.harness ? { ANTIGRAVITY_HARNESS_PATH: rt.harness } : {}),
@@ -403,121 +406,73 @@ function antigravitySpawnConfig(rt, env) {
   return { args, env: spawnEnv }
 }
 
-/** Queries live models from Antigravity ACP (`initialize` -> `authenticate` -> `session/new`). */
-function discoverAntigravityModels(rt, env) {
-  if (!rt?.acp) return Promise.resolve([])
-  return new Promise((resolve) => {
-    let settled = false
-    const done = (list) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      killQuietly(child)
-      resolve(list)
-    }
+function providerStatus(p, bin, catalog) {
+  const modelOptions = catalog.length ? catalog : p.fallbackModels
+  const preferred = modelOptions.find(model => model.isDefault) ?? modelOptions[0]
+  return {
+    id: p.id, label: p.label, installed: Boolean(bin), command: bin || p.binaries[0],
+    defaultModel: preferred?.id || '', models: modelOptions.map(m => m.id), modelOptions,
+    live: catalog.length > 0,
+  }
+}
 
-    const cfg = antigravitySpawnConfig(rt, env)
-    let child
-    try {
-      child = spawn(rt.bin, cfg.args, { cwd: os.tmpdir(), env: cfg.env, stdio: ['pipe', 'pipe', 'pipe'] })
-    } catch {
-      resolve([])
-      return
-    }
-
-    const timer = setTimeout(() => done([]), PROBE_TIMEOUT_MS)
-    let buf = ''
-    const send = (obj) => {
-      try {
-        child.stdin.write(JSON.stringify(obj) + '\n')
-      } catch {
-        done([])
-      }
-    }
-
-    child.stdout.on('data', (chunk) => {
-      buf += String(chunk)
-      let nl
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        const line = buf.slice(0, nl).trim()
-        buf = buf.slice(nl + 1)
-        if (!line.startsWith('{')) continue
-        try {
-          const msg = JSON.parse(line)
-          if (msg.id === 1) {
-            if (msg.error) {
-              done([])
-              return
-            }
-            send({ jsonrpc: '2.0', id: 2, method: 'authenticate', params: { methodId: 'oauth-personal' } })
-          } else if (msg.id === 2) {
-            // Even if auth reports already authenticated or errors, still attempt session/new only when ok.
-            if (msg.error) {
-              done([])
-              return
-            }
-            send({
-              jsonrpc: '2.0',
-              id: 3,
-              method: 'session/new',
-              params: { cwd: os.tmpdir(), mcpServers: [], _meta: { antigravity: { disabledTools: ['run_workflow'] } } },
-            })
-          } else if (msg.id === 3) {
-            done(msg.error ? [] : parseAntigravitySessionModels(msg.result))
-            return
-          }
-        } catch {
-          /* ignore non-JSON line */
-        }
-      }
-    })
-    child.on('error', () => done([]))
-    child.on('close', () => done([]))
-
-    send({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { protocolVersion: 1, clientInfo: { name: 'zed', version: '0.0.0' }, clientCapabilities: {} },
-    })
+// Safe to call on every launch. Only inspect executable paths and the local model cache.
+function detectProviders() {
+  return PROVIDERS.map(p => {
+    const bin = p.id === 'antigravity' ? resolveAntigravityRuntime('')?.bin : findBinary(p.binaries)
+    return providerStatus(p, bin, p.id === 'codex' ? readCodexModelsCache(buildEnv()) : [])
   })
 }
 
-let cachedProviders = null
-let cachedProvidersAt = 0
-
-async function detectProviders(opts = {}) {
-  if (!opts.refresh && cachedProviders && Date.now() - cachedProvidersAt < MODEL_CACHE_TTL_MS) {
-    return cachedProviders
+async function ensureCliLogin(provider, bin, env, signal) {
+  const codex = provider === 'codex'
+  // Non-interactive CLIs can be configured independently of an OAuth account.
+  if (codex && env.CODEX_API_KEY) return
+  if (!codex && (env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.CLAUDE_CODE_OAUTH_TOKEN ||
+      ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'].some(key => /^(1|true)$/i.test(env[key] || '')))) return
+  const statusArgs = codex ? ['login', 'status'] : ['auth', 'status']
+  const options = { env, signal, cwd: os.tmpdir(), timeout: PROBE_TIMEOUT_MS }
+  let output
+  try {
+    const result = await exec(bin, statusArgs, options)
+    if (codex) return
+    output = result.stdout
+  } catch (error) {
+    if (signal.aborted) throw signal.reason
+    if (codex && error.code === 1 && /not (logged|signed) in/i.test(error.stdout + error.stderr)) output = ''
+    else if (!codex && error.code === 1) output = error.stdout
+    else throw new Error('Could not check sign-in status. Verify the CLI command and try again.')
   }
+  if (!codex) {
+    let status
+    try { status = JSON.parse(output) } catch { /* Unrecognized CLI response. */ }
+    if (status?.loggedIn === true) return
+    if (status?.loggedIn !== false) throw new Error('Claude Code did not report its sign-in status. Check the CLI command and try again.')
+  }
+  try {
+    await exec(bin, codex ? ['login'] : ['auth', 'login'], { ...options, timeout: SIGN_IN_TIMEOUT_MS })
+  } catch {
+    if (signal.aborted) throw signal.reason
+    throw new Error('Sign-in did not finish. Try again or sign in with the CLI in your terminal.')
+  }
+}
 
+async function connectProvider(connection, signal) {
+  const p = PROVIDERS.find(p => p.id === connection?.provider)
+  if (!p) throw new Error('Choose a provider to connect.')
   const env = buildEnv()
-  const results = await Promise.all(
-    PROVIDERS.map(async (p) => {
-      const runtime = p.id === 'antigravity' ? resolveAntigravityRuntime('') : undefined
-      const found = p.id === 'antigravity' ? runtime?.bin : findBinary(p.binaries)
-      let discovered = []
-      if (runtime) discovered = await discoverAntigravityModels(runtime, env)
-      else if (found && p.id === 'codex') discovered = await discoverCodexModels(found, env)
-      else if (found && p.id === 'claude') discovered = await discoverClaudeModels(found, env)
-      const modelOptions = discovered.length ? discovered : p.fallbackModels
-      const def = modelOptions.find((m) => m.isDefault) || modelOptions[0]
-      return {
-        id: p.id,
-        label: p.label,
-        installed: Boolean(found),
-        command: found || p.binaries[0],
-        defaultModel: def?.id || '',
-        models: modelOptions.map((m) => m.id),
-        modelOptions,
-        live: discovered.length > 0,
-      }
-    }),
-  )
-
-  cachedProviders = results
-  cachedProvidersAt = Date.now()
-  return results
+  const bin = resolveCommand(p.id, connection.command)
+  let models
+  if (p.id === 'antigravity') {
+    const rt = resolveAntigravityRuntime(connection.command)
+    models = await runAntigravityAcp({ rt, cwd: os.tmpdir(), env, setupOnly: true, signal })
+  } else {
+    await ensureCliLogin(p.id, bin, env, signal)
+    signal.throwIfAborted()
+    models = p.id === 'codex' ? await discoverCodexModels(bin, env, signal) : await discoverClaudeModels(bin, env, signal)
+  }
+  signal.throwIfAborted()
+  return providerStatus(p, bin, models)
 }
 
 // ─── Turn output parsers & runners ───────────────────────────────────────────
@@ -578,11 +533,11 @@ function parseGenericOutput(stdout) {
   return { sessionId: '', text: trimmed }
 }
 
-function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env }) {
+function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env, setupOnly = false, signal }) {
   return new Promise((resolve, reject) => {
     const cfg = antigravitySpawnConfig(rt, env)
     const child = spawn(rt.bin, cfg.args, { cwd, env: cfg.env, stdio: ['pipe', 'pipe', 'pipe'] })
-    children.add(child)
+    children?.add(child)
 
     let settled = false
     let buf = ''
@@ -595,11 +550,16 @@ function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env }
     const finish = (err, value) => {
       if (settled) return
       settled = true
-      children.delete(child)
+      signal?.removeEventListener('abort', abort)
+      children?.delete(child)
       killQuietly(child)
       if (err) reject(err)
       else resolve(value)
     }
+
+    const abort = () => finish(new Error('Connection setup cancelled.'))
+    signal?.addEventListener('abort', abort, { once: true })
+    child.stdin.on('error', error => finish(error))
 
     const send = (obj) => {
       try {
@@ -646,14 +606,14 @@ function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env }
           send({
             jsonrpc: '2.0',
             id: msg.id,
-            result: pick ? { outcome: { outcome: 'selected', optionId: pick.optionId } } : { outcome: { outcome: 'cancelled' } },
+            result: !setupOnly && pick ? { outcome: { outcome: 'selected', optionId: pick.optionId } } : { outcome: { outcome: 'cancelled' } },
           })
           continue
         }
         if (msg.id !== undefined && inflight.has(msg.id)) {
           const { res, rej } = inflight.get(msg.id)
           inflight.delete(msg.id)
-          if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)))
+          if (msg.error) rej(Object.assign(new Error(msg.error.message || 'Agent request failed'), { code: msg.error.code }))
           else res(msg.result)
         }
       }
@@ -669,8 +629,7 @@ function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env }
 
     ;(async () => {
       try {
-        await request('initialize', { protocolVersion: 1, clientInfo: { name: 'zed', version: '0.0.0' }, clientCapabilities: {} })
-        await request('authenticate', { methodId: 'oauth-personal' })
+        const init = await request('initialize', { protocolVersion: 1, clientInfo: { name: 'zed', version: '0.0.0' }, clientCapabilities: {} })
         let setup
         const sessionMeta = { antigravity: { disabledTools: ['run_workflow'] } }
         if (activeSessionId) {
@@ -681,8 +640,23 @@ function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env }
           }
         }
         if (!activeSessionId) {
-          setup = await request('session/new', { cwd, mcpServers: [], _meta: sessionMeta })
+          const newSession = () => request('session/new', { cwd, mcpServers: [], _meta: sessionMeta })
+          try {
+            setup = await newSession()
+          } catch (error) {
+            if (error.code !== -32000) throw error
+            if (!setupOnly) throw new Error('Google Antigravity needs sign-in. Choose Reconnect in Connections.')
+            const methods = init?.authMethods ?? []
+            const method = methods.find(m => m.id === 'oauth-personal') ?? methods.find(m => !m.type || m.type === 'agent')
+            if (!method) throw new Error('Sign in with the Google CLI in your terminal, then reconnect.')
+            await request('authenticate', { methodId: method.id })
+            setup = await newSession()
+          }
           activeSessionId = String(setup?.sessionId || '')
+        }
+        if (setupOnly) {
+          finish(null, parseAntigravitySessionModels(setup))
+          return
         }
         const wantedModel = model && model !== 'default' ? model : ''
         if (wantedModel && activeSessionId) {
@@ -835,9 +809,11 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
 
 function createAgentBridge() {
   const threads = new Map()
+  let setup
 
   const startTurn = (th, message, connection, planDir) => {
-    const conn = connection && connection.provider ? connection : { provider: 'codex', model: '' }
+    if (!PROVIDERS.some(p => p.id === connection?.provider)) throw new Error('Add an agent connection first.')
+    const conn = connection
     // Switching provider mid-planner starts a fresh CLI session on the new provider.
     if (th.provider && th.provider !== conn.provider) th.sessionId = ''
     th.provider = conn.provider
@@ -880,7 +856,21 @@ function createAgentBridge() {
     async handle(op, args = {}) {
       try {
         if (op === 'detect') {
-          return { ok: true, value: { mode: 'live', providers: await detectProviders({ refresh: Boolean(args.refresh) }) } }
+          return { ok: true, value: { mode: 'live', providers: detectProviders() } }
+        }
+        if (op === 'cancelConnect') {
+          setup?.abort()
+          return { ok: true }
+        }
+        if (op === 'connect') {
+          if (setup) throw new Error('Another connection is being set up.')
+          setup = new AbortController()
+          const signal = AbortSignal.any([setup.signal, AbortSignal.timeout(SIGN_IN_TIMEOUT_MS)])
+          try {
+            return { ok: true, value: await connectProvider(args.connection, signal) }
+          } finally {
+            setup = undefined
+          }
         }
         if (op === 'start') {
           const id = 'th-' + crypto.randomUUID().slice(0, 8)
@@ -953,6 +943,7 @@ function createAgentBridge() {
       }
     },
     close() {
+      setup?.abort()
       for (const th of threads.values()) for (const child of th.children ?? []) {
         try {
           child.kill('SIGTERM')

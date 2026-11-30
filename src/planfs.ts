@@ -366,7 +366,7 @@ export interface PlanStore {
   snapshot(project: string, message: string): Promise<string>
   readAt(project: string, commit: string): Promise<PlanFile[]>
   restore(project: string, commit: string): Promise<void>
-  prepareDraft(project: string, message: string, work?: string, inherit?: DraftSeed, round?: number): Promise<{ base: string; dir: string; files: PlanFile[] }>
+  prepareDraft(project: string, message: string, work?: string, inherit?: DraftSeed, round?: number): Promise<{ base: string; dir: string; files: PlanFile[]; inherited: boolean }>
   readDraft(project: string, work?: string): Promise<PlanFile[]>
   applyReview(project: string, base: string, edits: { path: string; text: string | null }[]): Promise<'applied' | 'stale'>
   watch?(project: string): Promise<void>
@@ -400,7 +400,8 @@ export function memoryPlan() {
       const base = await store.snapshot(project, message)
       const seed = list(project)
       const draft = new Map(seed.map(f => [f.path, f.text]))
-      if (inherit && JSON.stringify(snaps.get(inherit.base)) === JSON.stringify(seed)) {
+      const inherited = !!inherit && JSON.stringify(snaps.get(inherit.base)) === JSON.stringify(seed)
+      if (inherited) {
         for (const edit of inherit.edits) {
           if (edit.text === null) draft.delete(edit.path)
           else draft.set(edit.path, edit.text)
@@ -408,7 +409,7 @@ export function memoryPlan() {
       }
       const key = work ? project + '/' + work : project
       files.set('draft:' + key, draft)
-      return { base, dir: '/drafts/' + key, files: seed }
+      return { base, dir: '/drafts/' + key, files: seed, inherited }
     },
     async readDraft(project, work) { return list('draft:' + project + (work ? '/' + work : '')) },
     async applyReview(project, base, edits) {

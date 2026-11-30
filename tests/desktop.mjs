@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, delimiter } from 'node:path'
 import { _electron } from 'playwright-core'
 
 const data = await mkdtemp(join(tmpdir(), 'codeboard-desktop-'))
@@ -13,8 +13,8 @@ const env = { ...process.env, CODEBOARD_DATA_DIR: data, CODEBOARD_AGENT: 'fake',
 delete env.ELECTRON_RUN_AS_NODE
 const errors = []
 let app
-async function launch() {
-  app = await _electron.launch({ args: ['.'], env })
+async function launch(launchEnv = env) {
+  app = await _electron.launch({ args: ['.'], env: launchEnv })
   const page = await app.firstWindow()
   page.on('pageerror', (e) => errors.push(e.message))
   return page
@@ -66,17 +66,26 @@ try {
   // Bottom-left connection & model controls, and adding a custom connection
   const connSelect = page.getByRole('combobox', { name: 'Connection' })
   const modelSelect = page.getByRole('combobox', { name: 'Model' })
+  const connDialog = () => page.getByRole('dialog', { name: 'Connections' })
+  assert.equal(await connSelect.count(), 0)
+  await button('Add connection').click()
+  await connDialog().getByRole('button', { name: 'Google Antigravity', exact: true }).click()
+  assert.deepEqual((await page.evaluate(() => window.agent.call('detect'))).value.setups, [])
+  await connDialog().getByRole('button', { name: 'Codex', exact: true }).click()
+  await connDialog().getByRole('button', { name: 'Add connection' }).click()
   await connSelect.waitFor()
-  await connSelect.selectOption({ label: 'Claude Code' })
+  await button('Manage connections').click()
+  await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
+  await connDialog().getByRole('button', { name: 'Add connection' }).click()
+  await connDialog().waitFor({ state: 'hidden' })
   await modelSelect.selectOption('opus')
-  await page.getByRole('button', { name: 'Manage connections' }).click()
-  const connDialog = page.getByRole('dialog', { name: 'Connections' })
-  await connDialog.waitFor()
-  await connDialog.getByRole('button', { name: 'Google Antigravity', exact: true }).click()
-  await connDialog.getByLabel('Label').fill('Antigravity Pro')
-  await connDialog.getByLabel('Model').fill('gemini-3-pro')
-  await connDialog.getByRole('button', { name: 'Add connection' }).click()
-  await connDialog.getByRole('button', { name: 'Close' }).click()
+  await button('Manage connections').click()
+  await connDialog().getByRole('button', { name: 'Google Antigravity', exact: true }).click()
+  await connDialog().getByLabel('Label').fill('Antigravity Pro')
+  await connDialog().getByLabel('Model').fill('gemini-3-pro')
+  await connDialog().getByRole('button', { name: 'Add connection' }).click()
+  await connDialog().waitFor({ state: 'hidden' })
+  assert.deepEqual((await page.evaluate(() => window.agent.call('detect'))).value.setups, ['codex', 'claude', 'antigravity'])
   assert.equal(await modelSelect.inputValue(), 'gemini-3-pro')
   await connSelect.selectOption({ label: 'Codex' })
 
@@ -112,9 +121,25 @@ try {
 
   await create('Quests')
   assert.equal(await card('Healing').count(), 0)
+  const review = () => page.getByRole('complementary', { name: 'Suggestions and conflicts' })
+  const chat = () => page.getByRole('complementary', { name: 'Planner chat' })
   await say('The healer revives the dead king')
+  await review().getByRole('status').getByText('Working…').waitFor()
+  await say('Travel by river takes one day')
+  await review().getByRole('status').getByText('Travel by river takes one day').waitFor()
+  await say('How does healing work?')
+  const travel = review().getByRole('region', { name: 'Travel by river takes one day' })
+  await travel.getByRole('button', { name: 'Change Quests' }).waitFor(LONG)
   const conflict = () => page.getByRole('region', { name: 'Conflict with Healing' })
   await conflict().getByText(/Story lore limits healing/).waitFor(LONG)
+  await chat().getByText('Healing can only be used on someone living.').waitFor(LONG)
+  assert.deepEqual(await chat().getByRole('log').locator('p').allTextContents(), ['How does healing work?', 'Healing can only be used on someone living.'])
+  assert.equal(await review().getByText('How does healing work?', { exact: true }).count(), 0)
+  const workers = await page.evaluate(() => JSON.parse(localStorage.getItem('codeboard.workspace.v1')).projects[0].feed
+    .filter(f => f.tree === 'trees/quests' && f.worker).map(f => f.worker))
+  assert.equal(new Set(workers).size, 3)
+  await shot(page, 'planner-panels')
+  await travel.getByRole('button', { name: 'Discard' }).click()
   const ruleFile = join(dir, 'trees/story-lore/magic/healing/README.md')
   assert.doesNotMatch(await readFile(ruleFile, 'utf8'), /exception/i)
   assert.ok(await button('Update proposal').isDisabled())
@@ -147,8 +172,11 @@ try {
   await card('Healing').getByText('Exception: the healer can revive the king.').waitFor()
   assert.equal(await page.getByRole('combobox', { name: 'Model' }).inputValue(), model)
   await tree('Quests').click()
-  await page.getByText('The healer revives the dead king', { exact: true }).waitFor()
-  await page.getByText('Make the king an exception', { exact: true }).waitFor()
+  await chat().getByText('How does healing work?', { exact: true }).waitFor()
+  await review().getByText('Earlier activity').click()
+  await review().getByRole('heading', { name: 'The healer revives the dead king' }).first().waitFor()
+  await review().getByText('Make the king an exception', { exact: true }).waitFor()
+  await review().getByText('Earlier activity').click()
 
   // External edits to an app-owned plan reload through the normal watcher.
   const questFile = join(dir, 'trees/quests/README.md')
@@ -159,6 +187,11 @@ try {
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(820, 620))
   await settle(page)
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  const reviewBounds = await review().boundingBox()
+  const chatBounds = await chat().boundingBox()
+  const inputBounds = await chat().getByRole('textbox', { name: /^Message / }).boundingBox()
+  assert.ok(reviewBounds.height > 0 && reviewBounds.y + reviewBounds.height <= chatBounds.y)
+  assert.ok(inputBounds.y + inputBounds.height <= chatBounds.y + chatBounds.height)
   // Older detached cards rejoin the main tree at their existing folder paths.
   const editor = join(dir, 'trees/quests/event-editor')
   await mkdir(editor, { recursive: true })
@@ -244,6 +277,30 @@ try {
   await card('Friends').getByRole('button', { name: 'Open Borrowing on People' }).click()
   await page.locator('[data-node="trees/people/borrowing"].selected').waitFor()
   assert.equal(await page.getByRole('complementary', { name: /^Relationships/ }).count(), 0)
+  // Relaunch the real agent bridge against instrumented executables with a saved, unsent request.
+  await page.evaluate(() => {
+    const key = 'codeboard.workspace.v1'
+    const ws = JSON.parse(localStorage.getItem(key))
+    const project = ws.projects.find(p => p.id === ws.active)
+    project.feed.push({ id: 'waiting-on-restart', role: 'lead', text: 'Working…', message: 'Pending idea', pending: Date.now(), at: Date.now(), tree: project.activeTree })
+    localStorage.setItem(key, JSON.stringify(ws))
+    localStorage.setItem('codeboard.planner.collapsed', 'false')
+  })
+  await app.close()
+  app = undefined
+  const bin = join(data, 'provider-stubs')
+  const calls = join(data, 'provider-calls')
+  await mkdir(bin)
+  await writeFile(calls, '')
+  for (const name of ['codex', 'claude', 'antigravity', 'agy', 'gemini']) {
+    await writeFile(join(bin, name), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(calls)}, '${name}\\n')\n`, { mode: 0o755 })
+  }
+  page = await launch({ ...env, CODEBOARD_AGENT: 'live', PATH: bin + delimiter + env.PATH })
+  await button('Resume planning').waitFor()
+  await button('Manage connections').click()
+  await connDialog().getByRole('button', { name: 'Google Antigravity', exact: true }).click()
+  await page.waitForTimeout(2200) // Include two planner scheduler ticks.
+  assert.equal(await readFile(calls, 'utf8'), '', 'startup and opening Connections must never launch a provider')
   assert.deepEqual(errors, [])
   console.log('Passed Electron tree flow, cross-tree conflict and scoped exception, provider controls, folder watch and restart persistence.')
 } catch (e) {

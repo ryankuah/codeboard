@@ -19,7 +19,7 @@ function defaultModelFor(provider: ProviderKind, providers: ProviderStatus[]): s
 }
 
 function modelsFor(c: Connection, providers: ProviderStatus[]): ProviderModel[] {
-  const base = optionsForProvider(c.provider, providers)
+  const base = c.catalog?.length ? c.catalog : optionsForProvider(c.provider, providers)
   const cur = c.model.trim()
   if (!cur) return base
   return base.some((m) => m.id === cur) ? base : [{ id: cur, name: cur }, ...base]
@@ -28,7 +28,7 @@ function modelsFor(c: Connection, providers: ProviderStatus[]): ProviderModel[] 
 function modelLabel(c: Connection, providers: ProviderStatus[]): string {
   const cur = c.model.trim()
   if (!cur) return 'default'
-  return optionsForProvider(c.provider, providers).find((m) => m.id === cur)?.name ?? cur
+  return modelsFor(c, providers).find((m) => m.id === cur)?.name ?? cur
 }
 
 function isInstalled(c: Connection, providers: ProviderStatus[]): boolean | undefined {
@@ -42,25 +42,21 @@ export function ConnectionPanel({
   connections,
   activeId,
   providers,
-  refreshing,
   error,
   onSelect,
   onModelChange,
-  onRefresh,
   onManage,
 }: {
   connections: Connection[]
   activeId: string
   providers: ProviderStatus[]
-  refreshing?: boolean
   error?: string
   onSelect: (id: string) => void
   onModelChange: (id: string, model: string) => void
-  onRefresh?: () => void
   onManage: () => void
 }) {
   const active = connections.find((c) => c.id === activeId) ?? connections[0]
-  if (!active) return null
+  if (!active) return <div className="connpanel"><button className="action secondary" onClick={onManage}><Plus size={14} />Add connection</button></div>
   const installed = isInstalled(active, providers)
   const models = modelsFor(active, providers)
   const dot = error ? 'red' : installed === false ? 'amber' : 'green'
@@ -78,17 +74,6 @@ export function ConnectionPanel({
           Agent
         </span>
         <span className="connheadactions">
-          {onRefresh && (
-            <button
-              className="iconbtn"
-              title="Refresh available models"
-              aria-label="Refresh models"
-              disabled={refreshing}
-              onClick={onRefresh}
-            >
-              <RefreshCw size={13} className={refreshing ? 'spin' : undefined} />
-            </button>
-          )}
           <button className="iconbtn" title="Add or manage connections" aria-label="Manage connections" onClick={onManage}>
             <Settings2 size={14} />
           </button>
@@ -103,7 +88,7 @@ export function ConnectionPanel({
       </select>
       <select aria-label="Model" value={active.model} onChange={(e) => onModelChange(active.id, e.target.value)}>
         {!models.length && (
-          <option value="">{refreshing ? 'Loading models…' : 'Default model'}</option>
+          <option value="">Default model</option>
         )}
         {models.map((m) => (
           <option key={m.id} value={m.id}>
@@ -125,20 +110,20 @@ export function ConnectionsModal({
   connections,
   activeId,
   providers,
-  refreshing,
+  connecting,
+  error,
   onSelect,
   onAdd,
   onRemove,
-  onRefresh,
 }: {
   connections: Connection[]
   activeId: string
   providers: ProviderStatus[]
-  refreshing?: boolean
+  connecting: string
+  error: string
   onSelect: (id: string) => void
   onAdd: (c: Connection) => void
   onRemove: (id: string) => void
-  onRefresh?: () => void
 }) {
   const [provider, setProvider] = useState<ProviderKind>('codex')
   const [name, setName] = useState('')
@@ -158,7 +143,7 @@ export function ConnectionsModal({
 
   function submit(e: React.FormEvent) {
     e.preventDefault()
-    const trimmedModel = model.trim() || defaultModelFor(provider, providers)
+    const trimmedModel = modelDirty ? model.trim() : ''
     const trimmedName = name.trim() || (trimmedModel ? `${PROVIDER_DEFAULTS[provider].label} (${trimmedModel})` : PROVIDER_DEFAULTS[provider].label)
     const conn: Connection = {
       id: crypto.randomUUID(),
@@ -168,11 +153,9 @@ export function ConnectionsModal({
       ...(command.trim() ? { command: command.trim() } : {}),
     }
     onAdd(conn)
-    setName('')
-    setCommand('')
-    setModelDirty(false)
   }
 
+  if (connecting) return <p className="connection-progress" role="status">Connecting to {connecting}… Complete sign-in if prompted.</p>
   const presetModels = optionsForProvider(provider, providers)
 
   return (
@@ -194,11 +177,12 @@ export function ConnectionsModal({
                   </small>
                 </span>
               </button>
-              {connections.length > 1 && (
-                <button type="button" className="iconbtn" aria-label={`Remove ${c.name}`} title="Remove connection" onClick={() => onRemove(c.id)}>
-                  <Trash2 size={13} />
-                </button>
-              )}
+              <button type="button" className="iconbtn" aria-label={`Reconnect ${c.name}`} title={`Reconnect ${c.name}`} onClick={() => onAdd(c)}>
+                <RefreshCw size={13} />
+              </button>
+              <button type="button" className="iconbtn" aria-label={`Remove ${c.name}`} title="Remove connection" onClick={() => onRemove(c.id)}>
+                <Trash2 size={13} />
+              </button>
             </div>
           )
         })}
@@ -207,12 +191,6 @@ export function ConnectionsModal({
       <form className="connform" onSubmit={submit}>
         <div className="connhead">
           <h3>Add connection</h3>
-          {onRefresh && (
-            <button type="button" className="linkish" disabled={refreshing} onClick={onRefresh}>
-              <RefreshCw size={12} className={refreshing ? 'spin' : undefined} />
-              {refreshing ? 'Refreshing…' : 'Refresh models'}
-            </button>
-          )}
         </div>
         <div className="seg" role="group" aria-label="Provider">
           {PROVIDERS.map((id) => (
@@ -249,6 +227,8 @@ export function ConnectionsModal({
           <label htmlFor="conn-cmd">CLI command (optional)</label>
           <input id="conn-cmd" className="mono" value={command} placeholder={provider === 'antigravity' ? 'antigravity or gemini' : provider} onChange={(e) => setCommand(e.target.value)} />
         </div>
+        {error && <p className="connerr" role="alert">{error}</p>}
+        <p className="connection-hint">{PROVIDER_DEFAULTS[provider].label} may open its sign-in page when you add this connection.</p>
         <button className="action" type="submit">
           Add connection <Plus size={14} />
         </button>

@@ -4,7 +4,7 @@ import { currentTarget, readRoute, requestChain, waitingForContext, workContext 
 import type { Area, Connection, FeedItem, Project, ProviderKind, ThreadRef, Workspace } from './model.ts'
 import { applyReply, loadPlan, parseReply, turnPrompt } from './lead.ts'
 import { connectInFile, readmeOf, treeFromFiles } from './planfs.ts'
-import { buildReview, readAnnotations, unresolved } from './review.ts'
+import { buildReview, readAnnotations, unchangedDraft, unresolved } from './review.ts'
 import type { PlanFile, PlanStore } from './planfs.ts'
 
 // ─── Agent bridge ────────────────────────────────────────────────────────────
@@ -47,7 +47,9 @@ export type Show = {
 export type Started = { threadId: string; runId?: string }
 
 export interface Bridge {
-  detect(opts?: { refresh?: boolean }): Promise<DetectResult>
+  connect(connection: Connection): Promise<ProviderStatus>
+  cancelConnect(): Promise<void>
+  detect(): Promise<DetectResult>
   start(a: { planDir: string; title: string; message: string; connection: Connection }): Promise<Started>
   send(a: { thread: string; planDir: string; runs?: number; message: string; connection: Connection }): Promise<Started>
   cancel(thread: string): Promise<unknown>
@@ -66,7 +68,9 @@ export function bridge(): Bridge | undefined {
     return r.value as T
   }
   return {
-    detect: (opts) => call('detect', opts ?? {}),
+    detect: () => call('detect'),
+    connect: connection => call('connect', { connection }),
+    cancelConnect: () => call('cancelConnect'),
     start: (a) => call('start', a),
     send: (a) => call('send', a),
     cancel: thread => call('cancel', { thread }),
@@ -193,19 +197,20 @@ export function leadShown(p: Project, show: Show, now: number, files: FinishedTu
       const item = out.feed.find(x => x.id === f.id)!
       delete item.pending
       try {
-        if (f.continuation && /^@answer\s*$/m.test(r.reply ?? '')) {
-          const answer = parseReply((r.reply ?? '').replace(/^@answer\s*$/m, '').trim())
-          item.text = answer.reply
-          item.turn = { node: answer.node ?? f.here, reply: answer.reply, changes: [] }
-          continue
-        }
         const annotations = readAnnotations(r.reply ?? '')
         const reply = parseReply(annotations.reply)
         if (reply.ask) annotations.conflicts.push({ node: reply.node ?? f.here ?? '.', ...reply.ask })
+        if (annotations.answer && !annotations.verdict && !annotations.conflicts.length && !annotations.steps.length && !annotations.details.size) {
+          const inherited = out.feed.find(x => x.id === f.inheritedFrom)?.turn?.review
+          if (!reply.reply || !unchangedDraft(got.before, got.draft, inherited)) throw new Error('Expected an answer with no new edits.')
+          item.text = reply.reply
+          item.turn = { kind: 'answer', node: reply.node ?? f.here, reply: reply.reply, changes: [] }
+          continue
+        }
         const review = buildReview(f.snap, got.before, got.draft, annotations)
         const proposal = review.edits.length > 0 || review.conflicts.length > 0
         item.text = reply.reply || (proposal ? 'Ready to review.' : 'No changes proposed.')
-        item.turn = { node: reply.node ?? f.here, reply: item.text, changes: [], ...(proposal ? { review } : {}) }
+        item.turn = { kind: 'work', node: reply.node ?? f.here, reply: item.text, changes: [], ...(proposal ? { review } : {}) }
         if (proposal || f.revises || f.continuation?.kind === 'steer') {
           for (const parent of requestChain(out.feed, item).slice(0, -1)) {
             const previous = parent.turn?.review
@@ -229,14 +234,14 @@ export function leadShown(p: Project, show: Show, now: number, files: FinishedTu
 const POLL_MS = 1_500
 type Job = { key: string; run: (b: Bridge) => Promise<(p: Project) => Project> }
 const unsent = (p: Project) => p.feed.filter((f) => f.role === 'lead' && f.pending !== undefined && f.leadRun === undefined)
-export function jobsFor(p: Project, connection: Connection, now: number): Job[] {
+export function jobsFor(p: Project, connection: Connection | undefined, now: number): Job[] {
   const live = p.live
   if (!live) return []
   const jobs: Job[] = []
   const active = p.feed.filter(f => f.pending !== undefined && f.leadRun !== undefined)
   // A pending turn from older versions can still own the shared project folder.
   const legacy = active.some(f => !f.worker)
-  const next = !legacy && unsent(p).find(f => !waitingForContext(p, f))
+  const next = !legacy && unsent(p).find(f => (connection || f.applies || f.relationship) && !waitingForContext(p, f))
   const dir = live.planDir
   if (!dir) {
     jobs.push({
@@ -297,6 +302,7 @@ export function jobsFor(p: Project, connection: Connection, now: number): Job[] 
           await b.plan.snapshot(p.id, 'Define relationship: ' + reason)
           return (x) => applyReply(loadPlan(x, updated), next.id, `Saved the relationship.\n@node ${next.here}`, current.areas)
         }
+        if (!connection) throw new Error('Add an agent connection first.')
         const source = p.feed.find(x => x.id === next.revises)?.turn?.review
         if (next.revises && (!source || unresolved(source) || !['ready', 'stale'].includes(source.status))) {
           return project => applyReply(project, next.id, 'Resolve each conflict first.', project.areas)
@@ -317,7 +323,8 @@ export function jobsFor(p: Project, connection: Connection, now: number): Job[] 
             } : f),
           })
         }
-        const previous = lineage.map(f => f.turn?.review).filter(r => r !== undefined).at(-1)
+        const previousItem = lineage.filter(f => f.turn?.review).at(-1)
+        const previous = previousItem?.turn?.review
         const inherit = previous?.status === 'ready' ? previous : undefined
         const round = next.continuation ? 2 : 1
         const draft = await b.plan.prepareDraft(p.id, 'Plan: ' + (next.message ?? '').slice(0, 120), next.id, inherit, round)
@@ -334,6 +341,7 @@ export function jobsFor(p: Project, connection: Connection, now: number): Job[] 
           item.leadRun = ordinalOf(started.runId) ?? (next.worker ? 2 : 1)
           item.checked = now
           item.snap = draft.base
+          item.inheritedFrom = draft.inherited ? previousItem?.id : undefined
           item.draftRun = true
           item.text = item.continuation ? 'Updating the proposal with your follow-up…' :
             item.candidates?.length ? 'Checking related work and planning…' : 'Exploring the tree and preparing a proposal…'
@@ -396,10 +404,11 @@ export class Runner {
     this.apply = apply
     this.onError = onError
   }
-  tick(ws: Workspace, now = Date.now()) {
+  tick(ws: Workspace, paused: ReadonlySet<string>) {
+    const now = Date.now()
     const connection = activeConnectionOf(ws)
     for (const p of ws.projects) {
-      for (const job of jobsFor(p, connection, now)) {
+      for (const job of jobsFor(p, paused.has(p.id) ? undefined : connection, now)) {
         if (this.busy.has(p.id) || (this.failed.get(job.key) ?? 0) > now) continue
         this.busy.add(p.id)
         job

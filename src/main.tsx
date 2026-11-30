@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { ArrowUp, Folder, GitBranch, Plus, Terminal, X } from 'lucide-react'
 import '@fontsource-variable/geist'
 import '@fontsource/ibm-plex-mono/latin-400.css'
-import { ask, conflictsOf, defaultConnections, readingOf, reconcileConnections } from './model'
+import { ask, conflictsOf, savedConnections, reconcileConnections, readingOf } from './model'
 import type { Connection, FeedItem, Project, Workspace } from './model'
 import { Canvas } from './canvas'
 import { Runner, beginPlanner, bridge, onPlanChanged } from './live'
@@ -28,27 +28,31 @@ function withBlankProject(ws: Workspace): Workspace {
   return { ...ws, active: project.id, projects: [...ws.projects, project] }
 }
 
-function load(): { ws: Workspace; fresh: boolean } {
+function load(): Workspace {
   try {
     const stored = JSON.parse(localStorage.getItem(storageKey) || 'null')
     if (stored?.version === 10 && Array.isArray(stored.projects)) {
-      const connections: Connection[] = Array.isArray(stored.connections) && stored.connections.length ? stored.connections : defaultConnections()
-      const activeConnection = connections.some((c) => c.id === stored.activeConnection) ? stored.activeConnection : connections[0].id
+      const connections: Connection[] = savedConnections(stored.connections)
+      const activeConnection = connections.some((c) => c.id === stored.activeConnection) ? stored.activeConnection : connections[0]?.id ?? ''
       const ws = { ...stored, connections, activeConnection }
-      return { ws: ws.projects.length ? ws : withBlankProject(ws), fresh: false }
+      return ws.projects.length ? ws : withBlankProject(ws)
     }
   } catch {
     /* Start empty if saved data cannot be read. */
   }
-  const connections = defaultConnections()
-  return { ws: withBlankProject({ version: 10, active: '', projects: [], connections, activeConnection: connections[0].id }), fresh: true }
+  return withBlankProject({ version: 10, active: '', projects: [], connections: [], activeConnection: '' })
 }
 
 function App() {
-  const [initial] = useState(load)
-  const [ws, setWs] = useState<Workspace>(initial.ws)
+  const [ws, setWs] = useState<Workspace>(load)
   const [providers, setProviders] = useState<ProviderStatus[]>([])
-  const [refreshingProviders, setRefreshingProviders] = useState(false)
+  const [connecting, setConnecting] = useState('')
+  const [connectionError, setConnectionError] = useState('')
+  const setupId = useRef('')
+  // Restored requests can still be reviewed locally. Starting a CLI again needs a user action.
+  const [paused, setPaused] = useState(() => new Set(ws.projects.filter(p => readingOf(p).length).map(p => p.id)))
+  const pausedRef = useRef(paused)
+  pausedRef.current = paused
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [hereMap, setHereMap] = useState<Record<string, string>>({})
   const [chatOpen, setChatOpen] = useState(() => localStorage.getItem('codeboard.planner.collapsed') !== 'true')
@@ -84,36 +88,36 @@ function App() {
     }
   }, [ws])
 
-  function refreshProviders(force = false) {
-    if (!agent) return
-    setRefreshingProviders(true)
-    agent
-      .detect({ refresh: force })
-      .then((res) => {
-        setProviders(res.providers)
-        setWs((old) => {
-          const connections = reconcileConnections(old.connections, res.providers)
-          let activeConnection = old.activeConnection
-          if (initial.fresh && !force) {
-            const cur = connections.find((c) => c.id === activeConnection)
-            const curOk = cur && res.providers.find((x) => x.id === cur.provider)?.installed
-            if (!curOk) {
-              const firstOk = res.providers.find((x) => x.installed)
-              const match = firstOk && connections.find((c) => c.provider === firstOk.id)
-              if (match) activeConnection = match.id
-            }
-          }
-          if (connections === old.connections && activeConnection === old.activeConnection) return old
-          return { ...old, connections, activeConnection }
-        })
-      })
-      .catch(() => undefined)
-      .finally(() => setRefreshingProviders(false))
+  async function connect(conn: Connection) {
+    if (!agent || setupId.current) return
+    setupId.current = conn.id
+    setConnectionError('')
+    setConnecting(conn.name)
+    try {
+      const status = await agent.connect(conn)
+      if (setupId.current !== conn.id) return
+      const saved = wsRef.current.connections.find(c => c.id === conn.id)
+      const selected = saved ? reconcileConnections([saved], [status])[0] : conn
+      const ready = { ...selected, model: selected.model || status.defaultModel, catalog: status.modelOptions }
+      setWs(old => ({
+        ...old, activeConnection: ready.id,
+        connections: old.connections.some(c => c.id === ready.id)
+          ? old.connections.map(c => c.id === ready.id ? ready : c) : [...old.connections, ready],
+      }))
+      setConnectionsOpen(false)
+    } catch (error) {
+      if (setupId.current === conn.id) setConnectionError(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (setupId.current === conn.id) {
+        setupId.current = ''
+        setConnecting('')
+      }
+    }
   }
 
   useEffect(() => {
     if (!agent) return
-    refreshProviders(false)
+    void agent.detect().then(result => setProviders(result.providers)).catch(() => {})
 
     // Publish the settled snapshot only. The planner can roll back provisional edits on conflict.
     const revisions = new Map<string, number>()
@@ -145,7 +149,7 @@ function App() {
       },
       (id, message) => setLiveError((old) => ({ ...old, [id]: message })),
     )
-    const timer = setInterval(() => runner.tick(wsRef.current), 1000)
+    const timer = setInterval(() => runner.tick(wsRef.current, pausedRef.current), 1000)
     return () => {
       stopWatch()
       clearInterval(timer)
@@ -158,7 +162,19 @@ function App() {
     } else modal.current?.close()
   }, [connectionsOpen])
 
-  const close = () => setConnectionsOpen(false)
+  function close() {
+    if (setupId.current) {
+      setupId.current = ''
+      void agent?.cancelConnect().catch(() => {})
+      setConnecting('')
+    }
+    setConnectionError('')
+    setConnectionsOpen(false)
+  }
+  function manage() {
+    setConnectionError('')
+    setConnectionsOpen(true)
+  }
   const update = (fn: (project: Project) => Project) => {
     setWs((old) => ({ ...old, projects: old.projects.map((project) => (project.id === p.id ? fn(project) : project)) }))
   }
@@ -207,9 +223,20 @@ function App() {
     createDialog.current?.showModal()
   }
 
+  function resumePlanning() {
+    setPaused(current => {
+      if (!current.has(p.id)) return current
+      const next = new Set(current)
+      next.delete(p.id)
+      return next
+    })
+  }
+
   function send(message: string) {
     const text = message.trim()
     if (!text || !chatTree) return
+    if (!ws.activeConnection) { manage(); return }
+    resumePlanning()
     update((project) => ask(project, text, {
       tree: chatTree.id, here: chatNode?.id ?? chatTree.id, create: creation,
     }).p)
@@ -232,6 +259,10 @@ function App() {
     focus(id, false, true, visible)
   }
   function reviewAction(item: FeedItem, action: 'apply' | 'revise' | 'discard') {
+    if (action === 'revise') {
+      if (!ws.activeConnection) { manage(); return }
+      resumePlanning()
+    }
     update(project => {
       if (reviewBusy(project, item.id)) return project
       const out = structuredClone(project)
@@ -308,14 +339,12 @@ function App() {
             connections={ws.connections}
             activeId={ws.activeConnection}
             providers={providers}
-            refreshing={refreshingProviders}
             error={liveError[p.id]}
             onSelect={(id) => setWs((old) => ({ ...old, activeConnection: id }))}
             onModelChange={(id, model) =>
               setWs((old) => ({ ...old, connections: old.connections.map((c) => (c.id === id ? { ...c, model } : c)) }))
             }
-            onRefresh={() => refreshProviders(true)}
-            onManage={() => setConnectionsOpen(true)}
+            onManage={manage}
           />
         </div>
       </aside>
@@ -330,7 +359,15 @@ function App() {
               onToggleChat={() => toggleChat(!chatOpen)} onExitPreview={() => setInspection(undefined)}
               chat={chatOpen && chatTree && <TreeChat key={chatScope} tree={chatTree.name} turns={turns} areas={p.areas}
                 isBusy={id => reviewBusy(p, id)} onClose={() => toggleChat(false)} onVisit={visit} onAction={reviewAction} onAnswer={answer}
-                onLegacyAnswer={(item, value) => update(project => ask(project, value, { tree: treeOfTurn(item), here: item.here, answering: item.id }).p)}>
+                onResume={paused.has(p.id) && turns.some(f => f.pending !== undefined && !f.applies && !f.relationship && f.leadRun === undefined) ? () => {
+                  if (!ws.activeConnection) { manage(); return }
+                  resumePlanning()
+                } : undefined}
+                onLegacyAnswer={(item, value) => {
+                  if (!ws.activeConnection) { manage(); return }
+                  resumePlanning()
+                  update(project => ask(project, value, { tree: treeOfTurn(item), here: item.here, answering: item.id }).p)
+                }}>
                 <div className="compose-target"><span>{creation ? 'New child of ' + hereTitle : hereTitle}</span>
                   {!inSystem && !creation && <button className="compose-add" aria-label={'Add child to ' + hereTitle}
                     onClick={() => { focus(chatNode?.id ?? chatTree.id, true); input.current?.focus() }}><Plus size={12} />Add child</button>}
@@ -342,7 +379,7 @@ function App() {
                     ref={input}
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
-                    placeholder={creation ? 'Describe the child…' : 'Describe your plan…'}
+                    placeholder={creation ? 'Describe the child…' : 'Ask a question or suggest a change…'}
                     rows={1}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -421,18 +458,17 @@ function App() {
               connections={ws.connections}
               activeId={ws.activeConnection}
               providers={providers}
-              refreshing={refreshingProviders}
               onSelect={(id) => setWs((old) => ({ ...old, activeConnection: id }))}
-              onAdd={(conn) => setWs((old) => ({ ...old, connections: [...old.connections, conn], activeConnection: conn.id }))}
+              onAdd={connect}
+              connecting={connecting}
+              error={connectionError}
               onRemove={(id) =>
                 setWs((old) => {
                   const next = old.connections.filter((c) => c.id !== id)
-                  if (!next.length) return old
-                  const activeConnection = old.activeConnection === id ? next[0].id : old.activeConnection
+                  const activeConnection = old.activeConnection === id ? next[0]?.id ?? '' : old.activeConnection
                   return { ...old, connections: next, activeConnection }
                 })
               }
-              onRefresh={() => refreshProviders(true)}
             />
           </>
         )}

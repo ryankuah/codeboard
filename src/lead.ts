@@ -6,6 +6,7 @@ import { systemsOf } from './systems.ts'
 import { authoredRelationships } from './relationships.ts'
 
 export type Turn = {
+  kind?: 'answer' | 'work'
   /** The node the message is about. */
   node?: string
   reply: string
@@ -88,7 +89,8 @@ export function turnPrompt(p: Project, f: FeedItem, dir: string, first: boolean)
       ? `The user is resolving this conflict: “${prior.turn.conflict.question}”. The existing rule is in ${prior.turn.node ?? tree}. Their original proposal was “${prior.message}”. Apply the chosen resolution. Keeping the rule leaves it intact. Record a scoped exception where it applies and link it to the rule it qualifies if the owner is another node. A rule change updates the owning node even if it is in a sibling tree. Mention other decisions that may need review.`
       : 'Identify every contradiction with established decisions. Name the exact existing rule and the requested change. Offer concrete alternatives for each, including a scoped exception when appropriate and changing the owning rule when warranted. Check effective defaults and exclusions.',
     'First break the request into concrete decisions. Then explore the relevant README files, parent sections, participants and linked branches. The folder is an isolated draft. Stage the proposed additions and edits there, including a tentative version of contested changes. Never access a different folder. For a question alone, answer without editing.',
-    'Introduce the proposal in one sentence. Put the details in the change and conflict rows. End your reply with the following separate lines, without Markdown fences. Use @step <short work item> for each part of the request. Use @change {"node":"exact folder ID","detail":"specific proposed change"} for each edited node. The app reads the staged files for the actual changes. For EVERY unresolved decision use @conflict {"node":"existing rule folder ID","question":"requested behavior and conflicting rule","options":["specific choice","another choice"]}. Unresolved decisions belong here and never on a card. Include @review blocked if any conflict remains or @review ready after checking the tree. End with @node <main folder ID>.',
+    'Choose the output by intent. When the user only wants information, explanation, or advice, answer in plain language without editing the draft. End with a separate @answer line and no proposal annotations. A request such as “could you add this?” is a change, even if phrased as a question. If the user asks for both an explanation and a change, return a proposal.',
+    'For a change, introduce the proposal in one sentence. Put the details in the change and conflict rows. End your reply with the following separate lines, without Markdown fences. Use @step <short work item> for each part of the request. Use @change {"node":"exact folder ID","detail":"specific proposed change"} for each edited node. The app reads the staged files for the actual changes. For EVERY unresolved decision use @conflict {"node":"existing rule folder ID","question":"requested behavior and conflicting rule","options":["specific choice","another choice"]}. Unresolved decisions belong here and never on a card. Include @review blocked if any conflict remains or @review ready after checking the tree, including when the requested change is already present. End with @node <main folder ID>.',
   ].join('\n')
 }
 

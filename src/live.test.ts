@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { ask, defaultConnections, reconcileConnections } from './model.ts'
+import { ask, savedConnections, activeConnectionOf, reconcileConnections } from './model.ts'
 import type { Connection, Project } from './model.ts'
 import {
   beginPlanner,
@@ -19,7 +19,7 @@ import type { PlanFile } from './planfs.ts'
 
 const T = Date.UTC(2026, 10, 26, 9)
 const DIR = '/plans/shop'
-const CONN: Connection = defaultConnections()[0]
+const CONN: Connection = { id: 'manual', name: 'Codex', provider: 'codex', model: '' }
 
 const show = (status: string, latest: number, active: number | null, replies: [number, string][] = []): Show => ({
   thread: {
@@ -80,6 +80,8 @@ function testBridge(plan: Bridge['plan'], overrides: Partial<Bridge>): Bridge {
     plan,
     cancel: unusedOperation,
     detect: unusedOperation,
+    connect: unusedOperation,
+    cancelConnect: unusedOperation,
     start: unusedOperation,
     send: unusedOperation,
     show: unusedOperation,
@@ -316,8 +318,38 @@ test('concurrent messages steer, queue and finish independent proposals in isola
   replies.set(threads[3], 'The address will be hidden.\n@answer')
   await job(':show:' + followup)
   assert.equal(byId(followup).text, 'The address will be hidden.')
+  assert.equal(byId(followup).turn?.kind, 'answer')
   assert.equal(byId(followup).turn?.review, undefined)
   assert.equal(byId(correction).turn?.review?.status, 'ready')
   assert.equal(byId(different).turn?.review?.status, 'ready')
   assert.deepEqual(await plan.read(p.id), seed)
+})
+
+test('only a read-only answer is routed to chat', () => {
+  const { p, files } = ready()
+  const sent = ask(p, 'Tell me how payments work')
+  const running = turnSent(sent.p, sent.id, 1, 'base', true)
+  function finish(reply: string, draft = files) {
+    const out = leadShown(running, show('completed', 1, null, [[1, reply]]), T, [{ id: sent.id, before: files, draft, after: files }])
+    return out.feed.find(f => f.id === sent.id)!
+  }
+  assert.equal(finish('Payments use Stripe.\n@answer').turn?.kind, 'answer')
+  assert.equal(finish('That rule already exists.\n@review ready').turn?.kind, 'work')
+  const changed = [...files, { path: 'refunds/README.md', text: '# Refunds' }]
+  assert.match(finish('Done.\n@answer', changed).text, /Expected an answer with no new edits/)
+  assert.equal(finish('Add refunds.\n@answer\n@review ready', changed).turn?.review?.edits[0].name, 'Refunds')
+  const blocked = finish('Which rule should apply?\n@answer\n@conflict {"node":"payments","question":"Use cash?","options":["Keep Stripe","Use cash"]}')
+  assert.equal(blocked.turn?.review?.conflicts.length, 1)
+  assert.equal(blocked.turn?.kind, 'work')
+})
+
+test('only user-added connections survive loading and offline trees still initialize', () => {
+  const manual = { ...CONN, command: '/my/codex' }
+  assert.deepEqual(savedConnections(), [])
+  assert.deepEqual(savedConnections([{ ...CONN, id: 'codex-default' }, manual]), [manual])
+  assert.equal(activeConnectionOf({ connections: [], activeConnection: '' }), undefined)
+  const p = beginPlanner('Offline')
+  assert.equal(jobsFor(p, undefined, T)[0]?.key, p.id + ':plan')
+  const { p: initialized } = ready()
+  assert.deepEqual(jobsFor(ask(initialized, 'Please plan').p, undefined, T), [])
 })

@@ -1,6 +1,6 @@
 import type { Area } from './model.ts'
 import { planChanges, treeFromFiles } from './planfs.ts'
-import type { PlanFile } from './planfs.ts'
+import type { DraftSeed, PlanFile } from './planfs.ts'
 import { treeOfNode } from './trees.ts'
 
 export type Decision = { node: string; question: string; options: string[]; answer?: string }
@@ -20,8 +20,10 @@ export function readAnnotations(text: string) {
   const details = new Map<string, string>()
   const conflicts: Decision[] = []
   let verdict: 'ready' | 'blocked' | undefined
+  let answer = false
   const prose: string[] = []
   for (const line of text.split(/\r?\n/)) {
+    if (line.trim() === '@answer') { answer = true; continue }
     const match = /^\s*@(step|change|conflict|review)\b\s*(.*)$/.exec(line)
     if (!match) { prose.push(line); continue }
     const [, tag] = match
@@ -44,7 +46,17 @@ export function readAnnotations(text: string) {
       conflicts.push({ node: data.node, question: data.question, options: [...new Set<string>(data.options)] })
     }
   }
-  return { steps, conflicts, details, verdict, reply: prose.join('\n').trim() }
+  return { answer, steps, conflicts, details, verdict, reply: prose.join('\n').trim() }
+}
+
+/** A follow-up question may start with another request's unaccepted edits. */
+export function unchangedDraft(before: PlanFile[], draft: PlanFile[], inherited?: DraftSeed) {
+  const expected = new Map(before.map(f => [f.path, f.text]))
+  for (const edit of inherited?.edits ?? []) {
+    if (edit.text === null) expected.delete(edit.path)
+    else expected.set(edit.path, edit.text)
+  }
+  return expected.size === draft.length && draft.every(f => expected.get(f.path) === f.text)
 }
 
 export function buildReview(base: string, before: PlanFile[], draft: PlanFile[], annotations: ReturnType<typeof readAnnotations>): Review {

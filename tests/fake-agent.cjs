@@ -59,6 +59,7 @@ function createFakeRunner() {
     const file = (id) => id === '.' ? 'README.md' : id + '/README.md'
     const note = (id, text) => writePlan(dir, file(id), addBullets(readPlan(dir, file(id)), 'Notes', [text]))
     const rule = /^\[([^\]]+)\] Healing:.*\n  - Healing only works on the living\.?$/m.exec(message)?.[1]
+    if (said === 'How does healing work?' && rule) return { reply: 'Healing can only be used on someone living.\n@answer' }
     if (said === 'The healer revives the dead king' && rule) {
       const options = ['Keep the king alive', 'Make the king an exception', 'Change the healing rule']
       const chosen = options.find(o => message.includes('"resolution":"' + o + '"'))
@@ -94,6 +95,7 @@ function createFakeRunner() {
     return { apply: () => note(node, said), reply: `Add the requested note.\n@review ready\n@node ${node}` }
   }
 
+  const setups = []
   let lastConnection = null
 
   const queueRun = (th, message, connection) => {
@@ -116,7 +118,12 @@ function createFakeRunner() {
 
   return {
     async handle(op, args = {}) {
-      if (op === 'detect') return { ok: true, value: { mode: 'fake', providers: providers, lastConnection } }
+      if (op === 'detect') return { ok: true, value: { mode: 'fake', providers, lastConnection, setups } }
+      if (op === 'connect') {
+        setups.push(args.connection.provider)
+        return { ok: true, value: providers.find(p => p.id === args.connection.provider) }
+      }
+      if (op === 'cancelConnect') return { ok: true }
       if (op === 'start' || op === 'send') {
         const id = op === 'send' ? String(args.thread) : 'th-' + crypto.randomUUID().slice(0, 8)
         const th = threads.get(id) ?? { id, runs: Number(args.runs || 0), messages: [], status: 'running', activeRunId: null, latestRunId: null }

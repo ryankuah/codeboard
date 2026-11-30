@@ -9,7 +9,7 @@
   "scripts": {
     "start": "npm run build && node electron/start.cjs",
     "build": "tsc --noEmit && vite build",
-    "test": "node --experimental-strip-types --test src/planfs.test.ts src/lead.test.ts src/live.test.ts tests/updates.test.cjs",
+    "test": "node --experimental-strip-types --test src/planfs.test.ts src/lead.test.ts src/live.test.ts tests/*.test.cjs",
     "test:desktop": "npm run build && node tests/desktop.mjs",
     "dist:mac": "sh scripts/dist-mac.sh"
   },

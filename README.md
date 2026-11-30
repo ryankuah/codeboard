@@ -19,13 +19,13 @@ The planner points back to the pickup rule and asks how the two should fit toget
 - **Start with a blank tree.** Give it a subject, such as game design, story lore, or architecture. A project can hold several trees. You can start planning before you have a codebase.
 - **Think out loud.** Add something you forgot, change your mind, or ask what you might be missing. You can keep talking while the planner works. Corrections steer the relevant request, dependent questions wait for its answer, and separate ideas run in parallel.
 - **Keep shared decisions in one place.** When the same rule turns up in several branches, the planner asks whether it should become a shared default. Each child can record what differs. The planner follows links across trees when checking what a change would affect.
-- **Review the proposal on the canvas.** Click a proposed change to visit its node. If it conflicts with an earlier decision, follow the link to that rule and choose a resolution or write your own. **Apply changes** saves the edits you reviewed.
+- **Review suggestions and conflicts.** Questions and answers appear in **Chat**. A separate panel shows working requests and groups proposed edits by request. Click an edit to visit its node. If it conflicts with an earlier decision, follow the link to that rule and choose a resolution or write your own. **Apply changes** saves the edits you reviewed.
 
 ## Install on macOS
 
 Download the DMG for your Mac from [GitHub Releases](https://github.com/ryankuah/codeboard/releases/latest). Choose **arm64** for Apple Silicon or **x64** for Intel. Open the disk image and drag **Codeboard** into **Applications**.
 
-The app uses Git and a local agent CLI. Install Git and sign in to Codex, Claude Code, or Google Antigravity, then select it in **Connections**. Codeboard checks for updates when it opens. You can also choose **Help → Check for Updates…**.
+The app uses Git and a local agent CLI. Install Git and a supported agent CLI. Choose **Add connection**, select your provider, and finish sign-in if prompted. Codeboard reuses your CLI’s existing sign-in when available. Codeboard checks for updates when it opens. You can also choose **Help → Check for Updates…**.
 
 ## Run from source
 
@@ -36,7 +36,7 @@ npm install
 npm start
 ```
 
-Choose **Create first tree**, give it a name, and select your provider and model in **Connections**. Open **Planner** and describe what you have in mind.
+Choose **Create first tree**, give it a name, and use **Add connection** to choose your provider and model. Open **Planner** and describe what you have in mind.
 
 Codeboard stores your plan locally as Markdown. Each node has a `README.md`, nested folders define the tree, and Git snapshots preserve the plan’s history.
 

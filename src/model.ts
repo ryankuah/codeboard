@@ -8,6 +8,7 @@ export type Connection = {
   name: string
   model: string
   command?: string
+  catalog?: { id: string; name: string; isDefault?: boolean }[]
 }
 
 export const PROVIDER_DEFAULTS: Record<ProviderKind, { label: string; defaultModel: string; models: string[] }> = {
@@ -16,16 +17,13 @@ export const PROVIDER_DEFAULTS: Record<ProviderKind, { label: string; defaultMod
   antigravity: { label: 'Google Antigravity', defaultModel: '', models: [] },
 }
 
-export function defaultConnections(): Connection[] {
-  return [
-    { id: 'codex-default', provider: 'codex', name: 'Codex', model: PROVIDER_DEFAULTS.codex.defaultModel },
-    { id: 'claude-default', provider: 'claude', name: 'Claude Code', model: PROVIDER_DEFAULTS.claude.defaultModel },
-    { id: 'antigravity-default', provider: 'antigravity', name: 'Google Antigravity', model: PROVIDER_DEFAULTS.antigravity.defaultModel },
-  ]
+/** Version 0.1.0 populated these three preset IDs without a user adding them. */
+export function savedConnections(connections?: Connection[]): Connection[] {
+  return Array.isArray(connections) ? connections.filter(c => c.id !== c.provider + '-default') : []
 }
 
-export function activeConnectionOf(ws: Workspace): Connection {
-  return ws.connections.find((c) => c.id === ws.activeConnection) ?? ws.connections[0] ?? defaultConnections()[0]
+export function activeConnectionOf(ws: Pick<Workspace, 'connections' | 'activeConnection'>): Connection | undefined {
+  return ws.connections.find(c => c.id === ws.activeConnection)
 }
 
 /** Upgrades empty or stale models on saved connections once live provider catalogs are discovered. */
@@ -112,6 +110,7 @@ export type FeedItem = {
   continuation?: { kind: 'steer' | 'queue'; target: string }
   redirectedTo?: string
   draftRun?: boolean
+  inheritedFrom?: string
   revises?: string
   applies?: string
   snap?: string
