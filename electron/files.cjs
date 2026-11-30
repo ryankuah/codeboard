@@ -1,7 +1,6 @@
-// Open web links and reveal repo or plan files in Finder.
+// Open web links and reveal plan files in Finder.
 const { ipcMain, shell } = require('electron')
 const fs = require('node:fs')
-const path = require('node:path')
 const { inside } = require('./plan.cjs')
 
 function serveFiles() {
@@ -18,14 +17,6 @@ function serveFiles() {
         if (!fs.existsSync(target)) throw new Error('Not in the plan yet: ' + (args.path || '.'))
         if (fs.statSync(target).isDirectory()) shell.openPath(target)
         else shell.showItemInFolder(target)
-        return { ok: true }
-      }
-      if (op === 'reveal') {
-        const root = path.resolve(String(args.root || ''))
-        const target = path.resolve(root, String(args.path || '').replace(/^\/+/, ''))
-        if (!path.isAbsolute(String(args.root || '')) || (target !== root && !target.startsWith(root + path.sep))) throw new Error('That file is outside the folder')
-        if (!fs.existsSync(target)) throw new Error('No such file in the folder: ' + path.relative(root, target))
-        shell.showItemInFolder(target)
         return { ok: true }
       }
       return { ok: false, error: 'Unknown operation ' + op }

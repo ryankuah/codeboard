@@ -1,98 +1,26 @@
-// The plan is a folder: one folder per node, the node itself in its README.md, child nodes in
-// subfolders, and anything the node shows (images, .html visualizations) beside it. Agents read and
-// edit it like code; the app reads it back into the tree on the canvas.
-//
-//   README.md                 the root (the product)
-//   checkout/README.md        a system
-//   checkout/cart/README.md   one of its parts
-//   checkout/flow.png         an image Checkout's page shows
-//   shared/payments/README.md a shared piece (everything under shared/ sits beside the tree)
-//
-// A node file:
-//
-//   ---
-//   uses: [shared/payments]     other nodes it depends on (paths in the plan); optional: [...] for soft ones
-//   files: [app/checkout]       where it lives in the repo
-//   ordered: true               its parts run in order (order: [cart, payment] sets which)
-//   ---
-//   # Checkout
-//   - Cart to payment                       ← a note
-//   - One gift card per order
-//   - ? Do guests need an account — Yes / No ← an open question, with answers after the dash
-//
-// Older files with a summary paragraph and ## Details / ## Open questions sections still read:
-// the paragraph becomes the first bullet. Other user-defined sections stay in the file as page content.
-import type { Area, Gap, Item, Note, Vocab } from './model.ts'
+// Markdown node files in the app-owned plan folder. Folder nesting defines parentage.
+import type { Area, Item, LinkGroup, SystemVariation } from './model.ts'
 
 export type PlanFile = { path: string; text: string }
 export const ROOT = '.'
-export const SHARED = 'shared'
 
 export const PLAN_FORMAT = [
-  'The plan is a folder. One folder per node; the node itself is the README.md in it; child nodes are subfolders. The root README.md is the product. Shared pieces (things many systems use) are folders under shared/.',
-  'A node file is a title and a list of short bullets, nothing else:',
-  '```markdown',
-  '---',
-  'uses: [shared/payments, catalog]   # other nodes it depends on, as paths in the plan (optional: [...] for ones it works without)',
-  'files: [app/checkout, lib/cart.ts] # where it lives in the repo',
-  'order: [cart, payment]             # only if its children should appear in a set order',
-  '---',
-  '# Checkout',
-  '',
-  '- Cart to payment for guests and signed-in shoppers',
-  '- Shipping address and method, then payment',
-  '- One gift card per order',
-  '- ? Do guests need an account to pay — Yes / No',
-  '```',
-  'Each bullet is one point, one line, plain words. Start a bullet with "? " for a question the plan leaves open (answers after a dash, split by /). No paragraphs, headings, tables, images or html. Put the most important bullet first.',
-  'Folder names are short kebab-case. The root README.md may also set `stack: [...]` and `words:` (what this project calls root, group/groups, part/parts, section/sections, shared, sharedTitle; icon: house | server | package | boxes | gamepad).',
+  'Each tree has a named root folder. Its README.md describes the root. A child lives in a subfolder of its parent and has its own README.md. Use short kebab-case folder names. Never move or rename a tree root folder.',
+  'Write a # title, a short description, and a ## Notes list. Keep each decision on its owning node. Keep unresolved questions in the planner conversation.',
+  'For an agreed shared default, choose the lowest parent where it applies. Give the system one child folder there with YAML frontmatter shared: true. Its README holds the common rules. All sections are flat and always visible on their owner card. Write component details directly into the section description or Notes. Never create subsections. Keep the section folder ID stable for links and edits. Ordinary children, including future children, inherit it through their branch. Shared definitions start a separate scope.',
+  'For a local rule or one shared by specific participants, use section: true instead of shared: true. Its owner is its parent folder. Under ## Relationships use ### applies to and exact target ID bullets for each confirmed participant. This targets only the named nodes, including across branches. A section with no targets describes the owner alone. Preserve the difference between a confirmed participant and a hypothetical one.',
+  'Store only differences on participating children. A Markdown heading "## Adds to [[exact/system/folder]]" introduces local details. "## Overrides [[exact/system/folder]]" gives a replacement for the inherited rule at this branch. "## Excludes [[exact/system/folder]]" opts the branch out, with the reason below. Use at most one such heading per system per node. A descendant can explicitly re-enable an excluded system with Overrides. With no variation, the default applies. Never copy inherited text or add manual inheritance links.',
+  'A repeated local decision suggests a shared default. Unless the user has already approved that scope, flag a conflict in the proposal and ask whether it should apply to all current and future children of the proposed owner or stay local. After approval move the common rule once, preserving local differences, opt-outs and links to the decision.',
+  'Record each relationship once, in the source node README under ## Relationships. Use a ### heading with a specific verb phrase read from source to target (for example, "schedules" or "sets the lending limit for"), then one bullet per target using its exact project-relative folder ID: - [[trees/people/borrowing]]. Follow the link in either direction when checking a proposal. Skip links that only repeat folder containment. Update links when the user changes how nodes interact.',
+  'Create a node only when the user describes a distinct concept with its own details. A single fact can stay a note. Leave unspecified parts blank.',
 ].join('\n')
 
-// ─── Frontmatter ────────────────────────────────────────────────────────────
+// ─── Frontmatter (older files may still have it; it is skipped) ─────────────
 
-type Fm = Record<string, string | boolean | string[] | Record<string, string>>
-const unquote = (s: string) => s.trim().replace(/^(['"])(.*)\1$/, '$2')
-const inlineList = (v: string) =>
-  v
-    .replace(/^\[|\]$/g, '')
-    .split(',')
-    .map(unquote)
-    .filter(Boolean)
-
-/** The small subset of YAML node files use: scalars, [inline, lists], - block lists, and one level of maps. */
-export function parseFrontmatter(src: string): Fm {
-  const out: Fm = {}
-  const lines = src.split('\n')
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(lines[i])
-    if (!m) continue
-    const [, key, raw] = m
-    const v = raw.replace(/\s+#.*$/, '').trim()
-    if (v) {
-      out[key] = v.startsWith('[') ? inlineList(v) : v === 'true' ? true : v === 'false' ? false : unquote(v)
-      continue
-    }
-    const list: string[] = []
-    const map: Record<string, string> = {}
-    while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) {
-      const l = lines[++i].trim()
-      if (l.startsWith('- ')) list.push(unquote(l.slice(2)))
-      else {
-        const kv = /^([\w-]+):\s*(.*)$/.exec(l)
-        if (kv) map[kv[1]] = unquote(kv[2].replace(/\s+#.*$/, ''))
-      }
-    }
-    out[key] = list.length ? list : map
-  }
-  return out
-}
-const fmList = (v: Fm[string] | undefined) => (Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : [])
-
-/** Split a node file into its parsed frontmatter and markdown body. */
-export function splitFrontmatter(text: string): { fm: Fm; body: string } {
+export function splitFrontmatter(text: string): { fm: string; body: string } {
   const norm = text.replace(/\r\n/g, '\n')
   const f = /^---\n([\s\S]*?)\n---\n?/.exec(norm)
-  return f ? { fm: parseFrontmatter(f[1]), body: norm.slice(f[0].length) } : { fm: {}, body: norm }
+  return f ? { fm: f[1], body: norm.slice(f[0].length) } : { fm: '', body: norm }
 }
 
 /** Path of a node's README.md inside the plan folder. */
@@ -113,7 +41,7 @@ export function resolvePlanPath(fromDir: string, rel: string): string | undefine
   return out.join('/')
 }
 
-/** Resolve a relative markdown link like [Payments](../shared/payments/) to a node in the tree. */
+/** Resolve a relative markdown link like [Payments](../payments/) to a node. */
 export function resolveNodeLink(href: string, fromDir: string, areas: { id: string; name: string }[]): { id: string; name: string } | undefined {
   const clean = href.trim().split(/[?#]/)[0]
   if (!clean || /^[a-z]+:/i.test(clean) || clean.startsWith('/')) return undefined
@@ -124,20 +52,56 @@ export function resolveNodeLink(href: string, fromDir: string, areas: { id: stri
   return areas.find((a) => a.id === id)
 }
 
+export const slug = (name: string) =>
+  name
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^\w\s-]/g, '')
+    .trim()
+    .replace(/[\s_]+/g, '-')
+    .replace(/-+/g, '-')
+    .slice(0, 40) || 'node'
+
+// ─── Tags ───────────────────────────────────────────────────────────────────
+
+/** [[Name]] or [[Name|shown text]]. */
+export const WIKI = /\[\[([^\]\n|]+)(?:\|([^\]\n]+))?\]\]/g
+export const tagRefs = (text: string) => [...text.matchAll(WIKI)].map((m) => m[1].trim()).filter(Boolean)
+/** A note's words without the brackets. */
+export const plainText = (text: string) => text.replace(WIKI, (_m, name: string, shown?: string) => (shown ?? name).trim()).replace(/\s+/g, ' ').trim()
+/** A note's words without the tags at its end ("Tantrums fire events [[Event bus]]" → "Tantrums fire events"). */
+export const noteWords = (text: string) => plainText(text.replace(/(\s*\[\[[^\]\n]+\]\])+\s*$/, '')) || plainText(text)
+/** What identifies a note across edits: its words, with every tag left out. */
+const noteKey = (it: Item) => it.kind + ':' + text0(it.text)
+const text0 = (text: string) => text.replace(WIKI, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+
 // ─── One node ───────────────────────────────────────────────────────────────
 
 export type ParsedNode = {
+  shared?: boolean
+  section?: boolean
+  variations?: SystemVariation[]
   dir: string
-  fm: Fm
   name: string
   summary: string
-  notes: Note[]
-  open: Gap[]
-  page: string
   items: Item[]
+  /** Raw references under ## Connections by ### group ('' before any heading), resolved against the other nodes later. */
+  groups: { name: string; refs: string[] }[]
+  page: string
 }
 const fence = /^\s*(```|~~~)/
-const KNOWN: Record<string, 'notes' | 'open'> = { details: 'notes', 'open questions': 'open', questions: 'open' }
+const SECTIONS: Record<string, 'notes' | 'open' | 'links'> = {
+  notes: 'notes',
+  details: 'notes',
+  'open questions': 'open',
+  questions: 'open',
+  relationships: 'links',
+  connections: 'links',
+  links: 'links',
+  related: 'links',
+  categories: 'links',
+  ideas: 'links',
+}
 
 /** Bullets of a list section; indented lines continue the bullet above. */
 function bullets(lines: string[]) {
@@ -149,27 +113,39 @@ function bullets(lines: string[]) {
   }
   return out.filter(Boolean)
 }
-const titleCase = (slug: string) => (slug ? slug.replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase()) : 'Project')
-export const slug = (name: string) =>
-  name
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[^\w\s-]/g, '')
-    .trim()
-    .replace(/[\s_]+/g, '-')
-    .replace(/-+/g, '-')
-    .slice(0, 40) || 'node'
+const titleCase = (s: string) => (s ? s.replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase()) : 'Project')
+
+/** What a Connections bullet points at: [[Name]], [Name](path/), or a bare name. */
+function linkRefs(text: string): string[] {
+  const wiki = tagRefs(text)
+  if (wiki.length) return wiki
+  const md = /^\[([^\]]+)\]\(([^)\s]+)\)/.exec(text)
+  if (md) return ['path:' + md[2]]
+  const bare = text.replace(/\s+[—–-]\s.*$/, '').trim()
+  return bare ? [bare] : []
+}
+
+/** The lines of a Connections section split at its ### headings. */
+function linkGroups(lines: string[]) {
+  const out: { name: string; lines: string[] }[] = [{ name: '', lines: [] }]
+  for (const l of lines) {
+    const h = /^###\s+(.+?)\s*#*\s*$/.exec(l)
+    if (h) out.push({ name: h[1].trim(), lines: [] })
+    else out[out.length - 1].lines.push(l)
+  }
+  return out.map((g) => ({ name: g.name, refs: bullets(g.lines).flatMap(linkRefs) }))
+}
+
+/** Add refs to the group called `name`, merging groups that differ only in case. */
+function addGroup<T>(groups: { name: string; refs: T[] }[], name: string, refs: T[]) {
+  const at = groups.find((g) => g.name.toLowerCase() === name.toLowerCase())
+  if (at) at.refs.push(...refs)
+  else groups.push({ name, refs: [...refs] })
+}
 
 export function parseNode(dir: string, text: string): ParsedNode {
-  let body = text.replace(/\r\n/g, '\n')
-  let fm: Fm = {}
-  const f = /^---\n([\s\S]*?)\n---\n?/.exec(body)
-  if (f) {
-    fm = parseFrontmatter(f[1])
-    body = body.slice(f[0].length)
-  }
+  const { body, fm } = splitFrontmatter(text)
   const lines = body.split('\n')
-  // Split into blocks by ## headings (outside code), keeping everything before the first as the head.
   const blocks: { title?: string; lines: string[] }[] = [{ lines: [] }]
   let inCode = false
   for (const l of lines) {
@@ -177,7 +153,6 @@ export function parseNode(dir: string, text: string): ParsedNode {
     if (!inCode && /^##\s+\S/.test(l) && !/^###/.test(l)) blocks.push({ title: l.replace(/^##\s+/, '').replace(/\s+#*\s*$/, '').trim(), lines: [] })
     else blocks[blocks.length - 1].lines.push(l)
   }
-  // Head: "# Name", then the summary paragraph; anything after that is page.
   const head = blocks[0].lines
   let i = 0
   while (i < head.length && !head[i].trim()) i++
@@ -186,269 +161,196 @@ export function parseNode(dir: string, text: string): ParsedNode {
   while (i < head.length && !head[i].trim()) i++
   const para: string[] = []
   while (i < head.length && head[i].trim() && !/^(#|```|~~~|[-*+]\s|\||<|!\[)/.test(head[i].trim())) para.push(head[i++].trim())
-  const out: ParsedNode = { dir, fm, name: name || titleCase(dir.split('/').pop() ?? ''), summary: para.join(' '), notes: [], open: [], page: '', items: [] }
-  // An older file's summary paragraph shows as its first bullet.
-  if (out.summary) out.items.push({ text: out.summary, kind: 'note' })
-  const add = (text: string, fallback: Item['kind']) => {
+  const out: ParsedNode = { dir, name: name || titleCase(dir.split('/').pop() ?? ''), summary: para.join(' '), items: [], groups: [], page: '' }
+  if (/^shared:[ \t]*true[ \t]*$/m.test(fm)) out.shared = true
+  if (!out.shared && /^section:[ \t]*true[ \t]*$/m.test(fm)) out.section = true
+  const add = (t: string, fallback: Item['kind']) => {
     let kind = fallback
-    let t = text
     const open = /^\?\s*/.exec(t)
     if (open && open[0]) (kind = 'open'), (t = t.slice(open[0].length))
     if (!t.trim()) return
+    const refs = tagRefs(t)
     if (kind === 'open') {
-      const m = /^(.*?\?)\s*(?:—|–|-{1,2}|:)\s*(.+)$/.exec(t)
-      const gap: Gap = m ? { q: m[1].trim(), options: m[2].split(/\s*\/\s*|\s*\|\s*/).filter(Boolean) } : { q: t.trim() }
-      out.open.push(gap)
-      out.items.push({ text: gap.q, kind, options: gap.options })
-    } else {
-      out.notes.push({ text: t })
-      out.items.push({ text: t, kind })
-    }
+      const m = /^(.*?\?)\s*(?:—|–|-{1,2}|:)\s*(.+)$/.exec(t) ?? /^(.*?)\s+(?:—|–|--)\s+(.+)$/.exec(t)
+      const item: Item = m ? { text: m[1].trim(), kind, options: m[2].split(/\s*\/\s*|\s*\|\s*/).filter(Boolean) } : { text: t.trim(), kind }
+      if (refs.length) item.refs = refs
+      out.items.push(item)
+    } else out.items.push(refs.length ? { text: t, kind, refs } : { text: t, kind })
   }
-  // Bullets right under the title are the node's list; what else sits there is kept as page.
+  // Bullets right under the description are notes too.
   const rest = head.slice(i)
   for (const t of bullets(rest)) add(t, 'note')
   const restPage = rest.filter((l) => !/^\s{0,3}[-*+]\s/.test(l) && !/^\s+\S/.test(l)).join('\n').trim()
   const page: string[] = restPage ? [restPage] : []
   for (const b of blocks.slice(1)) {
-    const kind = KNOWN[b.title!.toLowerCase()]
-    if (kind) for (const t of bullets(b.lines)) add(t, kind === 'notes' ? 'note' : 'open')
+    const variation = /^(Adds to|Overrides|Excludes)\s+\[\[([^\]|]+)\]\]$/i.exec(b.title!)
+    if (variation) {
+      const verb = variation[1].toLowerCase()
+      const mode = verb === 'adds to' ? 'adds' : verb === 'overrides' ? 'overrides' : 'excludes'
+      out.variations ??= []
+      out.variations.push({ system: variation[2].trim(), mode, text: b.lines.join('\n').trim() })
+      continue
+    }
+    const kind = SECTIONS[b.title!.toLowerCase()]
+    if (kind === 'links') for (const g of linkGroups(b.lines)) addGroup(out.groups, g.name, g.refs)
+    else if (kind) for (const t of bullets(b.lines)) add(t, kind === 'notes' ? 'note' : 'open')
     else page.push(`## ${b.title}\n\n${b.lines.join('\n').trim()}`.trim())
   }
   out.page = page.join('\n\n').trim()
-  if (!out.summary) out.summary = out.notes[0]?.text ?? out.name
   return out
 }
 
-// ─── The tree ───────────────────────────────────────────────────────────────
+// ─── The board ──────────────────────────────────────────────────────────────
 
-const dirOf = (path: string) => (path === 'README.md' ? ROOT : path.replace(/\/README\.md$/i, ''))
-const parentDir = (dir: string) => (dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : ROOT)
-/** Resolve "../x", "x/", a plan path, or a node's name to a node id, from the node at `from`. */
-function resolver(byId: Map<string, ParsedNode>) {
-  return (ref: string, from: string): string | undefined => {
-    const r = ref.trim().replace(/\/?README\.md$/i, '').replace(/\/+$/, '')
+const dirOf = (path: string) => path.replace(/\/?README\.md$/i, '') || ROOT
+
+/** Turn a [[Name]], a folder name, or a path: reference into a node id. */
+export function nodeResolver(nodes: { id: string; name: string }[]) {
+  const byId = new Map(nodes.map((n) => [n.id, n]))
+  const byName = new Map<string, string>()
+  for (const n of nodes) byName.set(n.name.toLowerCase(), n.id)
+  return (ref: string, from = ROOT): string | undefined => {
+    if (ref.startsWith('path:')) return resolveNodeLink(ref.slice(5), from, nodes)?.id
+    const r = ref.trim()
     if (!r) return
-    if (r.startsWith('.')) {
-      const parts = (from === ROOT ? [] : from.split('/')).concat(r.split('/'))
-      const out: string[] = []
-      for (const s of parts) if (s === '..') out.pop()
-      else if (s && s !== '.') out.push(s)
-      const id = out.join('/') || ROOT
-      if (byId.has(id)) return id
-    }
-    const plain = r.replace(/^\/+/, '')
-    if (byId.has(plain)) return plain
-    if (byId.has(SHARED + '/' + plain)) return SHARED + '/' + plain
+    if (byId.has(r)) return r
     const low = r.toLowerCase()
-    for (const [id, n] of byId) if (n.name.toLowerCase() === low || id.split('/').pop() === slug(r)) return id
+    if (byName.has(low)) return byName.get(low)
+    const plain = r.replace(/^\.?\/+/, '').replace(/\/?README\.md$/i, '').replace(/\/+$/, '')
+    if (byId.has(plain)) return plain
+    const s = slug(r)
+    if (byId.has(s)) return s
+    for (const n of nodes) if (n.id.split('/').pop() === s) return n.id
   }
 }
 
-export type PlanTree = { areas: Area[]; vocab?: Partial<Vocab>; overview: string; stack: string[] }
-
-/**
- * Read the folder into tree nodes. Node ids are their folder paths ("." for the root), so a node keeps
- * its place across reloads. When it was first seen is carried over from `prev`.
- */
-export function treeFromFiles(files: PlanFile[], prev: Area[] = [], now = Date.now()): PlanTree {
-  const nodes = files
-    .filter((f) => /(^|\/)README\.md$/i.test(f.path) && !f.path.startsWith('.'))
+/** Read the folder into nodes. Node ids are folder paths ("." for the project). */
+export function treeFromFiles(files: PlanFile[], prev: Area[] = [], now = Date.now()): { areas: Area[]; overview: string } {
+  const parsed = files
+    .filter((f) => /(^|\/)README\.md$/i.test(f.path) && !f.path.split('/').some((s) => s.startsWith('.')))
     .map((f) => parseNode(dirOf(f.path), f.text))
-  const byId = new Map(nodes.map((n) => [n.dir, n]))
-  if (!byId.has(ROOT)) byId.set(ROOT, parseNode(ROOT, '# Project\n'))
-  const resolve = resolver(byId)
+    .sort((a, b) => (a.dir === ROOT ? -1 : b.dir === ROOT ? 1 : a.dir.localeCompare(b.dir)))
+  const resolve = nodeResolver(parsed.map((n) => ({ id: n.dir, name: n.name })))
   const old = new Map(prev.map((a) => [a.id, a]))
-  const parentOf = (dir: string): string | undefined => {
-    if (dir === ROOT || dir === SHARED) return undefined
-    if (parentDir(dir) === SHARED) return undefined
-    for (let d = parentDir(dir); ; d = parentDir(d)) {
-      if (d === SHARED) return undefined
-      if (byId.has(d)) return d
-      if (d === ROOT) return ROOT
-    }
-  }
-  const areas: Area[] = []
-  for (const [dir, n] of byId) {
-    if (dir === SHARED) continue
-    const was = old.get(dir)
-    const uses = [...fmList(n.fm.uses), ...fmList(n.fm.optional)].map((u) => resolve(u, dir)).filter((x): x is string => !!x && x !== dir)
-    const soft = fmList(n.fm.optional).map((u) => resolve(u, dir)).filter((x): x is string => !!x)
-    areas.push({
-      id: dir,
-      kind: dir === ROOT ? 'root' : 'step',
-      parent: parentOf(dir),
+  const areas: Area[] = parsed.map((n) => {
+    const ids = (refs: string[], includeRoot = false) => [...new Set(refs.map((r) => resolve(r, n.dir)).filter((x): x is string => !!x && x !== n.dir && (includeRoot || x !== ROOT)))]
+    const groups: LinkGroup[] = n.groups.map((g) => ({ name: g.name, nodes: ids(g.refs, true) })).filter((g) => g.nodes.length)
+    const items = n.items.map((it) => {
+      const { refs, ...rest } = it
+      const tags = refs ? ids(refs) : []
+      return tags.length ? { ...rest, tags } : rest
+    })
+    return {
+      id: n.dir,
+      ...(n.shared ? { shared: true } : {}),
+      ...(n.section ? { section: true } : {}),
+      ...(n.variations ? { variations: n.variations } : {}),
+      kind: n.dir === ROOT ? 'root' : 'node',
       name: n.name,
       summary: n.summary,
-      keywords: [],
-      files: fmList(n.fm.files),
-      ordered: n.fm.ordered === true ? true : undefined,
-      uses: uses.length ? [...new Set(uses)] : undefined,
-      soft: soft.length ? soft : undefined,
-      notes: n.notes.length ? n.notes : undefined,
-      open: n.open.length ? n.open : undefined,
+      items: items.length ? items : undefined,
+      groups: groups.length ? groups : undefined,
       page: n.page || undefined,
-      items: n.items.length ? n.items : undefined,
-      updated: was?.updated ?? now,
-      fallback: dir === ROOT ? true : undefined,
-    })
-  }
-  // Order: root, then each node's children (by the parent's `order:`, else by name), shared pieces last.
-  const kids = (id: string | undefined) => {
-    const list = areas.filter((a) => a.parent === id && a.id !== ROOT && (id !== undefined || a.id.startsWith(SHARED + '/')))
-    const order = id ? fmList(byId.get(id)?.fm.order).map((o) => resolve(o, id)) : []
-    const rank = (a: Area) => {
-      const i = order.indexOf(a.id)
-      return i < 0 ? order.length : i
+      updated: old.get(n.dir)?.updated ?? now,
     }
-    return list.sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id))
-  }
-  const sorted: Area[] = []
-  const walk = (a: Area) => {
-    sorted.push(a)
-    for (const k of kids(a.id)) walk(k)
-  }
-  walk(areas.find((a) => a.id === ROOT)!)
-  for (const s of kids(undefined)) walk(s)
-  // Anything unreachable (shouldn't happen) still shows, under the root.
-  for (const a of areas) if (!sorted.includes(a)) sorted.push({ ...a, parent: ROOT })
-  for (const a of sorted) if (a.parent === undefined && a.id !== ROOT) a.kind = 'foundation'
-  const root = byId.get(ROOT)!
-  const w = root.fm.words
-  const words = w && typeof w === 'object' && !Array.isArray(w) ? (w as Record<string, string>) : undefined
-  const sharedTitle = byId.get(SHARED)?.name
-  const vocab: Partial<Vocab> | undefined = words || sharedTitle ? { ...(words as Partial<Vocab>), ...(sharedTitle ? { sharedTitle } : {}) } : undefined
-  return { areas: sorted, vocab, overview: root.summary, stack: fmList(root.fm.stack) }
+  })
+  return { areas, overview: parsed.find((n) => n.dir === ROOT)?.summary ?? '' }
 }
 
-// ─── Writing a node ─────────────────────────────────────────────────────────
-
-/** A node as its README.md. Used to start a plan and to move an older project onto files. */
-export function nodeFile(a: Area, pathOf: (id: string) => string | undefined, extra: Fm = {}): string {
-  const rel = (id: string) => pathOf(id)
-  const fm: string[] = []
-  const list = (k: string, v: string[]) => v.length && fm.push(`${k}: [${v.join(', ')}]`)
-  const hard = (a.uses ?? []).filter((u) => !a.soft?.includes(u))
-  list('uses', hard.map(rel).filter((x): x is string => !!x))
-  list('optional', (a.soft ?? []).map(rel).filter((x): x is string => !!x))
-  list('files', a.files)
-  if (a.ordered) fm.push('ordered: true')
-  for (const [k, v] of Object.entries(extra)) {
-    if (Array.isArray(v)) list(k, v)
-    else if (typeof v === 'object') {
-      const entries = Object.entries(v).filter(([, x]) => x)
-      if (entries.length) fm.push(`${k}:`, ...entries.map(([x, y]) => `  ${x}: ${y}`))
-    } else fm.push(`${k}: ${v}`)
+/**
+ * The file with [[name]] listed under ## Connections, in the ### group called `group` ('' for a plain
+ * link above the groups). The section and the group are added if missing.
+ */
+export function connectInFile(text: string, name: string, group = ''): string {
+  const g = group.trim()
+  const parsed = parseNode('x', text)
+  const have = parsed.groups.find((x) => x.name.toLowerCase() === g.toLowerCase())
+  if (have?.refs.some((l) => l.toLowerCase() === name.toLowerCase())) return text
+  const lines = text.replace(/\r\n/g, '\n').replace(/\n*$/, '').split('\n')
+  const bullet = `- [[${name}]]`
+  const at = lines.findIndex((l) => /^##\s+(relationships|connections|links|related|categories|ideas)\s*$/i.test(l.trim()))
+  if (at < 0) return lines.join('\n') + `\n\n## Connections\n` + (g ? `\n### ${g}\n` : '') + bullet + '\n'
+  let end = at + 1
+  while (end < lines.length && !/^##\s+/.test(lines[end])) end++
+  // Where the group's bullets end: the next ### (or the section end), before any blank lines.
+  const close = (from: number, to: number) => {
+    let i = from
+    while (i < to && !/^###\s+/.test(lines[i])) i++
+    while (i > from && !lines[i - 1].trim()) i--
+    return i
   }
-  const out = [fm.length ? `---\n${fm.join('\n')}\n---\n` : '', `# ${a.name}`, '', a.summary, '']
-  const section = (title: string, items: string[]) => items.length && out.push(`## ${title}`, '', ...items.map((x) => `- ${x}`), '')
-  section('Details', (a.notes ?? []).map((n) => n.text))
-  section('Open questions', (a.open ?? []).map((g) => (g.options?.length ? `${g.q} — ${g.options.join(' / ')}` : g.q)))
-  if (a.page?.trim()) out.push(a.page.trim(), '')
-  return out.join('\n').replace(/\n{3,}/g, '\n\n')
-}
-
-/** Write a whole tree out as a plan folder, with folder paths made from the names. */
-export function filesFromAreas(areas: Area[], root: { vocab?: Vocab; stack?: string[]; overview?: string } = {}): { files: PlanFile[]; ids: Map<string, string> } {
-  const ids = new Map<string, string>()
-  const taken = new Set<string>()
-  const place = (a: Area, base: string) => {
-    let dir = (base === ROOT ? '' : base + '/') + slug(a.name)
-    for (let n = 2; taken.has(dir); n++) dir = (base === ROOT ? '' : base + '/') + slug(a.name) + '-' + n
-    taken.add(dir)
-    ids.set(a.id, dir)
-    for (const k of areas.filter((x) => x.parent === a.id)) place(k, dir)
+  if (!g) {
+    lines.splice(close(at + 1, end), 0, bullet)
+    return lines.join('\n') + '\n'
   }
-  const rootArea = areas.find((a) => a.kind === 'root')!
-  ids.set(rootArea.id, ROOT)
-  for (const k of areas.filter((x) => x.parent === rootArea.id)) place(k, ROOT)
-  for (const s of areas.filter((x) => !x.parent && x.kind !== 'root')) place(s, SHARED)
-  const pathOf = (id: string) => ids.get(id)
-  const files: PlanFile[] = []
-  for (const a of areas) {
-    const dir = ids.get(a.id)
-    if (!dir) continue
-    const v = root.vocab
-    const extra: Fm =
-      dir === ROOT
-        ? {
-            ...(root.stack?.length ? { stack: root.stack } : {}),
-            ...(v ? { words: { root: v.root, group: v.group, groups: v.groups, part: v.part, parts: v.parts, section: v.section ?? '', sections: v.sections ?? '', shared: v.shared, icon: v.icon } } : {}),
-          }
-        : {}
-    const summary = dir === ROOT && root.overview ? root.overview : a.summary
-    files.push({ path: dir === ROOT ? 'README.md' : dir + '/README.md', text: nodeFile({ ...a, summary }, pathOf, extra) })
+  const head = lines.findIndex((l, i) => i > at && i < end && /^###\s+/.test(l) && l.replace(/^###\s+/, '').replace(/\s+#*\s*$/, '').trim().toLowerCase() === g.toLowerCase())
+  if (head >= 0) lines.splice(close(head + 1, end), 0, bullet)
+  else {
+    let last = end
+    while (last > at + 1 && !lines[last - 1].trim()) last--
+    lines.splice(last, 0, '', `### ${g}`, bullet)
   }
-  if (areas.some((a) => !a.parent && a.kind !== 'root')) files.push({ path: SHARED + '/README.md', text: `# ${root.vocab?.sharedTitle ?? 'Shared'}\n\nPieces many systems use.\n` })
-  return { files, ids }
+  return lines.join('\n') + '\n'
 }
 
 // ─── What changed ───────────────────────────────────────────────────────────
 
-const htmlIn = (s?: string) => (s?.match(/```html[\s\S]*?```|!\[[^\]]*\]\([^)]*\.html?\)|<(svg|div|figure|canvas|table)[\s>]/gi) ?? []).length
-const sectionsOf = (page?: string) => {
-  const out = new Map<string, string>()
-  if (!page) return out
-  let cur = ''
-  let buf: string[] = []
-  let inCode = false
-  for (const l of page.split('\n')) {
-    if (fence.test(l)) inCode = !inCode
-    if (!inCode && /^##\s+\S/.test(l) && !/^###/.test(l)) {
-      out.set(cur, buf.join('\n').trim())
-      cur = l.replace(/^##\s+/, '').trim()
-      buf = []
-    } else buf.push(l)
-  }
-  out.set(cur, buf.join('\n').trim())
-  out.delete('')
-  return out
-}
-
-/** What a turn changed in the plan, in words, from the tree before and after it. */
-export function planChanges(before: Area[], after: Area[], sharedTitle = 'Shared'): string[] {
+/** What a turn changed in the plan, in words, from the nodes before and after it. */
+export function planChanges(before: Area[], after: Area[]): string[] {
   const out: string[] = []
   const was = new Map(before.map((a) => [a.id, a]))
   const now = new Map(after.map((a) => [a.id, a]))
-  const name = (m: Map<string, Area>, id?: string) => (id ? m.get(id)?.name : undefined) ?? '?'
-  const added = after.filter((a) => !was.has(a.id))
-  const removed = before.filter((a) => !now.has(a.id))
-  const movedFrom = new Map<string, Area>()
-  for (const a of added) {
-    const twin = removed.find((r) => r.name === a.name && !movedFrom.has(r.id) && ![...movedFrom.values()].includes(r))
-    if (twin) movedFrom.set(a.id, twin)
-  }
-  for (const a of added) {
-    const from = movedFrom.get(a.id)
-    if (from) {
-      out.push(`Moved ${a.name} under ${a.parent ? name(now, a.parent) : sharedTitle}`)
-      continue
-    }
-    // Details that left a node for this new child: it was broken out.
-    const src = a.parent ? was.get(a.parent) : undefined
-    const taken = src ? (a.notes ?? []).filter((n) => src.notes?.some((m) => m.text === n.text)).length : 0
-    if (src && taken) out.push(`Broke ${taken} detail${taken === 1 ? '' : 's'} of ${src.name} out into ${a.name}`)
-    else out.push(a.parent ? `Added ${a.name} under ${name(now, a.parent)}` : `Added ${a.name} to ${sharedTitle}`)
-  }
-  for (const r of removed) if (![...movedFrom.values()].includes(r)) out.push(`Removed ${r.name}`)
+  const name = (id: string) => now.get(id)?.name ?? was.get(id)?.name ?? id
+  const names = (ids: string[]) => ids.map(name).join(', ')
+  for (const a of after) if (!was.has(a.id)) out.push(a.kind === 'root' ? `Described ${a.name}` : `Added ${a.name}`)
+  for (const b of before) if (!now.has(b.id)) out.push(`Removed ${b.name}`)
+  const linked = new Set<string>()
+  const where = (a: Area, group: string) => (group ? `${a.name} › ${group}` : a.name)
+  const pairs = (a?: Area) => (a?.groups ?? []).flatMap((g) => g.nodes.map((n) => ({ group: g.name, node: n, key: g.name.toLowerCase() + '\n' + n })))
   for (const a of after) {
     const b = was.get(a.id)
-    if (!b) continue
-    if (a.name !== b.name) out.push(`Renamed ${b.name} to ${a.name}`)
-    else if (a.summary !== b.summary) out.push(`Updated ${a.name}`)
-    const brokeOut = new Set(after.filter((k) => k.parent === a.id && !was.has(k.id)).flatMap((k) => (k.notes ?? []).map((n) => n.text)))
-    for (const n of a.notes ?? []) if (!b.notes?.some((m) => m.text === n.text)) out.push(`Noted on ${a.name}: ${n.text}`)
-    for (const n of b.notes ?? []) if (!a.notes?.some((m) => m.text === n.text) && !brokeOut.has(n.text)) out.push(`Took off ${a.name}: ${n.text}`)
-    for (const g of a.open ?? []) if (!b.open?.some((m) => m.q === g.q)) out.push(`Open question on ${a.name}: ${g.q}`)
-    for (const g of b.open ?? []) if (!a.open?.some((m) => m.q === g.q)) out.push(`Settled on ${a.name}: ${g.q}`)
-    for (const u of a.uses ?? []) if (!b.uses?.includes(u)) out.push(`${a.name} now uses ${name(now, u)}`)
-    const sb = sectionsOf(b.page)
-    for (const [title, body] of sectionsOf(a.page)) {
-      if (sb.get(title) === body) continue
-      if (htmlIn(body) > htmlIn(sb.get(title))) out.push(`Added a visualization to ${a.name}: ${title}`)
-      else out.push(`${sb.has(title) ? 'Rewrote' : 'Wrote'} “${title}” on ${a.name}`)
+    if (!!b?.section !== !!a.section) out.push(a.section ? `Made ${a.name} a section` : `Made ${a.name} a node`)
+    if (!!b?.shared !== !!a.shared) out.push(a.shared ? `Shared ${a.name} as a branch default` : `Stopped sharing ${a.name} as a default`)
+    for (const variation of a.variations ?? []) {
+      const prior = b?.variations?.find((v) => v.system === variation.system)
+      if (prior?.mode !== variation.mode || prior.text !== variation.text) out.push(`${a.name} ${variation.mode} ${name(variation.system)}${variation.text ? ': ' + variation.text : ''}`)
     }
-    for (const title of sb.keys()) if (!sectionsOf(a.page).has(title)) out.push(`Removed “${title}” from ${a.name}`)
+    for (const prior of b?.variations ?? []) {
+      if (!a.variations?.some((v) => v.system === prior.system)) out.push(`Removed local rule for ${name(prior.system)} on ${a.name}`)
+    }
+    if (b && a.name !== b.name) out.push(`Renamed ${b.name} to ${a.name}`)
+    else if (b && a.summary !== b.summary) out.push(`Updated ${a.name}`)
+    const old = new Map((b?.items ?? []).map((it) => [noteKey(it), it]))
+    const fresh = new Set((a.items ?? []).map(noteKey))
+    for (const it of a.items ?? []) {
+      const prior = old.get(noteKey(it))
+      const tags = it.tags ?? []
+      if (!prior) {
+        const on = tags.length ? ` (${names(tags)})` : ''
+        out.push(it.kind === 'open' ? `Open question on ${a.name}: ${noteWords(it.text)}` : `Noted on ${a.name}: ${noteWords(it.text)}${on}`)
+      } else {
+        const added = tags.filter((t) => !prior.tags?.includes(t))
+        if (added.length) out.push(`Tagged “${noteWords(it.text)}” with ${names(added)}`)
+      }
+    }
+    for (const it of b?.items ?? []) {
+      if (fresh.has(noteKey(it))) continue
+      out.push(it.kind === 'open' ? `Settled on ${a.name}: ${noteWords(it.text)}` : `Took off ${a.name}: ${noteWords(it.text)}`)
+    }
+    const had = new Set(pairs(b).map((x) => x.key))
+    const has = new Set(pairs(a).map((x) => x.key))
+    for (const { group, node, key } of pairs(a)) {
+      if (had.has(key)) continue
+      if (group) out.push(`Linked ${name(node)} under ${where(a, group)}`)
+      else {
+        // A plain link runs both ways: it is new only if neither side had it.
+        const pair = [a.id, node].sort().join('\n')
+        const back = was.get(node)?.groups?.some((g) => !g.name && g.nodes.includes(a.id))
+        if (!back && !linked.has(pair)) out.push(`Connected ${a.name} and ${name(node)}`)
+        linked.add(pair)
+      }
+    }
+    if (b) for (const { group, node, key } of pairs(b)) if (!has.has(key) && now.has(node) && group) out.push(`Unlinked ${name(node)} from ${where(a, group)}`)
   }
   return out.slice(0, 30)
 }
@@ -456,6 +358,7 @@ export function planChanges(before: Area[], after: Area[], sharedTitle = 'Shared
 // ─── Where the folder lives ─────────────────────────────────────────────────
 
 /** Read, write and snapshot a project's plan folder (electron/plan.cjs in the app; in memory for tests). */
+export type DraftSeed = { base: string; edits: { path: string; text: string | null }[] }
 export interface PlanStore {
   init(project: string, files?: PlanFile[]): Promise<{ dir: string }>
   read(project: string): Promise<PlanFile[]>
@@ -463,6 +366,9 @@ export interface PlanStore {
   snapshot(project: string, message: string): Promise<string>
   readAt(project: string, commit: string): Promise<PlanFile[]>
   restore(project: string, commit: string): Promise<void>
+  prepareDraft(project: string, message: string, work?: string, inherit?: DraftSeed, round?: number): Promise<{ base: string; dir: string; files: PlanFile[] }>
+  readDraft(project: string, work?: string): Promise<PlanFile[]>
+  applyReview(project: string, base: string, edits: { path: string; text: string | null }[]): Promise<'applied' | 'stale'>
   watch?(project: string): Promise<void>
 }
 
@@ -489,6 +395,34 @@ export function memoryPlan() {
       const id = (++n).toString(16).padStart(7, '0')
       snaps.set(id, list(project))
       return id
+    },
+    async prepareDraft(project, message, work, inherit) {
+      const base = await store.snapshot(project, message)
+      const seed = list(project)
+      const draft = new Map(seed.map(f => [f.path, f.text]))
+      if (inherit && JSON.stringify(snaps.get(inherit.base)) === JSON.stringify(seed)) {
+        for (const edit of inherit.edits) {
+          if (edit.text === null) draft.delete(edit.path)
+          else draft.set(edit.path, edit.text)
+        }
+      }
+      const key = work ? project + '/' + work : project
+      files.set('draft:' + key, draft)
+      return { base, dir: '/drafts/' + key, files: seed }
+    },
+    async readDraft(project, work) { return list('draft:' + project + (work ? '/' + work : '')) },
+    async applyReview(project, base, edits) {
+      const current = of(project)
+      const original = new Map(snaps.get(base)?.map(f => [f.path, f.text]))
+      const expected = new Map(original)
+      for (const e of edits) {
+        if (e.text === null) expected.delete(e.path)
+        else expected.set(e.path, e.text)
+      }
+      const matches = (m: Map<string, string>) => m.size === current.size && [...m].every(([k, v]) => current.get(k) === v)
+      if (!matches(expected) && !matches(original)) return 'stale'
+      files.set(project, expected)
+      return 'applied'
     },
     async readAt(_project, commit) {
       return snaps.get(commit) ?? []

@@ -1,5 +1,4 @@
-import type { GuidedSetup } from './guided.ts'
-// The planner model: a tree of nodes (read from a folder of README.md files) and agent runs.
+// Projects, their user-defined trees, and planner conversations.
 
 export type ProviderKind = 'codex' | 'claude' | 'antigravity'
 
@@ -61,64 +60,39 @@ export type ThreadRef = {
   checked?: number
 }
 
-/** A planner backed by a local plan folder and an optional repo folder. */
 export type LiveLink = {
-  root: string
-  title: string
   lead?: ThreadRef
-  map?: 'start' | 'reading' | 'choosing' | 'done' | 'failed'
-  setup?: {
-    kind: 'repo' | 'idea'
-    guide: GuidedSetup
-  }
-  mapRun?: number
   planDir?: string
-  mapSnap?: string
   linkedAt: number
 }
 
-export type NodeKind = 'root' | 'section' | 'flow' | 'step' | 'foundation'
+export type NodeKind = 'root' | 'node'
 
-export type Vocab = {
-  root: string
-  section?: string
-  sections?: string
-  group: string
-  groups: string
-  part: string
-  parts: string
-  shared: string
-  sharedTitle: string
-  ordered: boolean
-  link: string
-  icon: 'house' | 'server' | 'package' | 'boxes' | 'gamepad'
-}
-
+/** A plan node identified by its folder path. */
 export type Area = {
   id: string
   kind: NodeKind
-  parent?: string
-  route?: string
-  ordered?: boolean
-  uses?: string[]
-  soft?: string[]
   name: string
   summary: string
-  keywords: string[]
-  files: string[]
   updated: number
-  fallback?: boolean
-  notes?: Note[]
-  page?: string
-  open?: Gap[]
-  /** Every bullet on the node in file order: notes and open questions. What its card shows. */
+  /** A definition owned by this node's parent and inherited by its ordinary children. */
+  shared?: boolean
+  /** A flat section with optional explicit participants. */
+  section?: boolean
+  variations?: SystemVariation[]
+  /** Notes and open questions in file order. */
   items?: Item[]
+  /** The connections under ## Connections, grouped by what they are to this node. */
+  groups?: LinkGroup[]
+  page?: string
 }
 
-export type Item = { text: string; kind: 'note' | 'open'; options?: string[] }
-export type Note = { text: string; at?: number }
-export type Gap = { q: string; options?: string[] }
-export type Brief = { overview: string; stack: string[]; updated: number }
+/** Links from previously saved boards are retained when reading a node. */
+export type LinkGroup = { name: string; nodes: string[] }
+export type SystemVariation = { system: string; mode: 'adds' | 'overrides' | 'excludes'; text: string }
+
+/** A note. It belongs to the node whose file it is in, and to every node in `tags`. */
+export type Item = { text: string; kind: 'note' | 'open'; options?: string[]; tags?: string[]; refs?: string[] }
 
 export type FeedItem = {
   id: string
@@ -127,27 +101,38 @@ export type FeedItem = {
   at: number
   message?: string
   pending?: number
-  tone?: 'ask' | 'info' | 'warn' | 'brief'
   leadRun?: number
+  /** The node the message was sent about (the card it was sent from). */
   here?: string
+  tree?: string
   answering?: string
+  worker?: string
+  checked?: number
+  candidates?: string[]
+  continuation?: { kind: 'steer' | 'queue'; target: string }
+  redirectedTo?: string
+  draftRun?: boolean
+  revises?: string
+  applies?: string
   snap?: string
   turn?: import('./lead.ts').Turn
   area?: string
-  direct?: boolean
   create?: { under?: string }
-  review?: 'ready' | 'accepted'
+  relationship?: { to: string; reason: string }
 }
+
+export type PlanTree = { id: string; name: string }
 
 export type Project = {
   id: string
   name: string
-  color: number
-  brief: Brief
-  vocab: Vocab
   areas: Area[]
   feed: FeedItem[]
   live?: LiveLink
+  trees?: PlanTree[]
+  activeTree?: string
+  collapsed?: string[]
+  systemFilters?: Record<string, string[]>
 }
 
 export type Workspace = {
@@ -159,79 +144,41 @@ export type Workspace = {
 }
 
 const uid = () => crypto.randomUUID()
-export const areaName = (p: Project, id?: string) => p.areas.find((a) => a.id === id)?.name ?? 'Shared'
-
-// ─── Tree ───────────────────────────────────────────────────────────────────
-
-export const rootOf = (p: Project) => p.areas.find((a) => a.kind === 'root')
-export const childrenOf = (p: Project, parentId: string) => p.areas.filter((a) => a.parent === parentId)
-
-export function pathTo(p: Project, id?: string): Area[] {
-  const out: Area[] = []
-  let n = p.areas.find((a) => a.id === id)
-  while (n) {
-    out.unshift(n)
-    const parent: string | undefined = n.parent
-    n = p.areas.find((a) => a.id === parent)
-  }
-  return out
-}
-
-export function subtree(p: Project, id: string): Set<string> {
-  const out = new Set([id])
-  for (let grew = true; grew; ) {
-    grew = false
-    for (const a of p.areas) {
-      if (a.parent && out.has(a.parent) && !out.has(a.id)) {
-        out.add(a.id)
-        grew = true
-      }
-    }
-  }
-  return out
-}
-
-export const usedBy = (p: Project, id: string) => p.areas.filter((a) => a.uses?.includes(id))
-
-export function event(p: Project, now: number, tone: FeedItem['tone'], text: string) {
-  p.feed.push({ id: uid(), role: 'event', at: now, tone, text })
-}
-
 // ─── User actions ───────────────────────────────────────────────────────────
 
-export function newProject(name: string, color: number, vocab: Vocab, now = Date.now()): Project {
-  const root: Area = { id: '.', kind: 'root', name, summary: '', keywords: [], files: [], updated: now, fallback: true }
-  return { id: uid(), name, color, brief: { overview: '', stack: [], updated: now }, vocab, areas: [root], feed: [] }
+export function newProject(name: string): Project {
+  return { id: uid(), name, areas: [], feed: [] }
 }
 
 export function ask(
   project: Project,
   text: string,
-  at: { here?: string; answering?: string; direct?: boolean; create?: { under?: string } } = {},
+  at: Pick<FeedItem, 'here' | 'answering' | 'create' | 'tree' | 'relationship' | 'revises' | 'applies'> = {},
   now = Date.now(),
   id = uid(),
 ): { p: Project; id: string } {
   const clean = text.trim()
   if (!clean) return { p: project, id: '' }
   const feed = [...project.feed, { id: uid(), role: 'you' as const, text: clean, at: now }]
-  const item: FeedItem = { id, role: 'lead', at: now, text: 'Working…', message: clean, pending: now, here: at.here, answering: at.answering }
-  if (at.direct) item.direct = true
+  const item: FeedItem = { id, role: 'lead', at: now, text: 'Working…', message: clean, pending: now, here: at.here, tree: at.tree, answering: at.answering }
+  if (!at.revises && !at.applies && !at.answering && !at.relationship) {
+    const working = project.feed.filter(f => f.pending !== undefined && !f.applies && !f.relationship && !f.redirectedTo && f.role === 'lead')
+    if (working.length) {
+      item.candidates = working.map(f => f.id)
+      item.text = 'Checking related work…'
+    }
+  }
+  if (at.revises) item.revises = at.revises
+  if (at.applies) item.applies = at.applies
+  if (at.relationship) item.relationship = at.relationship
   if (at.create) item.create = { ...at.create }
   for (let i = 0; i < feed.length; i++) {
     const f = feed[i]
     if (at.answering && f.id === at.answering && f.turn?.conflict) feed[i] = { ...f, turn: { ...f.turn, conflict: { ...f.turn.conflict, answered: clean } } }
-    else if (at.here && !at.create && f.review === 'ready' && f.turn?.node === at.here) feed[i] = { ...f, review: 'accepted' }
   }
   feed.push(item)
   return { p: { ...project, feed }, id }
 }
 
-export function accept(project: Project, ids: string[]): Project {
-  const set = new Set(ids)
-  return { ...project, feed: project.feed.map((f) => (set.has(f.id) && f.review === 'ready' ? { ...f, review: 'accepted' as const } : f)) }
-}
-
-export const conflictsOf = (p: Project) => p.feed.filter((f) => f.turn?.conflict && !f.turn.conflict.answered)
+export const conflictsOf = (p: Project) => p.feed.filter((f) => (f.turn?.conflict && !f.turn.conflict.answered) || (f.turn?.review?.status === 'ready' && f.turn.review.conflicts.some(c => !c.answer)))
 export const readingOf = (p: Project) => p.feed.filter((f) => f.role === 'lead' && f.pending !== undefined)
-export const readyOf = (p: Project) => p.feed.filter((f) => f.role === 'lead' && f.review === 'ready' && f.pending === undefined)
-export const nodeOf = (p: Project, f: FeedItem) => f.turn?.node ?? f.create?.under ?? f.here ?? rootOf(p)?.id ?? '.'

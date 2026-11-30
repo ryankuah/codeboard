@@ -1,20 +1,32 @@
-import React, { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ArrowUp, Folder, Plus, Scale, Terminal, X } from 'lucide-react'
+import { ArrowUp, Folder, GitBranch, Plus, Terminal, X } from 'lucide-react'
 import '@fontsource-variable/geist'
 import '@fontsource/ibm-plex-mono/latin-400.css'
-import { accept, ask, conflictsOf, defaultConnections, readingOf, readyOf, reconcileConnections, rootOf } from './model'
+import { ask, conflictsOf, defaultConnections, readingOf, reconcileConnections } from './model'
 import type { Connection, FeedItem, Project, Workspace } from './model'
 import { Canvas } from './canvas'
-import { Runner, bridge, onPlanChanged } from './live'
+import { Runner, beginPlanner, bridge, onPlanChanged } from './live'
 import type { ProviderStatus } from './live'
 import { loadPlan } from './lead'
-import { PlannerForm, PlannerSetup } from './setup'
+import { addTree, ancestorsOf, treeOfNode, treeOfTurn, treesOf } from './trees'
+import { participantsOf } from './systems'
+import type { Review } from './review'
+import { previewAreas, unresolved } from './review'
+import { reviewBusy } from './routing'
+import { TreeChat } from './nodechat'
 import { ConnectionPanel, ConnectionsModal } from './connections'
 import './style.css'
 
 const storageKey = 'codeboard.workspace.v1'
 const agent = bridge()
+
+function withBlankProject(ws: Workspace): Workspace {
+  let n = 1
+  while (ws.projects.some((p) => p.name === `Project ${n}`)) n++
+  const project = beginPlanner(`Project ${n}`)
+  return { ...ws, active: project.id, projects: [...ws.projects, project] }
+}
 
 function load(): { ws: Workspace; fresh: boolean } {
   try {
@@ -22,24 +34,38 @@ function load(): { ws: Workspace; fresh: boolean } {
     if (stored?.version === 10 && Array.isArray(stored.projects)) {
       const connections: Connection[] = Array.isArray(stored.connections) && stored.connections.length ? stored.connections : defaultConnections()
       const activeConnection = connections.some((c) => c.id === stored.activeConnection) ? stored.activeConnection : connections[0].id
-      return { ws: { ...stored, connections, activeConnection }, fresh: false }
+      const ws = { ...stored, connections, activeConnection }
+      return { ws: ws.projects.length ? ws : withBlankProject(ws), fresh: false }
     }
   } catch {
     /* Start empty if saved data cannot be read. */
   }
   const connections = defaultConnections()
-  return { ws: { version: 10, active: '', projects: [], connections, activeConnection: connections[0].id }, fresh: true }
+  return { ws: withBlankProject({ version: 10, active: '', projects: [], connections, activeConnection: connections[0].id }), fresh: true }
 }
 
 function App() {
-  const initial = useRef(load())
-  const [ws, setWs] = useState<Workspace>(initial.current.ws)
+  const [initial] = useState(load)
+  const [ws, setWs] = useState<Workspace>(initial.ws)
   const [providers, setProviders] = useState<ProviderStatus[]>([])
   const [refreshingProviders, setRefreshingProviders] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [hereMap, setHereMap] = useState<Record<string, string>>({})
-  const [focusRequest, setFocusRequest] = useState(0)
-  const [dialog, setDialog] = useState<'new' | 'connections'>()
+  const [chatOpen, setChatOpen] = useState(() => localStorage.getItem('codeboard.planner.collapsed') !== 'true')
+  const [pinned, setPinned] = useState<{ project: string; tree: string }>()
+  const [inspection, setInspection] = useState<{ id: string; status: Review['status'] }>()
+  const [reveal, setReveal] = useState(0)
+  function toggleChat(open: boolean) {
+    setChatOpen(open)
+    localStorage.setItem('codeboard.planner.collapsed', String(!open))
+    if (!open) setInspection(undefined)
+  }
+  const [creating, setCreating] = useState<string>()
+  const [treeName, setTreeName] = useState('')
+  const [creation, setCreation] = useState<FeedItem['create']>()
+  const createDialog = useRef<HTMLDialogElement>(null)
+  const [connectionsOpen, setConnectionsOpen] = useState(false)
+  const [renaming, setRenaming] = useState<string>()
   const [saveError, setSaveError] = useState(false)
   const [liveError, setLiveError] = useState<Record<string, string>>({})
   const wsRef = useRef(ws)
@@ -68,7 +94,7 @@ function App() {
         setWs((old) => {
           const connections = reconcileConnections(old.connections, res.providers)
           let activeConnection = old.activeConnection
-          if (initial.current.fresh && !force) {
+          if (initial.fresh && !force) {
             const cur = connections.find((c) => c.id === activeConnection)
             const curOk = cur && res.providers.find((x) => x.id === cur.provider)?.installed
             if (!curOk) {
@@ -89,25 +115,27 @@ function App() {
     if (!agent) return
     refreshProviders(false)
 
-    const reloadPlan = (id: string) =>
-      agent.plan
-        .read(id)
-        .then((files) => {
-          if (!files.length) return
-          setWs((old) => ({
-            ...old,
-            projects: old.projects.map((project) => (project.id === id && (!project.live?.setup || project.live.map === 'done') ? loadPlan(project, files, Date.now()) : project)),
-          }))
-        })
-        .catch(() => undefined)
-
+    // Publish the settled snapshot only. The planner can roll back provisional edits on conflict.
+    const revisions = new Map<string, number>()
+    const reloadPlan = async (id: string) => {
+      const revision = (revisions.get(id) ?? 0) + 1
+      revisions.set(id, revision)
+      try {
+        const files = await agent.plan.read(id)
+        setWs((old) => ({ ...old, projects: old.projects.map((project) =>
+          project.id === id && revisions.get(id) === revision && !readingOf(project).some(f => f.leadRun !== undefined && !f.draftRun)
+            ? loadPlan(project, files, Date.now()) : project) }))
+      } catch (e) {
+        setLiveError((old) => ({ ...old, [id]: String(e) }))
+      }
+    }
     for (const project of wsRef.current.projects) {
       if (!project.live?.planDir) continue
       void agent.plan.watch?.(project.id).catch(() => undefined)
       void reloadPlan(project.id)
     }
     const stopWatch = onPlanChanged((id) => {
-      if (wsRef.current.projects.some((project) => project.id === id && project.live?.planDir)) void reloadPlan(id)
+      if (wsRef.current.projects.some((project) => project.id === id && !readingOf(project).some(f => f.leadRun !== undefined && !f.draftRun))) void reloadPlan(id)
     })
     const runner = new Runner(
       agent,
@@ -125,50 +153,109 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (dialog) {
+    if (connectionsOpen) {
       if (!modal.current?.open) modal.current?.showModal()
     } else modal.current?.close()
-  }, [dialog])
+  }, [connectionsOpen])
 
-  const close = () => setDialog(undefined)
+  const close = () => setConnectionsOpen(false)
   const update = (fn: (project: Project) => Project) => {
-    if (!p) return
     setWs((old) => ({ ...old, projects: old.projects.map((project) => (project.id === p.id ? fn(project) : project)) }))
   }
 
-  function addPlanner(project: Project) {
-    setWs((old) => ({ ...old, active: project.id, projects: [...old.projects, project] }))
-    close()
+  const trees = treesOf(p)
+  const tree = trees.find((t) => t.id === p.activeTree) ?? trees[0]
+  const scope = JSON.stringify([p.id, tree?.id])
+  const chatTree = (pinned?.project === p.id && trees.find(t => t.id === pinned.tree)) || tree
+  const turns = p.feed.filter(f => f.role === 'lead' && treeOfTurn(f) === chatTree?.id)
+  const inspectedTurn = p.feed.find(f => f.id === inspection?.id)
+  const review = inspectedTurn?.turn?.review
+  const preview = review && review.status === inspection?.status ? review : undefined
+  const areas = useMemo(() => preview ? previewAreas(p.areas, preview) : p.areas, [p.areas, preview])
+  const selected = areas.find(a => a.id === hereMap[scope] && treeOfNode(a.id) === tree?.id)
+  const here = selected?.id ?? tree?.id
+  const chatScope = JSON.stringify([p.id, chatTree?.id])
+  const targetId = preview ? inspectedTurn?.here : hereMap[chatScope]
+  const chatNode = p.areas.find(a => a.id === targetId) ?? p.areas.find(a => a.id === chatTree?.id)
+  const hereTitle = chatNode?.name ?? chatTree?.name
+  const sectionIds = new Set(p.areas.filter(a => a.shared || a.section).map(a => a.id))
+  const inSystem = chatNode && [chatNode.id, ...ancestorsOf(p.areas, chatNode.id)].some(id => sectionIds.has(id))
+  const draftKey = JSON.stringify([chatScope, creation])
+  const draft = drafts[draftKey] ?? ''
+  const setDraft = (text: string) => setDrafts(old => ({ ...old, [draftKey]: text }))
+  const focus = (id: string, addChild = false, revealNode = false, visibleAreas = areas) => {
+    const target = treeOfNode(id)
+    setCreation(addChild ? { under: id } : undefined)
+    if (revealNode) setReveal(n => n + 1)
+    setHereMap((old) => ({ ...old, [JSON.stringify([p.id, target])]: id }))
+    update((project) => {
+      const ancestors = ancestorsOf(visibleAreas, id)
+      const collapsed = project.collapsed?.filter((parent) => {
+        if (parent === id) return !addChild
+        return !ancestors.includes(parent)
+      })
+      const systemFilters = { ...project.systemFilters }
+      if (revealNode || addChild) for (const parent of ancestors) delete systemFilters[parent]
+      if (addChild) delete systemFilters[id]
+      return { ...project, activeTree: target, collapsed, systemFilters }
+    })
   }
 
-  function navigate(nodeId: string) {
-    if (!p) return
-    setFocusRequest((n) => n + 1)
-    setHereMap((old) => ({ ...old, [p.id]: nodeId }))
+  function newTree(id: string) {
+    setCreating(id)
+    setTreeName('')
+    createDialog.current?.showModal()
   }
 
-  const curRoot = p ? rootOf(p) : undefined
-  const hereId = p ? ((hereMap[p.id] && p.areas.some((a) => a.id === hereMap[p.id]) ? hereMap[p.id] : curRoot?.id) ?? curRoot?.id) : undefined
-  const hereArea = p && hereId ? p.areas.find((a) => a.id === hereId) : undefined
-  const effectiveArea = hereArea && hereArea.kind !== 'root' ? hereArea : undefined
-  const draft = p ? drafts[p.id] || '' : ''
-  const setDraft = (text: string) => p && setDrafts((old) => ({ ...old, [p.id]: text }))
-  const conflict = p ? conflictsOf(p)[0] : undefined
-  const inSetup = !!p?.live?.setup && p.live.map !== 'done'
-
-  function send() {
-    if (!p) return
-    const text = draft.trim()
-    if (!text) return
-    update((project) => ask(project, text, { here: effectiveArea?.id, answering: conflict?.id }, Date.now()).p)
+  function send(message: string) {
+    const text = message.trim()
+    if (!text || !chatTree) return
+    update((project) => ask(project, text, {
+      tree: chatTree.id, here: chatNode?.id ?? chatTree.id, create: creation,
+    }).p)
     setDraft('')
+    setCreation(undefined)
     input.current?.focus()
   }
 
-  function answerOption(item: FeedItem, option: string) {
-    update((project) => ask(project, option, { answering: item.id, here: item.turn?.node }, Date.now()).p)
+  function resetChatView() {
+    setCreation(undefined)
+    setPinned(undefined)
+    setInspection(undefined)
   }
-
+  function visit(item: FeedItem, id: string, showPreview: boolean) {
+    const proposal = showPreview ? item.turn?.review : undefined
+    const visible = proposal ? previewAreas(p.areas, proposal) : p.areas
+    if (!visible.some(a => a.id === id)) return
+    setPinned({ project: p.id, tree: treeOfTurn(item) })
+    setInspection(proposal ? { id: item.id, status: proposal.status } : undefined)
+    focus(id, false, true, visible)
+  }
+  function reviewAction(item: FeedItem, action: 'apply' | 'revise' | 'discard') {
+    update(project => {
+      if (reviewBusy(project, item.id)) return project
+      const out = structuredClone(project)
+      const source = out.feed.find(f => f.id === item.id)
+      const review = source?.turn?.review
+      if (!source || !review || !['ready', 'stale'].includes(review.status)) return project
+      if (action === 'discard') { review.status = 'discarded'; return out }
+      if (unresolved(review)) return project
+      if (action === 'apply' && (review.status !== 'ready' || review.conflicts.length)) return project
+      return ask(out, action === 'apply' ? 'Apply changes' : source.message!, {
+        tree: treeOfTurn(source), here: source.here, create: source.create,
+        ...(action === 'apply' ? { applies: source.id } : { revises: source.id }),
+      }).p
+    })
+  }
+  function answer(item: FeedItem, index: number, value: string) {
+    update(project => {
+      if (reviewBusy(project, item.id)) return project
+      const out = structuredClone(project)
+      const review = out.feed.find(f => f.id === item.id)?.turn?.review
+      if (review && ['ready', 'stale'].includes(review.status) && review.conflicts[index]) review.conflicts[index].answer = value
+      return out
+    })
+  }
   return (
     <div className="shell">
       <aside className="side">
@@ -180,37 +267,41 @@ function App() {
           Codeboard
         </div>
         <div className="navtitle">
-          <span>Planners</span>
-          <button className="iconbtn" title="Create a new planner" aria-label="Create a new planner" onClick={() => setDialog('new')}>
-            <Plus size={15} />
-          </button>
+          <span>Projects</span>
+          <button className="iconbtn" aria-label="New project" title="New project" onClick={() => { setWs(withBlankProject); resetChatView() }}><Plus size={15} /></button>
         </div>
-        <nav aria-label="Planners">
-          {ws.projects.map((project) => {
-            const waiting = conflictsOf(project).length
-            const working = readingOf(project).length
-            const ready = readyOf(project).length
-            return (
-              <button
-                className={'project ' + (project.id === p?.id ? 'chosen' : '')}
-                key={project.id}
-                aria-current={project.id === p?.id ? 'page' : undefined}
-                onClick={() => {
-                  close()
-                  setWs((old) => ({ ...old, active: project.id }))
+        <nav aria-label="Projects">
+          {ws.projects.map((project) => <div key={project.id}>
+            <div className="project-row">
+              {renaming === project.id ? <input autoFocus aria-label="Project name" className="project chosen" defaultValue={project.name} maxLength={64}
+                onFocus={(e) => e.target.select()}
+                onBlur={(e) => {
+                  const name = e.target.value.trim()
+                  if (name) setWs((old) => ({ ...old, projects: old.projects.map((item) => item.id === project.id ? { ...item, name } : item) }))
+                  setRenaming(undefined)
                 }}
-              >
-                <Folder size={16} />
-                <span>{project.name}</span>
-                {working > 0 ? <i className="dot blue pulse" aria-hidden="true" /> : ready > 0 && <i className="dot green" title={ready + ' ready for review'} aria-hidden="true" />}
-                {waiting > 0 && (
-                  <b className="navcount" title={waiting + ' asking you'} aria-hidden="true">
-                    {waiting}
-                  </b>
-                )}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur()
+                  if (e.key === 'Escape') { e.currentTarget.value = project.name; e.currentTarget.blur() }
+                }} /> : <button className="project" title="Double-click or press F2 to rename"
+                  onDoubleClick={() => setRenaming(project.id)} onKeyDown={(e) => { if (e.key === 'F2') setRenaming(project.id) }}
+                  onClick={() => { setWs((old) => ({ ...old, active: project.id })); resetChatView() }}>
+                <Folder size={15} /><span>{project.name}</span>
+              </button>}
+              <button className="iconbtn" title="New tree" aria-label={'New tree in ' + project.name} onClick={() => newTree(project.id)}><Plus size={14} /></button>
+            </div>
+            {treesOf(project).map((t) => {
+              const current = p.id === project.id && tree?.id === t.id
+              const waiting = conflictsOf(project).some((f) => treeOfTurn(f) === t.id)
+              return <button key={t.id} aria-label={t.name} aria-description={waiting ? 'Decision needed' : undefined} className={'project tree-link' + (current ? ' chosen' : '')} aria-current={current ? 'page' : undefined}
+                onClick={() => {
+                  setWs((old) => ({ ...old, active: project.id, projects: old.projects.map((x) => x.id === project.id ? { ...x, activeTree: t.id } : x) }))
+                  resetChatView()
+                }}>
+                <GitBranch size={14} /><span>{t.name}</span>{waiting && <i className="dot amber" title="Decision needed" />}
               </button>
-            )
-          })}
+            })}
+          </div>)}
         </nav>
         <div className="sidefoot">
           <ConnectionPanel
@@ -218,82 +309,93 @@ function App() {
             activeId={ws.activeConnection}
             providers={providers}
             refreshing={refreshingProviders}
-            error={p ? liveError[p.id] : undefined}
+            error={liveError[p.id]}
             onSelect={(id) => setWs((old) => ({ ...old, activeConnection: id }))}
             onModelChange={(id, model) =>
               setWs((old) => ({ ...old, connections: old.connections.map((c) => (c.id === id ? { ...c, model } : c)) }))
             }
             onRefresh={() => refreshProviders(true)}
-            onManage={() => setDialog('connections')}
+            onManage={() => setConnectionsOpen(true)}
           />
         </div>
       </aside>
 
       <main>
         <div className="dragstrip drag" aria-hidden="true" />
-        {!p ? (
-          <div className="welcome">
-            <div className="welcomecard">
-              <h1>Create a new planner</h1>
-              <PlannerForm bridge={agent} projects={ws.projects} onAdd={addPlanner} />
-            </div>
-          </div>
-        ) : inSetup ? (
-          <PlannerSetup key={p.id} project={p} update={update} />
-        ) : (
-          <>
-            <div className="body" key={p.id}>
-              <Canvas
-                p={p}
-                here={hereId}
-                focusRequest={focusRequest}
-                onNavigate={navigate}
-                onAsk={(text, at) => update((project) => ask(project, text, at, Date.now()).p)}
-                onAccept={(ids) => update((project) => accept(project, ids))}
-              />
-            </div>
-            <footer className="composearea">
-              <div className="composewrap">
-                {saveError && <div className="receipt">Local saving is unavailable</div>}
-                {conflict && (
-                  <div className="conflictbar" role="status" aria-label="Conflict question">
-                    <span>
-                      <Scale size={13} />
-                      {conflict.turn!.conflict!.question}
-                    </span>
-                    <div className="inlineopts">
-                      {conflict.turn!.conflict!.options.map((o) => (
-                        <button key={o} className="mini" onClick={() => answerOption(conflict, o)}>
-                          {o}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
+        {saveError && <div className="receipt" role="alert">Local saving is unavailable</div>}
+        {tree && here ?
+          <div className="body">
+            <Canvas p={{ ...p, areas }} tree={tree} here={here} onSelect={id => { setPinned(undefined); focus(id) }}
+              reveal={reveal} preview={preview && new Map(preview.edits.map(e => [e.node, e.kind]))}
+              onToggleChat={() => toggleChat(!chatOpen)} onExitPreview={() => setInspection(undefined)}
+              chat={chatOpen && chatTree && <TreeChat key={chatScope} tree={chatTree.name} turns={turns} areas={p.areas}
+                isBusy={id => reviewBusy(p, id)} onClose={() => toggleChat(false)} onVisit={visit} onAction={reviewAction} onAnswer={answer}
+                onLegacyAnswer={(item, value) => update(project => ask(project, value, { tree: treeOfTurn(item), here: item.here, answering: item.id }).p)}>
+                <div className="compose-target"><span>{creation ? 'New child of ' + hereTitle : hereTitle}</span>
+                  {!inSystem && !creation && <button className="compose-add" aria-label={'Add child to ' + hereTitle}
+                    onClick={() => { focus(chatNode?.id ?? chatTree.id, true); input.current?.focus() }}><Plus size={12} />Add child</button>}
+                  {creation && <button className="iconbtn" aria-label="Cancel new node" onClick={() => setCreation(undefined)}><X size={13} /></button>}
+                </div>
                 <div className="composer">
                   <textarea
-                    aria-label={'Message ' + p.name}
+                    aria-label={'Message ' + hereTitle}
                     ref={input}
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
-                    placeholder="Message…"
+                    placeholder={creation ? 'Describe the child…' : 'Describe your plan…'}
                     rows={1}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault()
-                        send()
+                        send(draft)
                       }
                     }}
                   />
-                  <button className="send" title="Send" aria-label="Send" disabled={!draft.trim()} onClick={send}>
+                  <button className="send" title="Send" aria-label="Send" disabled={!draft.trim()} onClick={() => send(draft)}>
                     <ArrowUp size={17} />
                   </button>
                 </div>
-              </div>
-            </footer>
-          </>
-        )}
+              </TreeChat>}
+              onNavigate={id => focus(id, false, true)}
+              onFilter={(id, filters, target) => {
+                focus(target)
+                update(project => {
+                  const opened = new Set([id])
+                  for (const section of project.areas.filter(a => a.section && filters.includes(a.id))) {
+                    for (const member of participantsOf(section)) {
+                      const path = ancestorsOf(project.areas, member)
+                      const ownerIndex = path.indexOf(id)
+                      if (ownerIndex >= 0) path.slice(0, ownerIndex).forEach(n => opened.add(n))
+                    }
+                  }
+                  return { ...project, collapsed: project.collapsed?.filter(n => !opened.has(n)),
+                    systemFilters: { ...project.systemFilters, [id]: filters } }
+                })
+              }}
+              onFold={(id) => {
+                if (!p.collapsed?.includes(id) && ancestorsOf(p.areas, here).includes(id)) focus(id)
+                update((x) => ({ ...x, systemFilters: { ...x.systemFilters, [id]: [] }, collapsed: x.collapsed?.includes(id) ? x.collapsed.filter((n) => n !== id) : [...(x.collapsed ?? []), id] }))
+              }} />
+          </div> : <section className="blank-project">
+          <GitBranch size={28} /><h1>{p.name}</h1>
+          <button className="action" onClick={() => newTree(p.id)}><Plus size={15} />Create first tree</button>
+        </section>}
       </main>
+
+      <dialog ref={createDialog} className="modal tree-dialog" aria-label="New tree" onClose={() => setCreating(undefined)}>
+        <form onSubmit={(e) => {
+          e.preventDefault()
+          const name = treeName.trim()
+          if (!name || !creating) return
+          setWs((old) => ({ ...old, active: creating, projects: old.projects.map((x) => x.id === creating ? addTree(x, name) : x) }))
+          resetChatView()
+          createDialog.current?.close()
+        }}>
+          <label>Tree name<input autoFocus value={treeName} maxLength={80} placeholder="e.g. Story lore" onChange={(e) => setTreeName(e.target.value)} /></label>
+          <div><button type="button" className="action secondary" onClick={() => createDialog.current?.close()}>Cancel</button>
+            <button className="action" disabled={!treeName.trim()}>Create tree</button></div>
+        </form>
+      </dialog>
 
       <dialog
         ref={modal}
@@ -305,37 +407,33 @@ function App() {
             if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) close()
           }
         }}
-        aria-label={dialog === 'new' ? 'Create a new planner' : 'Connections'}
+        aria-label="Connections"
       >
-        {dialog && (
+        {connectionsOpen && (
           <>
             <div className="modalhead">
-              <span>{dialog === 'new' ? 'Create a new planner' : 'Connections'}</span>
+              <span>Connections</span>
               <button className="iconbtn" aria-label="Close" onClick={close}>
                 <X size={17} />
               </button>
             </div>
-            {dialog === 'new' ? (
-              <PlannerForm bridge={agent} projects={ws.projects} onAdd={addPlanner} />
-            ) : (
-              <ConnectionsModal
-                connections={ws.connections}
-                activeId={ws.activeConnection}
-                providers={providers}
-                refreshing={refreshingProviders}
-                onSelect={(id) => setWs((old) => ({ ...old, activeConnection: id }))}
-                onAdd={(conn) => setWs((old) => ({ ...old, connections: [...old.connections, conn], activeConnection: conn.id }))}
-                onRemove={(id) =>
-                  setWs((old) => {
-                    const next = old.connections.filter((c) => c.id !== id)
-                    if (!next.length) return old
-                    const activeConnection = old.activeConnection === id ? next[0].id : old.activeConnection
-                    return { ...old, connections: next, activeConnection }
-                  })
-                }
-                onRefresh={() => refreshProviders(true)}
-              />
-            )}
+            <ConnectionsModal
+              connections={ws.connections}
+              activeId={ws.activeConnection}
+              providers={providers}
+              refreshing={refreshingProviders}
+              onSelect={(id) => setWs((old) => ({ ...old, activeConnection: id }))}
+              onAdd={(conn) => setWs((old) => ({ ...old, connections: [...old.connections, conn], activeConnection: conn.id }))}
+              onRemove={(id) =>
+                setWs((old) => {
+                  const next = old.connections.filter((c) => c.id !== id)
+                  if (!next.length) return old
+                  const activeConnection = old.activeConnection === id ? next[0].id : old.activeConnection
+                  return { ...old, connections: next, activeConnection }
+                })
+              }
+              onRefresh={() => refreshProviders(true)}
+            />
           </>
         )}
       </dialog>

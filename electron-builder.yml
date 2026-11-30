@@ -1,0 +1,31 @@
+appId: com.ryankuah.codeboard
+productName: Codeboard
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/*.cjs
+  - '!electron/start.cjs'
+publish:
+  provider: github
+  owner: ryankuah
+  repo: codeboard
+mac:
+  category: public.app-category.productivity
+  icon: build/icon.png
+  forceCodeSigning: true
+  notarize: true
+  artifactName: 'Codeboard-${version}-${arch}.${ext}'
+  target:
+    - dmg
+    - zip
+dmg:
+  background: build/background.png
+  title: Codeboard ${version}
+  iconSize: 84
+  iconTextSize: 13
+  sign: true
+  writeUpdateInfo: false
+  contents:
+    - { x: 170, y: 202, type: file }
+    - { x: 470, y: 202, type: link, path: /Applications }

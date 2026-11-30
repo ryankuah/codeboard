@@ -1,143 +1,53 @@
 # Codeboard
 
-> **Code is commoditized. Ideas are what matter.**
+Codeboard is a desktop app for working out what you want to build. Describe an idea in your own words, and an AI planner helps you turn it into a tree of decisions you can explore and revise.
 
-**Codeboard** is a local desktop workspace for thinking through, structuring, and pressure-testing software ideas on one spatial canvas—backed by plain Markdown folders and your favorite local coding agents (**Codex**, **Claude Code**, or **Google Antigravity**).
+We built Codeboard around the belief that as language models get better at writing code, the idea matters more. A model can build a button that says “I’ll take it.” You still have to decide what tapping it means. Does it ask the owner for permission, or does the item immediately belong to the person who tapped? Codeboard helps you work through questions like that and remember the answers as the project grows.
 
-> **Work in progress:** Today, Codeboard focuses purely on the **planning layer**—turning rough ideas (or an existing codebase) into a clear, living tree of decisions before code gets written. Upcoming milestones will add features to **actually build the project** directly from the board, dispatch coding agents per node, and keep implementation aligned with your plan.
+## An example
 
-![Codeboard canvas](docs/images/canvas.png)
+Imagine a neighborhood swap shelf for books and board games. You decide that anyone picking up an item needs a yes from the person who listed it. Later, you have another idea.
 
----
+> For Friday book night, I’d love a button that says “I’ll take it.” Tap it and the book is yours right away.
 
-## Why Codeboard?
+The planner points back to the pickup rule and asks how the two should fit together. You decide that Friday book night gets an exception. Books on other days and all board games still need approval. In the resulting tree, you can see where the rule comes from and exactly where it changes.
 
-AI agents have made generating code cheap and fast. When typing code is no longer the bottleneck, the real leverage moves upstream:
-
-- **Clarity of thought** — knowing what you're actually building and how its parts fit together.
-- **Spotting contradictions early** — catching when a new idea conflicts with an existing decision before an agent writes thousands of lines in the wrong direction.
-- **A living blueprint** — a single place where both humans and agents can read and refine the shape of a system without losing context inside endless chat threads.
-
-Codeboard stores every planner as a real folder of `README.md` files on disk with its own git history. The canvas simply renders that folder—edit a file in your editor or ask your agent to update it, and the board updates live.
-
----
+![The Swap shelf tree shows a shared pickup approval rule, a game-pieces note for board games, and an instant-claim exception for Friday book night.](docs/images/swap-shelf-tree.png)
 
 ## How it works
 
-### 1. Start a planner (from scratch or an existing folder)
+- **Start with a blank tree.** Give it a subject, such as game design, story lore, or architecture. A project can hold several trees. You can start planning before you have a codebase.
+- **Think out loud.** Add something you forgot, change your mind, or ask what you might be missing. You can keep talking while the planner works. Corrections steer the relevant request, dependent questions wait for its answer, and separate ideas run in parallel.
+- **Keep shared decisions in one place.** When the same rule turns up in several branches, the planner asks whether it should become a shared default. Each child can record what differs. The planner follows links across trees when checking what a change would affect.
+- **Review the proposal on the canvas.** Click a proposed change to visit its node. If it conflicts with an earlier decision, follow the link to that rule and choose a resolution or write your own. **Apply changes** saves the edits you reviewed.
 
-Describe what you want to build—and optionally pick an existing local folder so the agent can ground the plan in your codebase.
+## Install on macOS
 
-![Create a new planner](docs/images/welcome.png)
+Download the DMG for your Mac from [GitHub Releases](https://github.com/ryankuah/codeboard/releases/latest). Choose **arm64** for Apple Silicon or **x64** for Intel. Open the disk image and drag **Codeboard** into **Applications**.
 
-### 2. Connect your agent & model
+The app uses Git and a local agent CLI. Install Git and sign in to Codex, Claude Code, or Google Antigravity, then select it in **Connections**. Codeboard checks for updates when it opens. You can also choose **Help → Check for Updates…**.
 
-Choose **Codex**, **Claude Code**, or **Google Antigravity** in the bottom-left **Agent** panel, switch models at any time, or add custom CLI connections. Your active connection and model apply globally across every planner and chat.
+## Run from source
 
-![Agent connections](docs/images/connections.png)
-
-### 3. Shape the structure together
-
-Before writing a single plan file, Codeboard walks you through a guided split review. Compare alternative ways to organize your idea, edit child names, keep nodes as leaves, or ask the agent for another perspective.
-
-![Guided tree setup](docs/images/setup.png)
-
-### 4. Plan on one canvas
-
-Once built, your plan lives on a zoomable tree canvas:
-
-- **Every card is a folder + `README.md`** containing concise bullet notes and `?` open questions.
-- **Global chat input** at the bottom routes new ideas, questions, and changes to the right place in your plan—or breaks growing details out into child nodes.
-- **Right-click any card** to chat directly about that node, review changes, and accept them (or right-click empty canvas to create a new node).
-
-![Node chat and review](docs/images/node-chat.png)
-
-### 5. Catch contradictions before they silently overwrite your plan
-
-When a new idea conflicts with something already decided in your plan, Codeboard snapshots and restores the plan folder, highlights the affected node, and asks you to choose before anything changes.
-
-![Conflict resolution](docs/images/conflict.png)
-
----
-
-## Plain Markdown, zero lock-in
-
-Every planner lives on disk as a standard git-tracked folder (`plans/<planner-id>/`). Each node is a folder containing a `README.md`, and child nodes are subfolders:
-
-```text
-plans/<planner-id>/
-├── README.md
-├── catalog/
-│   └── README.md
-├── checkout/
-│   ├── README.md
-│   ├── cart/README.md
-│   ├── payment/README.md
-│   └── receipts/README.md
-└── shared/
-    └── payments/README.md
-```
-
-Each node file is lightweight and human-editable:
-
-```markdown
----
-uses: [shared/payments, catalog]
-files: [app/checkout, lib/cart.ts]
-ordered: true
----
-# Checkout
-
-- Cart to payment, for guests and signed-in shoppers
-- Shipping address and method
-- One gift card per order
-- ? Do guests need an account to pay? — Yes / No
-```
-
-- Regular bullets (`- ...`) render as notes on the card.
-- Question bullets (`- ? ... — Option A / Option B`) highlight undecided choices.
-- Any edits made outside Codeboard reload automatically on the canvas.
-
----
-
-## Roadmap
-
-Codeboard is actively evolving:
-
-- [x] Spatial tree canvas backed by git-versioned Markdown folders
-- [x] Guided split workflow for new ideas and existing folders
-- [x] Direct local agent connections (**Codex**, **Claude Code**, **Google Antigravity**) with global model switching
-- [x] Conflict detection with automatic rollback and inline resolution
-- [x] Right-click node chat, review highlights, and live file reload
-- [ ] **Build from the board** — turn approved nodes into executable implementation runs
-- [ ] **Agent execution tracking** — monitor progress, diffs, and verification per node
-- [ ] **Plan ↔ code drift checks** — keep your board in sync as the codebase evolves
-
----
-
-## Quick start
-
-### Requirements
-
-- **Node.js 24+** and `npm`
-- At least one supported local agent CLI on your `PATH` (or configured via custom command in **Connections**):
-  - **Codex** (`codex`)
-  - **Claude Code** (`claude`)
-  - **Google Antigravity** (`antigravity`, `agy`, or `gemini`)
-
-### Run locally
+From a checkout of this repository, install Node.js 24 or later, Git, and one supported agent CLI (Codex, Claude Code, or Google Antigravity). Start the app with these commands.
 
 ```sh
 npm install
 npm start
 ```
 
-### Tests & development
+Choose **Create first tree**, give it a name, and select your provider and model in **Connections**. Open **Planner** and describe what you have in mind.
+
+Codeboard stores your plan locally as Markdown. Each node has a `README.md`, nested folders define the tree, and Git snapshots preserve the plan’s history.
+
+## Development
 
 ```sh
-npm test              # Unit tests for plan filesystem, lead parsing, and runner
-npm run build         # Type-check (tsc) and Vite bundle
-npm run test:desktop  # Full Electron end-to-end suite (uses an in-memory fake agent)
+npm test              # Unit tests
+npm run build         # Type-check and build the app
+npm run test:desktop  # Electron tests with a temporary profile and scripted provider
 ```
 
-For automated testing without calling external CLIs, set `CODEBOARD_AGENT=fake` (and optionally `CODEBOARD_DATA_DIR` to isolate app data).
+### Build a macOS release
+
+On a Mac with a Developer ID Application certificate, set `APPLE_KEYCHAIN_PROFILE` to your saved `notarytool` profile and run `npm run dist:mac`. The build signs and notarizes both architectures. It writes the drag-to-install DMGs, the updater ZIPs and their blockmaps, and `latest-mac.yml` to `release/`. Publish those files together on the GitHub release tagged `v<package version>` so installed copies can find the update.

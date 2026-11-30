@@ -1,10 +1,10 @@
 // Runs planner turns against the globally active agent connection (Codex, Claude Code, or Google Antigravity).
-import { activeConnectionOf, event, newProject } from './model.ts'
-import type { Area, Connection, Project, ProviderKind, ThreadRef, Workspace } from './model.ts'
-import { LEAD_ROLE, applyReply, defaultVocab, loadPlan, normalizeKinds, parseReply, turnPrompt } from './lead.ts'
-import { PLAN_FORMAT, ROOT, filesFromAreas, treeFromFiles } from './planfs.ts'
-import { checkReviewedTree, nextBranch, parseSplits, splitPrompt } from './guided.ts'
-import type { GuidedSetup } from './guided.ts'
+import { activeConnectionOf, newProject } from './model.ts'
+import { currentTarget, readRoute, requestChain, waitingForContext, workContext } from './routing.ts'
+import type { Area, Connection, FeedItem, Project, ProviderKind, ThreadRef, Workspace } from './model.ts'
+import { applyReply, loadPlan, parseReply, turnPrompt } from './lead.ts'
+import { connectInFile, readmeOf, treeFromFiles } from './planfs.ts'
+import { buildReview, readAnnotations, unresolved } from './review.ts'
 import type { PlanFile, PlanStore } from './planfs.ts'
 
 // ─── Agent bridge ────────────────────────────────────────────────────────────
@@ -48,9 +48,9 @@ export type Started = { threadId: string; runId?: string }
 
 export interface Bridge {
   detect(opts?: { refresh?: boolean }): Promise<DetectResult>
-  pickFolder(): Promise<{ folder: string }>
-  start(a: { root: string; planDir: string; title: string; message: string; connection: Connection }): Promise<Started>
-  send(a: { thread: string; root: string; planDir: string; runs?: number; message: string; connection: Connection }): Promise<Started>
+  start(a: { planDir: string; title: string; message: string; connection: Connection }): Promise<Started>
+  send(a: { thread: string; planDir: string; runs?: number; message: string; connection: Connection }): Promise<Started>
+  cancel(thread: string): Promise<unknown>
   show(a: { thread: string; messages?: number }): Promise<Show>
   plan: PlanStore
 }
@@ -67,9 +67,9 @@ export function bridge(): Bridge | undefined {
   }
   return {
     detect: (opts) => call('detect', opts ?? {}),
-    pickFolder: () => call('pickFolder'),
     start: (a) => call('start', a),
     send: (a) => call('send', a),
+    cancel: thread => call('cancel', { thread }),
     show: (a) => call('show', a),
     plan: planStore()!,
   }
@@ -93,28 +93,14 @@ export function planStore(): PlanStore | undefined {
     snapshot: (project, message) => call('snapshot', { project, message }),
     readAt: (project, commit) => call('readAt', { project, commit }),
     restore: (project, commit) => call('restore', { project, commit }),
+    prepareDraft: (project, message, work, inherit, round) => call('prepareDraft', { project, message, work, inherit, round }),
+    readDraft: (project, work) => call('readDraft', { project, work }),
+    applyReview: (project, base, edits) => call('applyReview', { project, base, edits }),
     watch: (project) => call('watch', { project }),
   }
 }
 
 export const onPlanChanged = (fn: (project: string) => void) => planRaw()?.onChanged(fn) ?? (() => undefined)
-
-// ─── Prompts ────────────────────────────────────────────────────────────────
-
-function setupPrompt(p: Project, dir: string) {
-  const setup = p.live?.setup
-  if (!setup) {
-    return [
-      LEAD_ROLE,
-      '',
-      `Read the folder and write its plan into ${dir}. Replace anything already in the folder.`,
-      'Every node, the root included, is a title and 3 to 8 short bullets on what it holds and does.',
-      '',
-      PLAN_FORMAT,
-    ].join('\n')
-  }
-  return [LEAD_ROLE, splitPrompt(setup.guide, setup.kind, dir), setup.guide.writing && PLAN_FORMAT].filter(Boolean).join('\n\n')
-}
 
 // ─── Reading runs ───────────────────────────────────────────────────────────
 
@@ -131,6 +117,7 @@ export function runState(show: Show, n: number): RunState {
   const active = ordinalOf(t.activeRunId)
   const replies = show.messages.filter((m) => m.role === 'assistant' && ordinalOf(m.runId) === n)
   const reply = replies.map((m) => m.text).join('\n\n').trim() || undefined
+  if (!latest && t.status === 'failed') return { state: 'failed', status: 'interrupted' }
   if (latest < n) return { state: 'queued', status: t.status }
   if (active === n || (latest === n && /^(running|starting|preparing|queued)$/.test(t.status))) return { state: 'running', reply, status: t.status }
   if (latest === n && /^(failed|interrupted|cancelled|rolled_back)$/.test(t.status)) return { state: 'failed', reply, status: t.status }
@@ -141,24 +128,10 @@ export function runState(show: Show, n: number): RunState {
 
 const clone = <T,>(x: T): T => structuredClone(x)
 
-export function beginPlanner(opts: { title: string; root?: string; about: string }, color: number, now = Date.now()): Project {
-  const root = (opts.root ?? '').trim()
-  const kind: 'repo' | 'idea' = root ? 'repo' : 'idea'
-  const out = newProject(opts.title, color, defaultVocab, now)
-  out.live = {
-    root,
-    title: opts.title,
-    map: 'start',
-    linkedAt: now,
-    setup: { kind, guide: { about: opts.about, nodes: [{ id: ROOT, name: opts.title }], reviewed: [] } },
-  }
-  out.areas[0].summary = opts.about
-  return out
-}
-
-export function remap(p: Project): Project {
-  if (!p.live) return p
-  return { ...p, live: { ...p.live, map: 'start', mapRun: undefined } }
+export function beginPlanner(title: string, now = Date.now()): Project {
+  const project = newProject(title)
+  project.live = { linkedAt: now }
+  return project
 }
 
 const ref = (s: Started): ThreadRef => ({ id: s.threadId, runs: ordinalOf(s.runId) ?? 1, seen: 0 })
@@ -170,107 +143,83 @@ export function leadStarted(p: Project, s: Started, now: number): Project {
   return out
 }
 
-export function leadSent(p: Project, s: Started): number {
-  return ordinalOf(s.runId) ?? (p.live?.lead?.runs ?? 0) + 1
-}
-
-export function mapAsked(p: Project, run: number, snap?: string): Project {
+export function planReady(p: Project, dir: string, files: PlanFile[], now: number): Project {
   const out = clone(p)
-  out.live!.map = 'reading'
-  out.live!.mapRun = run
-  out.live!.mapSnap = snap
-  out.live!.lead!.runs = Math.max(out.live!.lead!.runs, run)
-  return out
-}
-
-export function planReady(p: Project, dir: string, files: PlanFile[], ids: Map<string, string> | undefined, now: number): Project {
-  let out = clone(p)
   out.live!.planDir = dir
-  if (ids?.size) {
-    const to = (id?: string) => (id ? (ids.get(id) ?? id) : id)
-    for (const f of out.feed) {
-      f.here = to(f.here)
-      f.area = to(f.area)
-      if (f.turn) f.turn.node = to(f.turn.node)
-    }
-    out.areas = out.areas.map((a) => ({ ...a, id: to(a.id)!, parent: to(a.parent) }))
-  }
   return loadPlan(out, files, now)
 }
 
-export function turnSent(p: Project, feedId: string, run: number, snap?: string): Project {
+export function turnSent(p: Project, feedId: string, run: number, snap?: string, draftRun = false): Project {
   const out = clone(p)
   const f = out.feed.find((x) => x.id === feedId)
   if (!f) return p
   f.leadRun = run
   f.snap = snap
-  f.text = 'Working…'
+  if (draftRun) f.draftRun = true
+  f.text = draftRun ? 'Exploring the tree and preparing a proposal…' : 'Working…'
   out.live!.lead!.runs = Math.max(out.live!.lead!.runs, run)
   return out
 }
 
 export function finishedRuns(p: Project, show: Show) {
-  const mr = p.live?.map === 'reading' && p.live.mapRun ? runState(show, p.live.mapRun) : undefined
-  const map = mr && (mr.state === 'done' || mr.state === 'failed') ? mr : undefined
-  const turns = p.feed
-    .filter((f) => f.pending !== undefined && f.leadRun !== undefined)
+  return p.feed
+    .filter((f) => f.pending !== undefined && f.leadRun !== undefined && (f.worker ?? p.live?.lead?.id) === show.thread.threadId)
     .map((f) => ({ f, r: runState(show, f.leadRun!) }))
     .filter(({ r }) => r.state === 'done' || r.state === 'failed')
-  return { map, turns }
 }
 
-export type Finished = { map?: PlanFile[]; mapError?: string; turns: { id: string; before?: PlanFile[]; after: PlanFile[] }[] }
+type FinishedTurn = { id: string; before?: PlanFile[]; after: PlanFile[]; draft?: PlanFile[] }
 
-function guidedError(guide: GuidedSetup, run: RunState, files: PlanFile[]) {
-  if (run.state === 'failed') return run.reply || 'The lead’s turn ' + run.status + '.'
-  if (guide.writing) return checkReviewedTree(guide, files)
-  if (!parseSplits(run.reply ?? '')) return 'The lead returned an incomplete split. Ask it to try again.'
-}
-
-function finishSetup(p: Project, run: RunState, files: PlanFile[], now: number, mapError?: string): Project {
-  const guide = p.live!.setup?.guide
-  const text = run.reply ?? ''
-  if (!guide) {
-    const out = loadPlan(p, files, now)
-    out.live!.map = out.areas.some((a) => a.parent === ROOT) ? 'done' : 'failed'
-    return out
-  }
-  const error = mapError || guidedError(guide, run, files)
-  if (error) {
-    guide.error = error
-    p.live!.map = 'failed'
-    return p
-  }
-  delete guide.error
-  if (guide.writing) {
-    const out = loadPlan(p, files, now)
-    out.live!.map = 'done'
-    event(out, now, 'brief', text.trim() || 'Created the planner map.')
-    return out
-  }
-  const result = parseSplits(text)!
-  delete guide.editor
-  guide.choices = result.choices
-  guide.question = result.question
-  guide.explanation = result.explanation
-  p.live!.map = 'choosing'
-  event(p, now, 'info', [nextBranch(guide)?.name, result.explanation, result.question].filter(Boolean).join(' — '))
-  return p
-}
-
-export function leadShown(p: Project, show: Show, now: number, files: Finished = { turns: [] }): Project {
-  if (!p.live?.lead) return p
+export function leadShown(p: Project, show: Show, now: number, files: FinishedTurn[]): Project {
+  if (!p.live) return p
   let out = clone(p)
-  out.live!.lead!.checked = now
-  out.live!.lead!.status = show.thread.status
+  if (out.live?.lead && out.live.lead.id === show.thread.threadId) {
+    out.live.lead.checked = now
+    out.live.lead.status = show.thread.status
+  }
   const done = finishedRuns(out, show)
-  if (done.map && files.map) out = finishSetup(out, done.map, files.map, now, files.mapError)
-  for (const { f, r } of done.turns) {
-    const got = files.turns.find((x) => x.id === f.id)
+  for (const { f, r } of done) {
+    const got = files.find((x) => x.id === f.id)
     if (!got) continue
-    const before: Area[] = got.before ? normalizeKinds(treeFromFiles(got.before, out.areas, now).areas) : out.areas
-    out = loadPlan(out, got.after, now)
-    out = applyReply(out, f.id, r.reply?.trim() ? r.reply : `Turn ${r.status} without a reply.`, before, now)
+    const before: Area[] = got.before ? treeFromFiles(got.before, out.areas, now).areas : out.areas
+    if (!f.worker) out = loadPlan(out, got.after, now)
+    if (r.state === 'failed') {
+      const item = out.feed.find((x) => x.id === f.id)!
+      delete item.pending
+      item.text = r.reply || 'The planner was interrupted. Send the message again to retry.'
+      const previous = out.feed.find((x) => x.id === f.answering)
+      if (previous?.turn?.conflict) delete previous.turn.conflict.answered
+    } else if (f.draftRun && got.draft && got.before && f.snap) {
+      const item = out.feed.find(x => x.id === f.id)!
+      delete item.pending
+      try {
+        if (f.continuation && /^@answer\s*$/m.test(r.reply ?? '')) {
+          const answer = parseReply((r.reply ?? '').replace(/^@answer\s*$/m, '').trim())
+          item.text = answer.reply
+          item.turn = { node: answer.node ?? f.here, reply: answer.reply, changes: [] }
+          continue
+        }
+        const annotations = readAnnotations(r.reply ?? '')
+        const reply = parseReply(annotations.reply)
+        if (reply.ask) annotations.conflicts.push({ node: reply.node ?? f.here ?? '.', ...reply.ask })
+        const review = buildReview(f.snap, got.before, got.draft, annotations)
+        const proposal = review.edits.length > 0 || review.conflicts.length > 0
+        item.text = reply.reply || (proposal ? 'Ready to review.' : 'No changes proposed.')
+        item.turn = { node: reply.node ?? f.here, reply: item.text, changes: [], ...(proposal ? { review } : {}) }
+        if (proposal || f.revises || f.continuation?.kind === 'steer') {
+          for (const parent of requestChain(out.feed, item).slice(0, -1)) {
+            const previous = parent.turn?.review
+            if (previous && ['ready', 'stale'].includes(previous.status)) previous.status = 'superseded'
+          }
+        }
+      } catch (error) {
+        const previous = out.feed.find(x => x.id === f.answering)?.turn?.conflict
+        if (previous) delete previous.answered
+        item.text = 'Could not read the proposal. ' + (error instanceof Error ? error.message : String(error)) + ' The saved tree is unchanged.'
+      }
+    } else {
+      out = applyReply(out, f.id, r.reply?.trim() || 'The planner finished without a reply.', before)
+    }
   }
   return out
 }
@@ -280,97 +229,158 @@ export function leadShown(p: Project, show: Show, now: number, files: Finished =
 const POLL_MS = 1_500
 type Job = { key: string; run: (b: Bridge) => Promise<(p: Project) => Project> }
 const unsent = (p: Project) => p.feed.filter((f) => f.role === 'lead' && f.pending !== undefined && f.leadRun === undefined)
-const due = (r: ThreadRef | undefined, now: number) => !!r && (r.checked ?? 0) + POLL_MS <= now
-
 export function jobsFor(p: Project, connection: Connection, now: number): Job[] {
   const live = p.live
   if (!live) return []
   const jobs: Job[] = []
-  const lead = live.lead
-  const mapped = live.map === 'done' || (live.map === 'failed' && !live.setup)
-  const waiting = p.feed.some((f) => f.pending !== undefined && f.leadRun !== undefined)
-  const next = mapped && !waiting ? unsent(p)[0] : undefined
+  const active = p.feed.filter(f => f.pending !== undefined && f.leadRun !== undefined)
+  // A pending turn from older versions can still own the shared project folder.
+  const legacy = active.some(f => !f.worker)
+  const next = !legacy && unsent(p).find(f => !waitingForContext(p, f))
   const dir = live.planDir
   if (!dir) {
     jobs.push({
       key: `${p.id}:plan`,
       run: async (b) => {
-        const old = p.areas.length > 1 ? filesFromAreas(p.areas, { vocab: p.vocab, stack: p.brief.stack, overview: p.brief.overview }) : undefined
-        const seed = old?.files ?? [{ path: 'README.md', text: `# ${p.name}\n\n${p.areas[0]?.summary ?? ''}\n` }]
-        const { dir } = await b.plan.init(p.id, seed)
+        const { dir } = await b.plan.init(p.id)
         const files = await b.plan.read(p.id)
-        return (x) => planReady(x, dir, files, old?.ids, Date.now())
+        return (x) => planReady(x, dir, files, Date.now())
       },
     })
     return jobs
   }
-  if (!lead && live.map === 'start') {
-    jobs.push({
-      key: `${p.id}:lead`,
+  const missing = (p.trees ?? []).filter((t) => !p.areas.some((a) => a.id === t.id))
+  if (!legacy && missing.length) {
+    // The runner owns plan writes, so creating a sidebar tree during a turn survives rollback.
+    return [{
+      key: `${p.id}:roots`,
       run: async (b) => {
-        const snap = await b.plan.snapshot(p.id, 'Before the map')
-        const s = await b.start({ root: live.root, planDir: dir, title: `Lead · ${p.name}`, message: setupPrompt(p, dir), connection })
-        return (x) => mapAsked(leadStarted(x, s, now), ordinalOf(s.runId) ?? 1, snap)
+        const existing = new Set((await b.plan.read(p.id)).map((f) => f.path))
+        for (const t of missing) {
+          const path = readmeOf(t.id)
+          if (!existing.has(path)) await b.plan.write(p.id, path, { text: `# ${t.name}\n` })
+        }
+        const files = await b.plan.read(p.id)
+        return (project) => loadPlan(project, files, Date.now())
+      },
+    }]
+  }
+  if (next) {
+    jobs.push({
+      key: `${p.id}:turn:${next.id}`,
+      run: async (b) => {
+        if (next.applies) {
+          const review = p.feed.find(x => x.id === next.applies)?.turn?.review
+          const allowed = review && review.status === 'ready' && !review.conflicts.length && review.edits.length
+          const status = allowed ? await b.plan.applyReview(p.id, review.base, review.edits.map(({ path, text }) => ({ path, text }))) : undefined
+          const files = await b.plan.read(p.id)
+          return project => {
+            const out = loadPlan(project, files)
+            const source = out.feed.find(x => x.id === next.applies)?.turn?.review
+            if (source && status) source.status = status
+            const item = out.feed.find(x => x.id === next.id)!
+            delete item.pending
+            item.text = status === 'applied' ? 'Changes applied.' : status === 'stale' ? 'The tree changed. Refresh the proposal before applying it.' : 'This proposal needs review.'
+            return out
+          }
+        }
+        if (next.relationship && next.here) {
+          const files = await b.plan.read(p.id)
+          const current = loadPlan(p, files)
+          const { to, reason } = next.relationship
+          const path = readmeOf(next.here)
+          const source = files.find((f) => f.path === path)
+          const target = current.areas.find((a) => a.id === to)
+          if (!source || !target) return (x) => applyReply(x, next.id, 'One of these nodes no longer exists.', x.areas)
+          await b.plan.write(p.id, path, { text: connectInFile(source.text, to, reason) })
+          const updated = await b.plan.read(p.id)
+          await b.plan.snapshot(p.id, 'Define relationship: ' + reason)
+          return (x) => applyReply(loadPlan(x, updated), next.id, `Saved the relationship.\n@node ${next.here}`, current.areas)
+        }
+        const source = p.feed.find(x => x.id === next.revises)?.turn?.review
+        if (next.revises && (!source || unresolved(source) || !['ready', 'stale'].includes(source.status))) {
+          return project => applyReply(project, next.id, 'Resolve each conflict first.', project.areas)
+        }
+        const prior = next.continuation && currentTarget(p.feed, next.continuation.target, next)
+        if (prior && next.continuation && prior.id !== next.continuation.target) {
+          const continuation = { ...next.continuation, target: prior.id }
+          return project => ({ ...project, feed: project.feed.map(f => f.id === next.id ? { ...f, continuation } : f) })
+        }
+        const lineage = requestChain(p.feed, prior)
+        const redirected = lineage.filter(f => f.pending !== undefined)
+        if (next.continuation?.kind === 'steer' && redirected.length) {
+          for (const f of redirected) if (f.worker && f.leadRun !== undefined) await b.cancel(f.worker)
+          const ids = new Set(redirected.map(f => f.id))
+          return project => ({
+            ...project, feed: project.feed.map(f => ids.has(f.id) ? {
+              ...f, pending: undefined, redirectedTo: next.id, text: 'Continued with your correction.',
+            } : f),
+          })
+        }
+        const previous = lineage.map(f => f.turn?.review).filter(r => r !== undefined).at(-1)
+        const inherit = previous?.status === 'ready' ? previous : undefined
+        const round = next.continuation ? 2 : 1
+        const draft = await b.plan.prepareDraft(p.id, 'Plan: ' + (next.message ?? '').slice(0, 120), next.id, inherit, round)
+        const current = loadPlan(p, draft.files)
+        const message = [turnPrompt(current, next, draft.dir, true), workContext(current, next)].filter(Boolean).join('\n')
+        const args = { planDir: draft.dir, message, connection, requestId: [p.id, next.id, round].join('/') }
+        const started = next.worker
+          ? await b.send({ ...args, thread: next.worker, runs: 1 })
+          : await b.start({ ...args, title: next.message?.slice(0, 80) || p.name })
+        return project => {
+          const out = clone(project)
+          const item = out.feed.find(f => f.id === next.id)!
+          item.worker = started.threadId
+          item.leadRun = ordinalOf(started.runId) ?? (next.worker ? 2 : 1)
+          item.checked = now
+          item.snap = draft.base
+          item.draftRun = true
+          item.text = item.continuation ? 'Updating the proposal with your follow-up…' :
+            item.candidates?.length ? 'Checking related work and planning…' : 'Exploring the tree and preparing a proposal…'
+          return out
+        }
       },
     })
   }
-  if (lead) {
-    if (live.map === 'start') {
-      jobs.push({
-        key: `${p.id}:map`,
-        run: async (b) => {
-          const snap = await b.plan.snapshot(p.id, 'Before the map')
-          const s = await b.send({ thread: lead.id, root: live.root, planDir: dir, runs: lead.runs, message: setupPrompt(p, dir), connection })
-          return (x) => mapAsked(x, leadSent(x, s), snap)
-        },
-      })
-    }
-    if (next) {
-      jobs.push({
-        key: `${p.id}:turn:${next.id}`,
-        run: async (b) => {
-          const snap = await b.plan.snapshot(p.id, 'Before: ' + (next.message ?? '').slice(0, 120))
-          const s = await b.send({
-            thread: lead.id,
-            root: live.root,
-            planDir: dir,
-            runs: lead.runs,
-            message: turnPrompt(p, next, dir, true),
-            connection,
-          })
-          return (x) => turnSent(x, next.id, leadSent(x, s), snap)
-        },
-      })
-    }
-    if ((live.map === 'reading' || waiting) && due(lead, now)) {
-      jobs.push({
-        key: `${p.id}:lead:show`,
-        run: async (b) => {
-          const show = await b.show({ thread: lead.id, messages: 12 })
-          const done = finishedRuns(p, show)
-          const files: Finished = { turns: [] }
-          if (done.map) {
-            const guide = live.setup?.guide
-            files.map = await b.plan.read(p.id)
-            if (guide) files.mapError = guidedError(guide, done.map, files.map)
-            const restore = guide ? !guide.writing || !!files.mapError : false
-            if (live.mapSnap && restore) {
-              await b.plan.restore(p.id, live.mapSnap)
-              files.map = await b.plan.read(p.id)
-            }
-            await b.plan.snapshot(p.id, 'Planner setup')
+  const due = active.filter(f => (f.checked ?? live.lead?.checked ?? 0) + POLL_MS <= now)
+    .sort((a, b) => (a.checked ?? 0) - (b.checked ?? 0))
+  for (const f of due) {
+    const thread = f.worker ?? live.lead?.id
+    if (!thread) continue
+    jobs.push({
+      key: p.id + ':show:' + f.id,
+      run: async b => {
+        const show = await b.show({ thread, messages: 12 })
+        const r = runState(show, f.leadRun!)
+        if (r.state === 'running' || r.state === 'queued') {
+          return project => ({ ...project, feed: project.feed.map(x => x.id === f.id ? { ...x, checked: now } : x) })
+        }
+        let route: FeedItem['continuation']
+        try { route = r.state === 'done' ? readRoute(r.reply ?? '', f) : undefined }
+        catch (err) {
+          return project => ({ ...project, feed: project.feed.map(x => x.id === f.id ? { ...x, pending: undefined, text: String(err) } : x) })
+        }
+        if (route) {
+          const decision = route
+          return project => {
+            const out = clone(project)
+            const item = out.feed.find(x => x.id === f.id)!
+            if (item.pending === undefined) return project
+            const target = currentTarget(out.feed, decision.target, item)
+            if (!target) return project
+            item.continuation = { ...decision, target: target.id }
+            delete item.leadRun
+            item.text = decision.kind === 'queue' ? 'Queued after “' + target.message + '”' : 'Steering “' + target.message + '”'
+            return out
           }
-          for (const { f, r } of done.turns) {
-            const before = f.snap ? await b.plan.readAt(p.id, f.snap) : undefined
-            if (f.snap && parseReply(r.reply ?? '').ask) await b.plan.restore(p.id, f.snap)
-            const after = await b.plan.read(p.id)
-            await b.plan.snapshot(p.id, 'Lead: ' + (f.message ?? '').slice(0, 120))
-            files.turns.push({ id: f.id, before, after })
-          }
-          return (x: Project) => leadShown(x, show, Date.now(), files)
-        },
-      })
-    }
+        }
+        const before = f.snap ? await b.plan.readAt(p.id, f.snap) : undefined
+        if (!f.draftRun && f.snap && (r.state === 'failed' || parseReply(r.reply ?? '').ask)) await b.plan.restore(p.id, f.snap)
+        const draft = f.draftRun && r.state === 'done' ? await b.plan.readDraft(p.id, f.worker ? f.id : undefined) : undefined
+        const after = f.worker ? [] : await b.plan.read(p.id)
+        return project => leadShown(project, show, now, [{ id: f.id, before, after, draft }])
+      },
+    })
   }
   return jobs
 }
@@ -390,8 +400,8 @@ export class Runner {
     const connection = activeConnectionOf(ws)
     for (const p of ws.projects) {
       for (const job of jobsFor(p, connection, now)) {
-        if (this.busy.has(job.key) || (this.failed.get(job.key) ?? 0) > now) continue
-        this.busy.add(job.key)
+        if (this.busy.has(p.id) || (this.failed.get(job.key) ?? 0) > now) continue
+        this.busy.add(p.id)
         job
           .run(this.b)
           .then((fn) => {
@@ -402,7 +412,7 @@ export class Runner {
             this.failed.set(job.key, Date.now() + 10_000)
             this.onError(p.id, e.message)
           })
-          .finally(() => setTimeout(() => this.busy.delete(job.key), 300))
+          .finally(() => setTimeout(() => this.busy.delete(p.id), 300))
       }
     }
   }

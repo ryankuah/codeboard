@@ -38,24 +38,6 @@ const PROVIDERS = [
   },
 ]
 
-const FAKE_MODELS = {
-  codex: [
-    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', isDefault: true },
-    { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
-    { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' },
-  ],
-  claude: [
-    { id: 'sonnet', name: 'Sonnet 5.5', isDefault: true },
-    { id: 'opus', name: 'Opus 5.5' },
-    { id: 'haiku', name: 'Haiku 5.5' },
-  ],
-  antigravity: [
-    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', isDefault: true },
-    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-    { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
-  ],
-}
-
 const PROBE_TIMEOUT_MS = 8_000
 const MODEL_CACHE_TTL_MS = 5 * 60_000
 
@@ -504,24 +486,7 @@ function discoverAntigravityModels(rt, env) {
 let cachedProviders = null
 let cachedProvidersAt = 0
 
-async function detectProviders(fakeMode, opts = {}) {
-  if (fakeMode) {
-    return PROVIDERS.map((p) => {
-      const modelOptions = FAKE_MODELS[p.id] || []
-      const def = modelOptions.find((m) => m.isDefault) || modelOptions[0]
-      return {
-        id: p.id,
-        label: p.label,
-        installed: true,
-        command: p.binaries[0],
-        defaultModel: def?.id || '',
-        models: modelOptions.map((m) => m.id),
-        modelOptions,
-        live: true,
-      }
-    })
-  }
-
+async function detectProviders(opts = {}) {
   if (!opts.refresh && cachedProviders && Date.now() - cachedProvidersAt < MODEL_CACHE_TTL_MS) {
     return cachedProviders
   }
@@ -529,25 +494,11 @@ async function detectProviders(fakeMode, opts = {}) {
   const env = buildEnv()
   const results = await Promise.all(
     PROVIDERS.map(async (p) => {
-      if (p.id === 'antigravity') {
-        const rt = resolveAntigravityRuntime('')
-        const discovered = rt ? await discoverAntigravityModels(rt, env) : []
-        const modelOptions = discovered.length ? discovered : p.fallbackModels
-        const def = modelOptions.find((m) => m.isDefault) || modelOptions[0]
-        return {
-          id: p.id,
-          label: p.label,
-          installed: Boolean(rt),
-          command: rt?.bin || p.binaries[0],
-          defaultModel: def?.id || '',
-          models: modelOptions.map((m) => m.id),
-          modelOptions,
-          live: discovered.length > 0,
-        }
-      }
-      const found = findBinary(p.binaries)
+      const runtime = p.id === 'antigravity' ? resolveAntigravityRuntime('') : undefined
+      const found = p.id === 'antigravity' ? runtime?.bin : findBinary(p.binaries)
       let discovered = []
-      if (found && p.id === 'codex') discovered = await discoverCodexModels(found, env)
+      if (runtime) discovered = await discoverAntigravityModels(runtime, env)
+      else if (found && p.id === 'codex') discovered = await discoverCodexModels(found, env)
       else if (found && p.id === 'claude') discovered = await discoverClaudeModels(found, env)
       const modelOptions = discovered.length ? discovered : p.fallbackModels
       const def = modelOptions.find((m) => m.isDefault) || modelOptions[0]
@@ -751,8 +702,8 @@ function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env }
   })
 }
 
-function runCli({ provider, model, command, message, cwd, planDir, sessionId, children }) {
-  const workdir = cwd && fs.existsSync(cwd) ? cwd : planDir && fs.existsSync(planDir) ? planDir : os.homedir()
+function runCli({ provider, model, command, message, planDir, sessionId, children }) {
+  if (!planDir || !fs.existsSync(planDir)) return Promise.reject(new Error('Planner folder is unavailable'))
   const env = buildEnv()
   const cleanModel = model && model.trim() && model.trim() !== 'default' ? model.trim() : ''
 
@@ -764,7 +715,7 @@ function runCli({ provider, model, command, message, cwd, planDir, sessionId, ch
       )
     }
     if (rt.acp) {
-      return runAntigravityAcp({ rt, model: cleanModel, message, cwd: workdir, sessionId, children, env })
+      return runAntigravityAcp({ rt, model: cleanModel, message, cwd: planDir, sessionId, children, env })
     }
   }
 
@@ -822,7 +773,7 @@ function runCli({ provider, model, command, message, cwd, planDir, sessionId, ch
       useStdin = false
     }
 
-    const child = spawn(bin, args, { cwd: workdir, env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(bin, args, { cwd: planDir, env, stdio: ['pipe', 'pipe', 'pipe'] })
     children.add(child)
     let stdout = ''
     let stderr = ''
@@ -836,8 +787,12 @@ function runCli({ provider, model, command, message, cwd, planDir, sessionId, ch
       children.delete(child)
       reject(err)
     })
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       children.delete(child)
+      if (signal) {
+        reject(new Error('The planner was interrupted. Send your message again to retry.'))
+        return
+      }
       if (provider === 'codex') {
         const out = parseCodexOutput(stdout)
         if (out.error) {
@@ -845,8 +800,8 @@ function runCli({ provider, model, command, message, cwd, planDir, sessionId, ch
           return
         }
         if (code !== 0) {
-          const detail = (stderr || stdout).trim().split('\n').slice(-4).join(' ')
-          reject(new Error(detail || `codex exited with status ${code}`))
+          const detail = stderr.trim().split('\n').slice(-4).join(' ')
+          reject(new Error(detail || `Codex exited with status ${code}. Send your message again to retry.`))
           return
         }
         resolve(out)
@@ -878,321 +833,15 @@ function runCli({ provider, model, command, message, cwd, planDir, sessionId, ch
   })
 }
 
-// ─── Scripted in-memory runner for automated tests ──────────────────────────
-
-function createFakeRunner() {
-  const RUN_MS = Number(process.env.CODEBOARD_AGENT_RUN_MS || 450)
+function createAgentBridge() {
   const threads = new Map()
-  const writePlan = (dir, rel, text) => {
-    if (!dir) return
-    const at = path.join(dir, rel)
-    fs.mkdirSync(path.dirname(at), { recursive: true })
-    fs.writeFileSync(at, text)
-  }
-  const readPlan = (dir, rel) => {
-    const at = path.join(dir, rel)
-    return fs.existsSync(at) ? fs.readFileSync(at, 'utf8') : ''
-  }
-  const addBullets = (text, heading, items) => {
-    const lines = text.replace(/\r\n/g, '\n').split('\n')
-    const re = new RegExp(`^##\\s+${heading}\\s*$`, 'i')
-    const idx = lines.findIndex((l) => re.test(l.trim()))
-    if (idx < 0) return text.trimEnd() + `\n\n## ${heading}\n\n` + items.map((x) => `- ${x}`).join('\n') + '\n'
-    let end = idx + 1
-    while (end < lines.length && !/^##\s+/.test(lines[end])) end++
-    while (end > idx + 1 && !lines[end - 1].trim()) end--
-    lines.splice(end, 0, ...items.map((x) => `- ${x}`))
-    return lines.join('\n').replace(/\n*$/, '\n')
-  }
-  const trailer = (reply, fields) => [reply, ...fields.filter(Boolean)].join('\n')
 
-  const planTurn = (message) => {
-    const said = (/New message from the user:\n“([\s\S]*?)”\n/.exec(message) || [])[1] || ''
-    const dir = (/The plan is the folder ([^\n]+)/.exec(message) || [])[1]?.trim()
-    const payments = dir && readPlan(dir, 'payments/README.md') ? 'payments' : 'shared/payments'
-    const create = /They asked for a new node(?: under (\S+) \()?/.exec(message)
-    if (create) {
-      const under = (create[1] || '').replace(/\/$/, '').replace(/^\.$/, '')
-      const [title, ...rest] = said.split(':')
-      const name = title.trim().split(/\s+/).slice(0, 4).join(' ')
-      const id = (under ? under + '/' : '') + name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-      const notes = rest.join(':').trim() || said
-      return {
-        apply: () => writePlan(dir, id + '/README.md', '# ' + name + '\n\n- ' + notes + '\n'),
-        reply: trailer(`Added ${name}${under ? ' under ' + under : ''}.`, ['@node ' + id]),
-      }
-    }
-    if (/^replace stripe/i.test(said)) {
-      return {
-        reply: trailer('Payments are built on Stripe today; switching changes the whole checkout.', [
-          '@node ' + payments,
-          '@ask Checkout pays through Stripe. Replace it with PayPal?',
-          '@option Keep Stripe',
-          '@option Switch to PayPal',
-        ]),
-      }
-    }
-    if (/^switch to paypal/i.test(said)) {
-      return {
-        apply: () => {
-          const cur = readPlan(dir, payments + '/README.md')
-          const next =
-            cur.replace(/^#\s+Payments/m, '# PayPal').replace(/Stripe client/i, 'PayPal client').trimEnd() +
-            '\n\n## Decisions\n\n- Payment provider: PayPal (replaces Stripe — you chose it)\n'
-          writePlan(dir, payments + '/README.md', next)
-        },
-        reply: trailer('Payments go through PayPal now.', ['@node ' + payments]),
-      }
-    }
-    if (/\?$/.test(said) && !/^should we/i.test(said)) {
-      return {
-        reply: trailer('The cart total is computed in app/cart/total.ts.', ['@node checkout/cart']),
-      }
-    }
-    if (/^should we/i.test(said)) {
-      return {
-        apply: () => {
-          const cur = readPlan(dir, 'checkout/README.md')
-          if (!cur.includes('Support more than one currency?')) {
-            writePlan(dir, 'checkout/README.md', addBullets(cur, 'Open questions', ['Support more than one currency? — Detect from locale / Add a currency picker / Not yet']))
-          }
-        },
-        reply: trailer('Stripe already handles other currencies and the cart stores one. I noted it as an open question on Checkout.', ['@node checkout']),
-      }
-    }
-    if (/^(only|also)\b/i.test(said)) {
-      return {
-        apply: () => {
-          const cur = readPlan(dir, 'checkout/README.md')
-          writePlan(dir, 'checkout/README.md', addBullets(cur, 'Details', ['One gift card per order']))
-        },
-        reply: trailer('Noted one gift card per order on Checkout.', ['@node checkout']),
-      }
-    }
-    if (/^break (.+?) into/i.test(said)) {
-      return {
-        apply: () => {
-          const cur = readPlan(dir, 'checkout/README.md')
-          const lines = cur.replace(/\r\n/g, '\n').split('\n')
-          const moved = []
-          const kept = []
-          let inDetails = false
-          for (const l of lines) {
-            if (/^##\s+Details\s*$/i.test(l.trim())) inDetails = true
-            else if (/^##\s+/.test(l.trim())) inDetails = false
-            if (inDetails && /^\s*-\s+.*gift/i.test(l)) {
-              moved.push(l.trim().replace(/^-\s+/, ''))
-              continue
-            }
-            kept.push(l)
-          }
-          writePlan(dir, 'checkout/README.md', kept.join('\n'))
-          writePlan(
-            dir,
-            'checkout/gift-cards/README.md',
-            [
-              '---',
-              `uses: [${payments}]`,
-              '---',
-              '# Gift cards',
-              '',
-              'Redeem a gift card at checkout.',
-              '',
-              '## Details',
-              '',
-              ...moved.map((x) => `- ${x}`),
-              '',
-            ].join('\n'),
-          )
-        },
-        reply: trailer('The gift card details belong together, so they are their own part now.', ['@node checkout']),
-      }
-    }
-    if (/gift card/i.test(said)) {
-      return {
-        apply: () => {
-          const cur = readPlan(dir, 'checkout/README.md')
-          writePlan(
-            dir,
-            'checkout/README.md',
-            addBullets(cur, 'Details', ['Shoppers can redeem a gift card on the payment step', 'The gift card balance shows before paying']),
-          )
-        },
-        reply: trailer('Gift cards are part of checkout, so they go in its details for now.', ['@node checkout']),
-      }
-    }
-    return { reply: trailer('Noted.', ['@node .']) }
-  }
-
-  const planRun = (message) => {
-    const dirLine = /^The plan is the folder (.+)$/m.exec(message)?.[1]
-    if (message.includes('Review one branch read-only.')) {
-      const parent = /^Branch to split: (.+)$/m.exec(message)?.[1]
-      const repo = message.includes('Inspect the repository,')
-      const revised = /^User feedback: (.+)$/m.exec(message)?.[1]
-      if (parent === '.' && repo) {
-        return {
-          reply: [
-            'Catalog pages handle browsing, while checkout calls the payment service.',
-            '@split Shopper journey',
-            '@child Catalog\n@description Browse the prints available in the shop.',
-            '@child Checkout\n@description Review the cart and place an order.',
-            '@child Payments\n@description Authorize and record card payments.',
-            ...(revised
-              ? [
-                  '@split By ownership',
-                  '@child Storefront team\n@description Owns the catalog and shopping experience.',
-                  '@child Payments team\n@description Maintains payment processing.',
-                ]
-              : [
-                  '@split Code layers',
-                  '@child Routes\n@description Handles requests for shop pages.',
-                  '@child Data access\n@description Reads product and order records.',
-                  '@child Integrations\n@description Connects checkout to outside services.',
-                ]),
-          ].join('\n'),
-        }
-      }
-      if (parent === '.' && /recipe|meal/i.test(message)) {
-        return {
-          reply:
-            'Meals and recipes can be planned separately.\n@split By capability\n@child Recipes\n@description Store ingredients and cooking instructions.\n@child Meal calendar\n@description Schedule recipes through the week.\n@split By journey\n@child Collect recipes\n@description Save recipes to the collection.\n@child Plan the week\n@description Choose meals for each day.',
-        }
-      }
-      if (parent === '.' && !repo && !revised) return { reply: '@ask What are the main things someone would do with this project?' }
-      if (parent === '.' && revised) {
-        return {
-          reply:
-            '@split By activity\n' +
-            revised
-              .split(/,| and /)
-              .map((name) => '@child ' + name.trim())
-              .join('\n'),
-        }
-      }
-      if (repo && parent === 'checkout') {
-        return {
-          reply:
-            'The cart calculates totals before payment.\n@split Checkout steps\n@child Cart\n@description Review quantities and order totals.\n@child Payment\n@description Choose how to pay for the order.',
-        }
-      }
-      if (repo && parent === 'catalog') {
-        return {
-          reply:
-            'The catalog has listing and product routes.\n@split By screen\n@child Listing\n@description Browse the shop inventory.\n@child Product page\n@description See a print and its available sizes.',
-        }
-      }
-      return { reply: 'This area can stand on its own.\n@leaf' }
-    }
-    if (message.includes('Write the reviewed tree.')) {
-      const outline = message.split('Current tree (README path and exact title, in sibling order):\n')[1].split('\nThe plan is the folder')[0]
-      const nodes = outline.split('\n').map((row) => {
-        const [file, name] = row.split('\t')
-        return { file, name, id: path.posix.dirname(file) }
-      })
-      return {
-        apply: () => {
-          for (const node of nodes) {
-            const children = nodes.filter((n) => n !== node && path.posix.dirname(n.id) === node.id)
-            const fm = []
-            let body = node.name + '.'
-            if (node.id === '.') {
-              body = message.split('Project description from the user:\n')[1].split('\nCurrent tree')[0]
-              if (nodes.some((n) => n.id === 'checkout')) body += '\n\n## Details\n\n- Sells art prints in three sizes'
-            } else if (node.id === 'checkout') {
-              if (nodes.some((n) => n.id === 'payments')) fm.push('uses: [payments]')
-              body =
-                'Cart to payment.\n\n## Details\n\n- Shipping address and method\n- Order confirmation email\n- Guests check out without signing in\n\n## Open questions\n\n- Do guests need an account to pay? — Yes / No'
-            } else if (node.id === 'payments') {
-              body = 'Stripe client.\n\n## Details\n\n- Card payments through Stripe Checkout'
-            }
-            if (children.length) fm.push('order: [' + children.map((n) => n.id).join(', ') + ']')
-            writePlan(dirLine, node.file, (fm.length ? '---\n' + fm.join('\n') + '\n---\n' : '') + '# ' + node.name + '\n\n' + body + '\n')
-          }
-        },
-        reply: 'Created the reviewed planner map.',
-      }
-    }
-    return planTurn(message)
-  }
-
-  let lastConnection = null
-
-  const queueRun = (th, message, connection) => {
-    lastConnection = connection || null
-    const ordinal = ++th.runs
-    const runId = `run:thread:${th.id}:ordinal:${ordinal}`
-    th.latestRunId = runId
-    th.activeRunId = runId
-    th.status = 'running'
-    th.messages.push({ role: 'user', runId, text: message })
-    const planned = planRun(message)
-    setTimeout(() => {
-      if (planned.apply) planned.apply()
-      th.messages.push({ role: 'assistant', runId, text: planned.reply })
-      th.activeRunId = null
-      th.status = 'completed'
-    }, RUN_MS)
-    return { threadId: th.id, runId }
-  }
-
-  return {
-    async handle(op, args = {}) {
-      if (op === 'detect') return { ok: true, value: { mode: 'fake', providers: await detectProviders(true), lastConnection } }
-      if (op === 'pickFolder') {
-        const dir = process.env.CODEBOARD_FAKE_FOLDER || path.join(os.tmpdir(), 'sample-shop')
-        fs.mkdirSync(dir, { recursive: true })
-        return { ok: true, value: { folder: dir } }
-      }
-      if (op === 'start') {
-        const id = 'th-' + crypto.randomUUID().slice(0, 8)
-        const th = { id, runs: 0, messages: [], status: 'running', activeRunId: null, latestRunId: null }
-        threads.set(id, th)
-        return { ok: true, value: queueRun(th, String(args.message || ''), args.connection) }
-      }
-      if (op === 'send') {
-        const th = threads.get(String(args.thread))
-        if (!th) return { ok: false, error: 'Unknown thread ' + args.thread }
-        return { ok: true, value: queueRun(th, String(args.message || ''), args.connection) }
-      }
-      if (op === 'show') {
-        const th = threads.get(String(args.thread))
-        if (!th) return { ok: false, error: 'Unknown thread ' + args.thread }
-        return {
-          ok: true,
-          value: {
-            thread: {
-              threadId: th.id,
-              status: th.status,
-              latestRunId: th.latestRunId,
-              activeRunId: th.activeRunId,
-              runCount: th.runs,
-            },
-            messages: th.messages.slice(-(args.messages || 12)),
-          },
-        }
-      }
-      return { ok: false, error: 'Unknown operation ' + op }
-    },
-    async close() {},
-  }
-}
-
-// ─── Live runner ─────────────────────────────────────────────────────────────
-
-function createAgentBridge(dialog) {
-  const mode = process.env.CODEBOARD_AGENT || 'live'
-  if (mode === 'fake') return createFakeRunner()
-
-  const threads = new Map()
-  const children = new Set()
-
-  const startTurn = (th, message, connection, root, planDir) => {
+  const startTurn = (th, message, connection, planDir) => {
     const conn = connection && connection.provider ? connection : { provider: 'codex', model: '' }
     // Switching provider mid-planner starts a fresh CLI session on the new provider.
     if (th.provider && th.provider !== conn.provider) th.sessionId = ''
     th.provider = conn.provider
-    if (root !== undefined) th.root = root
+    if (planDir !== undefined && planDir !== th.planDir) th.sessionId = ''
     if (planDir !== undefined) th.planDir = planDir
 
     const ordinal = ++th.runs
@@ -1202,15 +851,15 @@ function createAgentBridge(dialog) {
     th.status = 'running'
     th.messages.push({ role: 'user', runId, text: message })
 
+    th.children ??= new Set()
     runCli({
       provider: conn.provider,
       model: conn.model || '',
       command: conn.command || '',
       message,
-      cwd: th.root,
       planDir: th.planDir,
       sessionId: th.sessionId,
-      children,
+      children: th.children,
     })
       .then((res) => {
         if (res.sessionId) th.sessionId = res.sessionId
@@ -1231,18 +880,12 @@ function createAgentBridge(dialog) {
     async handle(op, args = {}) {
       try {
         if (op === 'detect') {
-          return { ok: true, value: { mode: 'live', providers: await detectProviders(false, { refresh: Boolean(args.refresh) }) } }
-        }
-        if (op === 'pickFolder') {
-          const res = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
-          if (res.canceled || !res.filePaths.length) return { ok: true, value: { folder: '' } }
-          return { ok: true, value: { folder: res.filePaths[0] } }
+          return { ok: true, value: { mode: 'live', providers: await detectProviders({ refresh: Boolean(args.refresh) }) } }
         }
         if (op === 'start') {
           const id = 'th-' + crypto.randomUUID().slice(0, 8)
           const th = {
             id,
-            root: String(args.root || ''),
             planDir: String(args.planDir || ''),
             provider: '',
             sessionId: '',
@@ -1253,7 +896,7 @@ function createAgentBridge(dialog) {
             latestRunId: null,
           }
           threads.set(id, th)
-          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, th.root, th.planDir) }
+          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, th.planDir) }
         }
         if (op === 'send') {
           let th = threads.get(String(args.thread))
@@ -1262,7 +905,6 @@ function createAgentBridge(dialog) {
             const id = String(args.thread || 'th-' + crypto.randomUUID().slice(0, 8))
             th = {
               id,
-              root: String(args.root || ''),
               planDir: String(args.planDir || ''),
               provider: '',
               sessionId: '',
@@ -1274,7 +916,11 @@ function createAgentBridge(dialog) {
             }
             threads.set(id, th)
           }
-          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, args.root, args.planDir) }
+          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, args.planDir) }
+        }
+        if (op === 'cancel') {
+          for (const child of threads.get(String(args.thread))?.children ?? []) child.kill('SIGTERM')
+          return { ok: true, value: true }
         }
         if (op === 'show') {
           const th = threads.get(String(args.thread))
@@ -1306,15 +952,15 @@ function createAgentBridge(dialog) {
         return { ok: false, error: e?.message || String(e) }
       }
     },
-    async close() {
-      for (const child of children) {
+    close() {
+      for (const th of threads.values()) for (const child of th.children ?? []) {
         try {
           child.kill('SIGTERM')
         } catch {
           /* already exited */
         }
       }
-      children.clear()
+      threads.clear()
     },
   }
 }

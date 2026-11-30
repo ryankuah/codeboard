@@ -1,254 +1,149 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  filesFromAreas,
-  parseFrontmatter,
-  parseNode,
-  planChanges,
-  resolveNodeLink,
-  resolvePlanPath,
-  splitFrontmatter,
-  treeFromFiles,
-} from './planfs.ts'
+import { connectInFile, parseNode, plainText, planChanges, resolveNodeLink, resolvePlanPath, tagRefs, treeFromFiles } from './planfs.ts'
+import { authoredRelationships } from './relationships.ts'
 import type { PlanFile } from './planfs.ts'
-import { normalizeKinds } from './lead.ts'
 
 const T = Date.UTC(2026, 10, 27, 9)
 
-const SAMPLE: PlanFile[] = [
-  {
-    path: 'README.md',
-    text: [
-      '---',
-      'files: [app/index.tsx]',
-      'stack: [Expo, TypeScript]',
-      'words:',
-      '  root: game',
-      '  group: system',
-      '  groups: systems',
-      '  part: feature',
-      '  parts: features',
-      '  icon: gamepad',
-      '---',
-      '# Life',
-      '',
-      'A text life sim.',
-      '',
-    ].join('\n'),
-  },
-  {
-    path: 'life-stages/README.md',
-    text: '# Life stages\n\nWhat happens when.\n',
-  },
-  {
-    path: 'life-stages/infancy/README.md',
-    text: '---\nuses: [event-engine]\n---\n# Infancy\n\nFirst year.\n',
-  },
-  {
-    path: 'life-stages/infancy/first-words/README.md',
-    text: '# First words\n\nType a word.\n',
-  },
-  {
-    path: 'event-engine/README.md',
-    text: [
-      '---',
-      'uses: [shared/save-data, ghost]',
-      'optional: [minigames]',
-      'ordered: true',
-      'order: [arcs]',
-      '---',
-      '# Event engine',
-      '',
-      'Runs story beats.',
-      '',
-      '## Details',
-      '- Picks the next beat by age',
-      '- Beats can branch on choices',
-      '- Arcs span several years',
-      '',
-      '## Must',
-      '- Never repeat a one-shot beat',
-      '',
-      '## How it works',
-      '',
-      'Each year filters beats by age and checks [Save data](../shared/save-data/).',
-      '',
-    ].join('\n'),
-  },
-  {
-    path: 'event-engine/arcs/README.md',
-    text: '# Arcs\n\nMulti-step stories.\n',
-  },
-  {
-    path: 'minigames/README.md',
-    text: '# Minigames\n\nOptional games.\n\n## Open questions\n- Keep minigames in the text version? — Yes / No\n',
-  },
-  {
-    path: 'shared/README.md',
-    text: '# Core\n\nShared systems.\n',
-  },
-  {
-    path: 'shared/save-data/README.md',
-    text: '# Save data\n\nLocal storage.\n',
-  },
-]
+const LIFE = [
+  '# Life',
+  '',
+  "Tracks the player's whole life.",
+  '',
+  '## Notes',
+  '- Age advances once per in-game year',
+  '- Each phase fires its own events [[Phases of life]] [[Event bus|the bus]]',
+  '- ? Does death end the run — Yes / No',
+  '',
+  '## Connections',
+  '- Careers — where the money comes from',
+  '',
+  '### Event categories',
+  '- [[Phases of life]]',
+  '',
+  '### Architecture',
+  '- [Event bus](../event-bus/README.md)',
+  '',
+  '## Timeline',
+  '',
+  'Free-form page text stays on the page.',
+  '',
+].join('\n')
 
-test('frontmatter and node markdown parse cleanly', () => {
-  const fm = parseFrontmatter('uses: [shared/payments, catalog] # deps\nordered: true\nwords:\n  group: flow\n  icon: house\n')
-  assert.deepEqual(fm.uses, ['shared/payments', 'catalog'])
-  assert.equal(fm.ordered, true)
-  assert.deepEqual(fm.words, { group: 'flow', icon: 'house' })
-
-  const split = splitFrontmatter('---\nfiles: [a.ts]\n---\n# Title\n\nBody.\n')
-  assert.deepEqual(split.fm.files, ['a.ts'])
-  assert.equal(split.body, '# Title\n\nBody.\n')
-
-  const n = parseNode('event-engine', SAMPLE[4].text)
-  assert.equal(n.name, 'Event engine')
-  assert.equal(n.summary, 'Runs story beats.')
-  assert.equal(n.notes.length, 3)
-  assert.match(n.page, /^## Must\n\n- Never repeat a one-shot beat/)
-  assert.match(n.page, /## How it works/)
-})
-
-test('treeFromFiles builds the tree, resolves links, orders children, and carries vocab', () => {
-  const tree = treeFromFiles(SAMPLE, [], T)
-  const areas = normalizeKinds(tree.areas)
-  const byId = (id: string) => areas.find((a) => a.id === id)!
-  assert.equal(byId('.').kind, 'root')
-  assert.equal(byId('life-stages').kind, 'section')
-  assert.equal(byId('life-stages/infancy').kind, 'flow')
-  assert.equal(byId('life-stages/infancy/first-words').kind, 'step')
-  assert.equal(byId('event-engine').kind, 'flow')
-  assert.equal(byId('shared/save-data').kind, 'foundation')
-  assert.deepEqual(byId('event-engine').uses, ['shared/save-data', 'minigames'])
-  assert.deepEqual(byId('event-engine').soft, ['minigames'])
-  assert.equal(byId('minigames').open?.[0].q, 'Keep minigames in the text version?')
-  assert.deepEqual(byId('minigames').open?.[0].options, ['Yes', 'No'])
-  assert.equal(tree.vocab?.group, 'system')
-  assert.equal(tree.vocab?.sharedTitle, 'Core')
-  assert.deepEqual(tree.stack, ['Expo', 'TypeScript'])
-})
-
-test('filesFromAreas round-trips a tree through markdown files', () => {
-  const first = treeFromFiles(SAMPLE, [], T)
-  const { files } = filesFromAreas(normalizeKinds(first.areas), { stack: first.stack, overview: first.overview })
-  const again = treeFromFiles(files, [], T)
+test('a node file is a title, a description, notes with [[tags]], and connections grouped by purpose', () => {
+  const n = parseNode('life', LIFE)
+  assert.equal(n.name, 'Life')
+  assert.equal(n.summary, "Tracks the player's whole life.")
   assert.deepEqual(
-    again.areas.map((a) => a.name),
-    first.areas.map((a) => a.name),
+    n.items.map((i) => [i.kind, i.text, i.refs ?? [], i.options ?? []]),
+    [
+      ['note', 'Age advances once per in-game year', [], []],
+      ['note', 'Each phase fires its own events [[Phases of life]] [[Event bus|the bus]]', ['Phases of life', 'Event bus'], []],
+      ['open', 'Does death end the run', [], ['Yes', 'No']],
+    ],
   )
-  assert.deepEqual(
-    again.areas.find((a) => a.id === 'event-engine')?.uses,
-    first.areas.find((a) => a.id === 'event-engine')?.uses,
-  )
-})
-
-test('planChanges describes additions, breakouts, moves, renames, and html visualizations', () => {
-  const before = normalizeKinds(treeFromFiles(SAMPLE, [], T).areas)
-  const edited = SAMPLE.map((f) => {
-    if (f.path === 'event-engine/README.md') {
-      return {
-        ...f,
-        text:
-          f.text
-            .replace('- Beats can branch on choices\n', '')
-            .replace('- Arcs span several years\n', '')
-            .trimEnd() + '\n\n## Beat flow\n\n![Beat flow](flow.html)\n',
-      }
-    }
-    if (f.path === 'shared/save-data/README.md') return { ...f, text: '# Saves\n\nLocal storage.\n' }
-    return f
-  }).concat([
-    {
-      path: 'event-engine/branching/README.md',
-      text: '# Branching\n\nChoices and arcs.\n\n## Details\n- Beats can branch on choices\n- Arcs span several years\n',
-    },
+  assert.deepEqual(n.groups, [
+    { name: '', refs: ['Careers'] },
+    { name: 'Event categories', refs: ['Phases of life'] },
+    { name: 'Architecture', refs: ['path:../event-bus/README.md'] },
   ])
-  const after = normalizeKinds(treeFromFiles(edited, before, T + 1000).areas)
-  const changes = planChanges(before, after, 'Core')
-  assert.ok(changes.includes('Broke 2 details of Event engine out into Branching'))
-  assert.ok(changes.includes('Added a visualization to Event engine: Beat flow'))
-  assert.ok(changes.includes('Renamed Save data to Saves'))
+  assert.equal(n.page, '## Timeline\n\nFree-form page text stays on the page.')
+  assert.equal(plainText(n.items[1].text), 'Each phase fires its own events Phases of life the bus')
+  assert.deepEqual(tagRefs('a [[B]] c [[D|e]]'), ['B', 'D'])
+})
+
+test('older files: bullets under the title, Details and Open questions sections, and frontmatter still read', () => {
+  const n = parseNode('checkout', '---\nuses: [payments]\n---\n# Checkout\n\nCart to payment.\n\n- Guests pay\n\n## Details\n- One gift card\n\n## Open questions\n- Accounts? — Yes / No\n')
+  assert.deepEqual(n.items.map((i) => i.text), ['Guests pay', 'One gift card', 'Accounts?'])
+  assert.equal(n.items[2].kind, 'open')
+})
+
+test('the folder becomes flat nodes: [[tags]], paths and folder names resolve; self and project tags drop', () => {
+  const files: PlanFile[] = [
+    { path: 'README.md', text: '# Life sim\n\nA game.\n\n- About [[Life]] and [[Life sim]]\n\n## Connections\n- [[Life]]\n' },
+    { path: 'life/README.md', text: LIFE },
+    { path: 'phases-of-life/README.md', text: '# Phases of life\n\n- Mentions [[phases-of-life]] itself and [[life]]\n' },
+    { path: 'event-bus/README.md', text: '# Event bus\n' },
+    { path: 'careers/README.md', text: '# Careers\n' },
+    { path: '.hidden/README.md', text: '# Hidden\n' },
+  ]
+  const { areas, overview } = treeFromFiles(files, [], T)
+  assert.equal(overview, 'A game.')
+  assert.deepEqual(areas.map((a) => [a.id, a.kind]), [['.', 'root'], ['careers', 'node'], ['event-bus', 'node'], ['life', 'node'], ['phases-of-life', 'node']])
+  const life = areas.find((a) => a.id === 'life')!
+  assert.deepEqual(life.groups, [
+    { name: '', nodes: ['careers'] },
+    { name: 'Event categories', nodes: ['phases-of-life'] },
+    { name: 'Architecture', nodes: ['event-bus'] },
+  ])
+  assert.deepEqual(life.items![1].tags, ['phases-of-life', 'event-bus'])
+  assert.equal(life.items![1].refs, undefined)
+  assert.deepEqual(areas[0].items![0].tags, ['life'])
+  assert.deepEqual(areas.find((a) => a.id === 'phases-of-life')!.items![0].tags, ['life'])
+})
+
+test('connecting a node edits the file in place', () => {
+  const linked = connectInFile(LIFE, 'Toddler')
+  assert.match(linked, /- Careers — where the money comes from\n- \[\[Toddler\]\]\n\n### Event categories/, 'a plain link goes above the groups')
+  assert.equal(connectInFile(linked, 'toddler'), linked)
+  const grouped = connectInFile(LIFE, 'Social', 'event categories')
+  assert.match(grouped, /### Event categories\n- \[\[Phases of life\]\]\n- \[\[Social\]\]\n\n### Architecture/, 'into the group it names, whatever the case')
+  assert.equal(connectInFile(grouped, 'Social', 'Event categories'), grouped)
+  assert.match(connectInFile(LIFE, 'Social', 'Contributing systems'), /- \[Event bus\]\(\.\.\/event-bus\/README\.md\)\n\n### Contributing systems\n- \[\[Social\]\]\n\n## Timeline/, 'a new group at the end of the section')
+  assert.notEqual(connectInFile(LIFE, 'Careers', 'Event categories'), LIFE, 'the same node can be listed again for another purpose')
+  assert.equal(connectInFile('# Toddler\n', 'Life'), '# Toddler\n\n## Connections\n- [[Life]]\n')
+  assert.equal(connectInFile('# Life\n', 'Event bus', 'Architecture'), '# Life\n\n## Connections\n\n### Architecture\n- [[Event bus]]\n')
+})
+
+test('planChanges lists nodes, notes, tags, questions and connections in words', () => {
+  const before = treeFromFiles([{ path: 'life/README.md', text: '# Life\n\n- Age advances\n- ? Elders — Yes / No\n' }], [], T).areas
+  const after = treeFromFiles(
+    [
+      { path: 'README.md', text: '# Life sim\n' },
+      { path: 'life/README.md', text: '# Life\n\nWhole life.\n\n- Age advances [[Event bus]]\n- Phases fire events [[Event bus]]\n\n## Connections\n- [[Event bus]]\n' },
+      { path: 'event-bus/README.md', text: '# Event bus\n\n## Connections\n- [[Life]]\n' },
+    ],
+    before,
+    T,
+  ).areas
+  assert.deepEqual(planChanges(before, after), [
+    'Described Life sim',
+    'Added Event bus',
+    'Connected Event bus and Life',
+    'Updated Life',
+    'Tagged “Age advances” with Event bus',
+    'Noted on Life: Phases fire events (Event bus)',
+    'Settled on Life: Elders',
+  ])
+
+  const grouped = (life: string) =>
+    treeFromFiles([{ path: 'life/README.md', text: '# Life\n\n## Connections\n' + life }, { path: 'social/README.md', text: '# Social\n' }, { path: 'event-bus/README.md', text: '# Event bus\n' }], [], T).areas
+  assert.deepEqual(planChanges(grouped('### Architecture\n- [[Event bus]]\n'), grouped('### Architecture\n- [[Event bus]]\n\n### Event categories\n- [[Social]]\n')), ['Linked Social under Life › Event categories'])
+  assert.deepEqual(planChanges(grouped('### Architecture\n- [[Social]]\n'), grouped('### Event categories\n- [[Social]]\n')), ['Linked Social under Life › Event categories', 'Unlinked Social from Life › Architecture'])
 })
 
 test('relative plan paths and node links resolve safely within the plan folder', () => {
-  const areas = normalizeKinds(treeFromFiles(SAMPLE, [], T).areas)
-  assert.equal(resolvePlanPath('event-engine', 'flow.html'), 'event-engine/flow.html')
-  assert.equal(resolvePlanPath('event-engine', '../shared/save-data/diagram.png'), 'shared/save-data/diagram.png')
-  assert.equal(resolvePlanPath('.', 'mockup.png'), 'mockup.png')
-  assert.equal(resolvePlanPath('event-engine', '../../etc/passwd'), undefined)
-  assert.equal(resolvePlanPath('event-engine', 'repo:src/app.ts'), undefined)
-
-  assert.equal(resolveNodeLink('../shared/save-data/', 'event-engine', areas)?.id, 'shared/save-data')
-  assert.equal(resolveNodeLink('arcs/README.md', 'event-engine', areas)?.id, 'event-engine/arcs')
-  assert.equal(resolveNodeLink('..', 'event-engine/arcs', areas)?.id, 'event-engine')
-  assert.equal(resolveNodeLink('repo:src/app.ts', 'event-engine', areas), undefined)
-  assert.equal(resolveNodeLink('https://example.com', 'event-engine', areas), undefined)
+  const areas = [{ id: '.', name: 'Life sim' }, { id: 'life', name: 'Life' }, { id: 'event-bus', name: 'Event bus' }]
+  assert.equal(resolvePlanPath('life', 'flow.html'), 'life/flow.html')
+  assert.equal(resolvePlanPath('life', '../event-bus/diagram.png'), 'event-bus/diagram.png')
+  assert.equal(resolvePlanPath('life', '../../etc/passwd'), undefined)
+  assert.equal(resolvePlanPath('life', 'repo:src/app.ts'), undefined)
+  assert.equal(resolveNodeLink('../event-bus/', 'life', areas)?.id, 'event-bus')
+  assert.equal(resolveNodeLink('..', 'life', areas)?.id, '.')
+  assert.equal(resolveNodeLink('https://example.com', 'life', areas), undefined)
 })
 
-test('a node is a title and bullets: ? marks open questions and all other bullets stay notes in file order', () => {
-  const n = parseNode(
-    'checkout',
-    [
-      '# Checkout',
-      '',
-      '- Takes cards and PayPal',
-      '- must: One gift card per order',
-      '- ? Support more than one currency? — Yes / Later | No',
-      '- Totals include tax',
-      '',
-    ].join('\n'),
-  )
-  assert.equal(n.name, 'Checkout')
-  assert.deepEqual(
-    n.items.map((i) => [i.kind, i.text]),
-    [
-      ['note', 'Takes cards and PayPal'],
-      ['note', 'must: One gift card per order'],
-      ['open', 'Support more than one currency?'],
-      ['note', 'Totals include tax'],
-    ],
-  )
-  assert.deepEqual(n.items[2].options, ['Yes', 'Later', 'No'])
-  assert.equal(n.open[0].q, 'Support more than one currency?')
-  assert.deepEqual(
-    n.notes.map((x) => x.text),
-    ['Takes cards and PayPal', 'must: One gift card per order', 'Totals include tax'],
-  )
-})
-
-test('an old-format node shows its summary and known sections as bullets, keeping user-defined sections on the page', () => {
-  const n = parseNode(
-    'event-engine',
-    [
-      '# Event engine',
-      '',
-      'Runs story beats.',
-      '',
-      '## Details',
-      '- Picks the next beat by age',
-      '',
-      '## Must',
-      '- Never repeat a one-shot beat',
-      '',
-      '## Open questions',
-      '- Allow skipping beats? — Yes / No',
-      '',
-      '## How it works',
-      '',
-      'Kept on the page, not the card.',
-      '',
-    ].join('\n'),
-  )
-  assert.deepEqual(
-    n.items.map((i) => [i.kind, i.text]),
-    [
-      ['note', 'Runs story beats.'],
-      ['note', 'Picks the next beat by age'],
-      ['open', 'Allow skipping beats?'],
-    ],
-  )
-  assert.match(n.page ?? '', /## Must\n\n- Never repeat a one-shot beat/)
-  assert.match(n.page ?? '', /How it works/)
+test('planner relationships keep their direction and disambiguate matching titles by path', () => {
+  const source = 'trees/housing/extension'
+  const target = 'trees/people/hearts'
+  const refs = [
+    { path: source + '/README.md', text: '# Extension\n\nSee [Hearts](../../people/hearts/).\n\n## Relationships\n### reduces\n- [[trees/people/hearts]]' },
+    { path: target + '/README.md', text: '# Hearts' },
+    { path: 'trees/status/hearts/README.md', text: '# Hearts' },
+    { path: 'trees/people/loan/README.md', text: '# Loan\n\n- Check [Hearts](../hearts/)\n- See [Hearts](../hearts/) again.' },
+  ]
+  const { areas } = treeFromFiles(refs)
+  const edges = areas.flatMap(area => authoredRelationships(area, areas).map(edge => [area.name, edge.reason, edge.target]))
+  assert.deepEqual(edges, [['Extension', 'reduces', target], ['Loan', 'references', target]])
 })

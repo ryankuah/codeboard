@@ -8,38 +8,18 @@ import {
   jobsFor,
   leadShown,
   leadStarted,
-  mapAsked,
   planReady,
   runState,
   turnSent,
 } from './live.ts'
 import type { Bridge, Show } from './live.ts'
 import { turnPrompt } from './lead.ts'
-import { buildReviewedMap, checkReviewedTree, decideSplit, nextBranch, reviseSplit } from './guided.ts'
-import { memoryPlan, readmeOf } from './planfs.ts'
+import { memoryPlan } from './planfs.ts'
 import type { PlanFile } from './planfs.ts'
 
 const T = Date.UTC(2026, 10, 26, 9)
 const DIR = '/plans/shop'
 const CONN: Connection = defaultConnections()[0]
-
-// A planner whose guided tree has been approved and is ready to write.
-const readyToWrite = () => {
-  const p = beginPlanner({ title: 'Shop', root: '/repo/shop', about: 'A shop for prints' }, 0, T)
-  p.live!.setup!.guide = {
-    about: 'A shop for prints',
-    nodes: [
-      { id: '.', name: 'Shop' },
-      { id: 'checkout', name: 'Checkout', parent: '.' },
-      { id: 'checkout/cart', name: 'Cart', parent: 'checkout' },
-      { id: 'shared/payments', name: 'Payments' },
-    ],
-    reviewed: ['.', 'checkout', 'checkout/cart', 'shared/payments'],
-    writing: true,
-  }
-  p.live!.map = 'start'
-  return p
-}
 
 const show = (status: string, latest: number, active: number | null, replies: [number, string][] = []): Show => ({
   thread: {
@@ -52,17 +32,16 @@ const show = (status: string, latest: number, active: number | null, replies: [n
 })
 
 const MAP_FILES: PlanFile[] = [
-  { path: 'README.md', text: '---\nfiles: [app/page.tsx]\nstack: [Next.js]\n---\n# Shop\n\nA shop.\n' },
-  { path: 'checkout/README.md', text: '---\nordered: true\nuses: [shared/payments]\n---\n# Checkout\n\nCart to payment.\n' },
-  { path: 'checkout/cart/README.md', text: '# Cart\n\nItems.\n' },
-  { path: 'shared/payments/README.md', text: '# Payments\n\nStripe.\n' },
+  { path: 'README.md', text: '# Shop\n\nA shop.\n\n## Connections\n- [[Checkout]]\n' },
+  { path: 'checkout/README.md', text: '# Checkout\n\nCart to payment.\n\n## Notes\n- Pays through [[Payments]]\n' },
+  { path: 'cart/README.md', text: '# Cart\n\nItems.\n' },
+  { path: 'payments/README.md', text: '# Payments\n\nStripe.\n' },
 ]
 
 function ready(): { p: Project; files: PlanFile[] } {
   const files = structuredClone(MAP_FILES)
-  let p = planReady(readyToWrite(), DIR, [{ path: 'README.md', text: '# Shop\n' }], undefined, T)
-  p = mapAsked(leadStarted(p, { threadId: 'th', runId: 'run:thread:th:ordinal:1' }, T), 1)
-  p = leadShown(p, show('completed', 1, null, [[1, 'Mapped Shop.']]), T + 5000, { map: files, turns: [] })
+  let p = planReady(beginPlanner('Shop', T), DIR, files, T)
+  p = leadStarted(p, { threadId: 'th' }, T)
   return { p, files }
 }
 
@@ -71,7 +50,7 @@ function viaLead(p: Project, text: string, reply: string, run: number, before: P
   const f = sent.p.feed.find((x) => x.id === sent.id)!
   assert.match(turnPrompt(sent.p, f, DIR, false), /New message from the user/)
   const q = turnSent(sent.p, sent.id, run)
-  return leadShown(q, show('completed', run, null, [[run, reply]]), T + 9000, { turns: [{ id: sent.id, before, after }] })
+  return leadShown(q, show('completed', run, null, [[run, reply]]), T + 9000, [{ id: sent.id, before, after }])
 }
 
 test('a reply belongs to the run that asked for it', () => {
@@ -82,40 +61,14 @@ test('a reply belongs to the run that asked for it', () => {
   assert.equal(runState(show('failed', 1, null), 1).state, 'failed')
 })
 
-test('creating a planner initializes the plan folder, runs setup, then sends messages one at a time', () => {
-  let p = readyToWrite()
-  assert.deepEqual(p.areas.map((a) => a.name), ['Shop'], 'just the root until mapped')
-  assert.deepEqual(jobsFor(p, CONN, T).map((j) => j.key), [`${p.id}:plan`], 'the plan folder comes first')
-
-  p = planReady(p, DIR, [{ path: 'README.md', text: '# Shop\n' }], undefined, T)
-  p = ask(p, 'Add gift cards', {}, T).p
-  assert.deepEqual(jobsFor(p, CONN, T).map((j) => j.key), [`${p.id}:lead`], 'the map goes first')
-
-  p = mapAsked(leadStarted(p, { threadId: 'th', runId: 'run:thread:th:ordinal:1' }, T), 1)
-  assert.ok(!jobsFor(p, CONN, T + 4000).some((j) => j.key.includes(':turn:')), 'no message goes out while mapping')
-
-  p = leadShown(p, show('completed', 1, null, [[1, 'Mapped Shop.']]), T + 5000, { map: MAP_FILES, turns: [] })
-  assert.equal(p.live!.map, 'done')
-  assert.deepEqual(p.areas.map((a) => a.name), ['Shop', 'Checkout', 'Cart', 'Payments'])
-  assert.deepEqual(p.areas.find((a) => a.name === 'Checkout')!.uses, ['shared/payments'])
-
-  p = ask(p, 'And a wishlist', {}, T + 5100).p
-  const turns = jobsFor(p, CONN, T + 6000).filter((j) => j.key.includes(':turn:'))
-  assert.equal(turns.length, 1, 'one message at a time')
-  const first = p.feed.find((f) => f.message === 'Add gift cards')!
-  assert.equal(turns[0].key, `${p.id}:turn:${first.id}`)
-  p = turnSent(p, first.id, 2)
-  assert.ok(!jobsFor(p, CONN, T + 7000).some((j) => j.key.includes(':turn:')), 'the next waits for the reply')
-})
-
 test('the lead reply lands on the message: folder edits become changes', () => {
   const { p: start, files } = ready()
-  const after = [...files, { path: 'checkout/gift-cards/README.md', text: '# Gift cards\n\nRedeem at checkout.\n' }]
+  const after = [...files, { path: 'gift-cards/README.md', text: '# Gift cards\n\nRedeem at checkout.\n\n## Connections\n- [[Checkout]]\n' }]
   const p = viaLead(start, 'Add gift cards', 'Added Gift cards to Checkout.\n@node checkout', 2, files, after)
   const f = p.feed.find((x) => x.message === 'Add gift cards')!
   assert.equal(f.pending, undefined)
   assert.equal(f.text, 'Added Gift cards to Checkout.')
-  assert.deepEqual(f.turn!.changes, ['Added Gift cards under Checkout'])
+  assert.deepEqual(f.turn!.changes, ['Added Gift cards', 'Connected Gift cards and Checkout'])
   assert.deepEqual(jobsFor(p, CONN, T + 10_000), [])
 })
 
@@ -125,8 +78,8 @@ const unusedOperation = async (): Promise<never> => {
 function testBridge(plan: Bridge['plan'], overrides: Partial<Bridge>): Bridge {
   return {
     plan,
+    cancel: unusedOperation,
     detect: unusedOperation,
-    pickFolder: unusedOperation,
     start: unusedOperation,
     send: unusedOperation,
     show: unusedOperation,
@@ -134,7 +87,7 @@ function testBridge(plan: Bridge['plan'], overrides: Partial<Bridge>): Bridge {
   }
 }
 
-test('the runner passes the globally active connection on every start and send, and restores on conflict', async () => {
+test('the runner passes the globally active connection on every start and send, and keeps edits in the draft until a conflict-free review is applied', async () => {
   const plan = memoryPlan()
   const seenConnections: Connection[] = []
   let showReply = show('running', 1, 1)
@@ -143,89 +96,42 @@ test('the runner passes the globally active connection on every start and send, 
     send: async (a) => (seenConnections.push(a.connection), { threadId: 'th', runId: 'run:thread:th:ordinal:2' }),
     show: async () => showReply,
   })
-  let p = readyToWrite()
+  let p = beginPlanner('Shop', T)
+  assert.deepEqual(p.areas, [])
   const [initJob] = jobsFor(p, CONN, T)
   p = (await initJob.run(fake))(p)
   assert.equal(p.live!.planDir, `/plans/${p.id}`)
 
-  const [leadJob] = jobsFor(p, CONN, T)
-  p = (await leadJob.run(fake))(p)
+  assert.deepEqual(await plan.read(p.id), [])
+  assert.deepEqual(jobsFor(p, CONN, T), [], 'idle canvas never starts an agent')
+  p = ask(p, 'Plan a shop', {}, T).p
+  const [first] = jobsFor(p, CONN, T)
+  p = (await first.run(fake))(p)
   assert.equal(seenConnections[0].provider, 'codex')
-  assert.equal(p.live!.map, 'reading')
-
-  for (const f of MAP_FILES) plan.files(p.id).set(f.path, f.text)
-  showReply = show('completed', 1, null, [[1, 'Mapped Shop.']])
+  assert.equal(p.feed.find((f) => f.message === 'Plan a shop')?.leadRun, 1)
+  const firstId = p.feed.at(-1)!.id
+  for (const f of MAP_FILES) plan.files('draft:' + p.id + '/' + firstId).set(f.path, f.text)
+  showReply = show('completed', 1, null, [[1, 'Plan the shop.\n@review ready\n@node .']])
   p = (await jobsFor(p, CONN, T + 5000)[0].run(fake))(p)
-  assert.equal(p.live!.map, 'done')
-
-  // Switch active connection to Claude Code (opus) and send a conflicting message.
+  assert.equal(p.areas.length, 0)
+  const proposal = p.feed.at(-1)!.turn!.review!
+  assert.equal(proposal.edits.length, 4)
+  p = ask(p, 'Apply changes', { applies: firstId }, T + 5100).p
+  p = (await jobsFor(p, CONN, T + 5500)[0].run(fake))(p)
   const claudeOpus: Connection = { id: 'c2', provider: 'claude', name: 'Claude Opus', model: 'opus' }
   p = ask(p, 'Replace Stripe', {}, T + 6000).p
-  p = (await jobsFor(p, claudeOpus, T + 6000).find((j) => j.key.includes(':turn:'))!.run(fake))(p)
-  assert.deepEqual(seenConnections[1], claudeOpus, 'active global connection applies to subsequent chats')
-
-  plan.files(p.id).set('shared/payments/README.md', '# PayPal\n\nSwitched prematurely.\n')
-  showReply = show('completed', 2, null, [[2, 'Payments uses Stripe.\n@node shared/payments\n@ask Replace Stripe with PayPal?\n@option Keep Stripe\n@option Switch']])
-  p = (await jobsFor(p, claudeOpus, Date.now() + 10_000).find((j) => j.key.endsWith(':lead:show'))!.run(fake))(p)
-  assert.equal(p.areas.find((a) => a.id === 'shared/payments')!.name, 'Payments', 'folder restored to pre-turn snapshot')
-  assert.match(plan.files(p.id).get('shared/payments/README.md')!, /# Payments/)
-})
-
-test('guided setup reviews every branch in level order, supports undo, and keeps the exact custom hierarchy', () => {
-  let p = beginPlanner({ title: 'Shop', root: '/shop', about: 'A shop for prints' }, 0, T)
-  const suggest = (text: string) => {
-    p = mapAsked(leadStarted(p, { threadId: 'th' }, T), 1)
-    p = leadShown(p, show('completed', 1, null, [[1, text]]), T, { map: [MAP_FILES[0]], turns: [] })
-  }
-  suggest('Two useful perspectives.\n@split Journey\n@child Browse\n@child Buy\n@split Layers\n@child UI\n@child Services')
-  const guide = () => p.live!.setup!.guide
-  assert.equal(guide().choices!.length, 2)
-  assert.equal(guide().nodes.length, 1, 'suggestions stay provisional')
-  p = decideSplit(p, '.', ['Shared', 'A-B', 'A B'])
-  assert.deepEqual(guide().nodes.map((n) => n.id), ['.', 'shared-area', 'a-b', 'a-b-2'])
-  assert.equal(buildReviewedMap(p), p, 'unfinished branches cannot be finalized')
-  suggest('@leaf')
-  p = decideSplit(p, 'shared-area', ['UI'])
-  suggest('@leaf')
-  p = decideSplit(p, 'a-b', [])
-  suggest('@leaf')
-  p = decideSplit(p, 'a-b-2', [])
-  suggest('@leaf')
-  p = decideSplit(p, 'shared-area/ui', [])
-  assert.equal(nextBranch(guide()), undefined)
-  p = reviseSplit(p)
-  assert.equal(nextBranch(guide())!.id, 'shared-area/ui')
-  p = decideSplit(p, 'shared-area/ui', [])
-  p = buildReviewedMap(p)
-  const files = guide().nodes.map((n) => ({ path: readmeOf(n.id), text: (n.id === '.' ? '---\norder: [shared-area, a-b, a-b-2]\n---\n' : '') + '# ' + n.name + '\n' }))
-  assert.equal(checkReviewedTree(guide(), files), undefined)
-  assert.ok(checkReviewedTree(guide(), files.slice(1)))
-  assert.ok(checkReviewedTree(guide(), [...files, { path: 'extra/README.md', text: '# Extra' }]))
-  assert.ok(checkReviewedTree(guide(), files.map((f) => ({ ...f, text: f.text.replace('shared-area, a-b', 'a-b, shared-area') }))))
-  p = mapAsked(p, 2)
-  p = leadShown(p, show('completed', 2, null, [[2, 'Built the map.']]), T, { map: files, turns: [] })
-  assert.equal(p.live!.map, 'done')
-  assert.equal(p.areas.length, 5)
-})
-
-test('an unapproved branch in the final write is rolled back and the approved draft survives retry', async () => {
-  const plan = memoryPlan()
-  let p = beginPlanner({ title: 'Shop', root: '/shop', about: 'A shop for prints' }, 0, T)
-  const { dir } = await plan.init(p.id, [MAP_FILES[0]])
-  p = planReady(p, dir, [MAP_FILES[0]], undefined, T)
-  p.live!.map = 'choosing'
-  p = buildReviewedMap(decideSplit(p, '.', []))
-  const snap = await plan.snapshot(p.id, 'Before final write')
-  p = mapAsked(leadStarted(p, { threadId: 'th' }, T), 1, snap)
-  plan.files(p.id).set('unapproved/README.md', '# Extra')
-  const b = testBridge(plan, { show: async () => show('completed', 1, null, [[1, 'Done']]) })
-  p = (await jobsFor(p, CONN, T + 5000)[0].run(b))(p)
-  assert.equal(p.live!.map, 'failed')
-  assert.equal(plan.files(p.id).has('unapproved/README.md'), false)
-  assert.deepEqual(p.live!.setup!.guide.reviewed, ['.'])
-  p = mapAsked(p, 2)
-  p = leadShown(p, show('completed', 2, null, [[2, 'Done']]), T, { map: [MAP_FILES[0]], turns: [] })
-  assert.equal(p.live!.map, 'done', 'a root-only map is a valid user decision')
+  p = (await jobsFor(p, claudeOpus, T + 6000)[0].run(fake))(p)
+  assert.deepEqual(seenConnections[1], claudeOpus)
+  plan.files('draft:' + p.id + '/' + p.feed.at(-1)!.id).set('payments/README.md', '# PayPal\n')
+  showReply = show('completed', 1, null, [[1, 'Payments uses Stripe.\n@node payments\n@ask Replace Stripe with PayPal?\n@option Keep Stripe\n@option Switch']])
+  p = (await jobsFor(p, claudeOpus, T + 10000)[0].run(fake))(p)
+  assert.equal(p.areas.find(a => a.id === 'payments')!.name, 'Payments')
+  const blocked = p.feed.find(f => f.message === 'Replace Stripe')!
+  assert.equal(blocked.turn?.review?.conflicts[0].node, 'payments')
+  const forced = ask(p, 'Apply changes', { applies: blocked.id })
+  const result = (await jobsFor(forced.p, CONN, Date.now())[0].run(fake))(forced.p)
+  assert.equal(result.feed.at(-1)?.text, 'This proposal needs review.')
+  assert.match(plan.files(p.id).get('payments/README.md')!, /# Payments/)
 })
 
 test('reconcileConnections migrates empty or stale models to live discovered defaults', () => {
@@ -313,3 +219,105 @@ test('agent model discovery and Codex output parsers handle live payloads and tu
   assert.equal(failed.error, 'The gpt-5.2 model is not supported.')
 })
 
+
+test('a review retains every conflicting rule and refuses an incomplete conflict check', async () => {
+  const { readAnnotations, buildReview, unresolved } = await import('./review.ts')
+  const after = MAP_FILES.map(f => ({ ...f, text: f.text.replace('Stripe.', 'Cash.') }))
+  const annotations = readAnnotations([
+    '@step Check payment and cart rules.',
+    '@change {"node":"payments","detail":"Use cash."}',
+    '@conflict {"node":"payments","question":"Replace Stripe?","options":["Keep Stripe","Use cash"]}',
+    '@conflict {"node":"cart","question":"Allow empty carts?","options":["Keep the minimum"]}',
+    '@review blocked  ',
+  ].join('\n'))
+  const review = buildReview('base', MAP_FILES, after, annotations)
+  assert.equal(unresolved(review), 2)
+  review.conflicts[0].answer = 'Keep Stripe'
+  assert.equal(unresolved(review), 1)
+  assert.deepEqual(review.edits.map(e => [e.kind, e.node, e.detail]), [['Change', 'payments', 'Use cash.']])
+  assert.throws(() => buildReview('base', MAP_FILES, after, readAnnotations('Done')), /conflict check/)
+  assert.throws(() => buildReview('base', MAP_FILES, after, readAnnotations('@review blocked')), /without identifying/)
+  assert.throws(() => readAnnotations('@conflict incomplete'))
+})
+
+test('concurrent messages steer, queue and finish independent proposals in isolated drafts', async () => {
+  const plan = memoryPlan()
+  const threads: string[] = []
+  const cancelled: string[] = []
+  const calls: { planDir: string; message: string }[] = []
+  const replies = new Map<string, string>()
+  const runs = new Map<string, number>()
+  const backend = testBridge(plan, {
+    start: async args => {
+      calls.push(args)
+      const id = 'worker-' + threads.length
+      threads.push(id)
+      runs.set(id, 1)
+      return { threadId: id, runId: 'ordinal:1' }
+    },
+    send: async args => {
+      calls.push(args)
+      runs.set(args.thread, 2)
+      replies.delete(args.thread)
+      return { threadId: args.thread, runId: 'ordinal:2' }
+    },
+    cancel: async thread => { cancelled.push(thread) },
+    show: async ({ thread }) => {
+      const run = runs.get(thread)!
+      const reply = replies.get(thread)
+      const result = show(reply ? 'completed' : 'running', run, reply ? null : run, reply ? [[run, reply]] : [])
+      result.thread.threadId = thread
+      return result
+    },
+  })
+  let p = beginPlanner('Shop', T)
+  const seed = [{ path: 'README.md', text: '# Shop' }]
+  await plan.init(p.id, seed)
+  p = planReady(p, DIR, seed, T)
+  let tick = T
+  async function job(suffix: string) {
+    tick += 2000
+    const selected = jobsFor(p, CONN, tick).find(j => j.key.endsWith(suffix))
+    assert.ok(selected, suffix)
+    p = (await selected.run(backend))(p)
+  }
+  const add = (message: string) => {
+    const sent = ask(p, message)
+    p = sent.p
+    return sent.id
+  }
+  const original = add('Draft a receipt with the full address.')
+  const correction = add('Actually hide the street address on it.')
+  const different = add('Let customers buy gift cards.')
+  const followup = add('Tell me how that revised receipt will look.')
+  for (const id of [original, correction, different, followup]) await job(':turn:' + id)
+  assert.equal(new Set(calls.map(c => c.planDir)).size, 4)
+  assert.ok(calls[1].message.includes(original))
+  replies.set(threads[1], '@route steer ' + original)
+  replies.set(threads[3], '@route queue ' + correction)
+  await job(':show:' + followup)
+  await job(':show:' + correction)
+  assert.ok(!jobsFor(p, CONN, tick).some(j => j.key.endsWith(':turn:' + followup)))
+  await job(':turn:' + correction)
+  assert.deepEqual(cancelled, [threads[0]])
+  await job(':turn:' + correction)
+  assert.match(calls.at(-1)!.message, /Draft a receipt with the full address/)
+  plan.files('draft:' + p.id + '/' + different).set('cards/README.md', '# Gift cards')
+  replies.set(threads[2], 'Add gift cards.\n@review ready')
+  await job(':show:' + different)
+  const byId = (id: string) => p.feed.find(f => f.id === id)!
+  assert.deepEqual(byId(different).turn?.review?.edits.map(e => e.name), ['Gift cards'])
+  assert.ok(byId(correction).pending !== undefined)
+  plan.files('draft:' + p.id + '/' + correction).set('receipt/README.md', '# Receipt\n\nHide the street address.')
+  replies.set(threads[1], 'Hide the address.\n@review ready')
+  await job(':show:' + correction)
+  await job(':turn:' + followup)
+  assert.match(plan.files('draft:' + p.id + '/' + followup).get('receipt/README.md')!, /Hide the street address/)
+  replies.set(threads[3], 'The address will be hidden.\n@answer')
+  await job(':show:' + followup)
+  assert.equal(byId(followup).text, 'The address will be hidden.')
+  assert.equal(byId(followup).turn?.review, undefined)
+  assert.equal(byId(correction).turn?.review?.status, 'ready')
+  assert.equal(byId(different).turn?.review?.status, 'ready')
+  assert.deepEqual(await plan.read(p.id), seed)
+})

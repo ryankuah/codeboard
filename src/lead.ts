@@ -1,17 +1,9 @@
-// The lead decides what each message means. Nothing here guesses from keywords, and nothing comes
-// back as json.
-//
-// The plan is a folder (planfs.ts): one README.md per node. Every message goes to the lead thread with
-// where the folder is and a short outline of it. The lead reads what it needs (the plan and the code),
-// edits the files like code, and answers; the canvas redraws from the folder as it goes. It ends its
-// reply with a few @ lines:
-//   @node checkout            the node the message is mostly about
-//   @ask Replace Stripe?      when the message contradicts the plan: ask instead (its edits are undone)
-//   @option Keep Stripe       one line per answer
-import { pathTo, rootOf } from './model.ts'
-import type { Area, FeedItem, NodeKind, Project, Vocab } from './model.ts'
+import type { Area, FeedItem, Project } from './model.ts'
 import { PLAN_FORMAT, ROOT, planChanges, treeFromFiles } from './planfs.ts'
 import type { PlanFile } from './planfs.ts'
+import { treesOf, treeOfTurn } from './trees.ts'
+import { systemsOf } from './systems.ts'
+import { authoredRelationships } from './relationships.ts'
 
 export type Turn = {
   /** The node the message is about. */
@@ -19,145 +11,85 @@ export type Turn = {
   reply: string
   conflict?: { question: string; options: string[]; answered?: string }
   /** What changed in the plan, in words (worked out from the folder before and after). */
+  review?: import('./review.ts').Review
   changes: string[]
   /** The reply had no @ lines; kept as a plain answer. */
   unread?: boolean
 }
 
-// ─── Words for the tree ─────────────────────────────────────────────────────
-
-export const defaultVocab: Vocab = {
-  root: 'project',
-  section: 'area',
-  sections: 'areas',
-  group: 'system',
-  groups: 'systems',
-  part: 'part',
-  parts: 'parts',
-  shared: 'shared piece',
-  sharedTitle: 'Shared',
-  ordered: false,
-  link: 'uses',
-  icon: 'boxes',
-}
-const ICONS: Vocab['icon'][] = ['house', 'server', 'package', 'boxes', 'gamepad']
-
-/**
- * The structural kind of every node follows from where it sits: a top-level node whose children have
- * children of their own is a section, other top-level nodes are groups, and everything below a group is a
- * part. Shared pieces sit beside the root.
- */
-export function normalizeKinds(areas: Area[]) {
-  const kids = new Map<string, Area[]>()
-  for (const a of areas) if (a.parent) kids.set(a.parent, [...(kids.get(a.parent) ?? []), a])
-  const root = areas.find((a) => a.kind === 'root')
-  for (const a of areas) {
-    if (a.kind === 'root') continue
-    if (!a.parent) {
-      a.kind = 'foundation'
-      continue
-    }
-    const parent = areas.find((x) => x.id === a.parent)
-    let kind: NodeKind = 'step'
-    if (parent?.id === root?.id) kind = (kids.get(a.id) ?? []).some((k) => (kids.get(k.id) ?? []).length > 0) ? 'section' : 'flow'
-    else if (parent?.kind === 'section') kind = 'flow'
-    a.kind = kind
-  }
-  for (const a of areas) {
-    if (a.kind === 'root' || !a.parent) continue
-    const parent = areas.find((x) => x.id === a.parent)
-    if (parent?.kind === 'section') a.kind = 'flow'
-    else if (parent && parent.kind !== 'root') a.kind = 'step'
-  }
-  return areas
-}
-
-// ─── Reading the folder into the project ────────────────────────────────────
-
-/** The nearest node that still exists for an id, walking up its path, else the root. */
-export function nearest(areas: Area[], id?: string): string {
-  if (!id) return ROOT
-  for (let d = id; ; d = d.includes('/') ? d.slice(0, d.lastIndexOf('/')) : ROOT) {
-    if (areas.some((a) => a.id === d)) return d
-    if (d === ROOT) return ROOT
-  }
-}
-
-/** The project with its tree read from the plan folder. */
+/** The project with its nodes read from the plan folder. */
 export function loadPlan(project: Project, files: PlanFile[], now = Date.now()): Project {
-  const p = structuredClone(project)
-  const t = treeFromFiles(files, p.areas, now)
-  p.areas = normalizeKinds(t.areas)
-  if (t.vocab) {
-    const words = Object.fromEntries(Object.entries(t.vocab).filter(([k, v]) => typeof v === 'string' && v && k !== 'icon'))
-    p.vocab = { ...p.vocab, ...words, icon: ICONS.find((i) => i === t.vocab!.icon) ?? p.vocab.icon, ordered: false, link: 'uses' }
-  }
-  p.brief = { ...p.brief, overview: t.overview || p.brief.overview, stack: t.stack.length ? t.stack : p.brief.stack }
-  return p
+  return { ...structuredClone(project), areas: treeFromFiles(files, project.areas, now).areas }
 }
 
 // ─── What the lead sees ─────────────────────────────────────────────────────
 
 export const LEAD_ROLE = [
-  'You are the lead for this project inside Codeboard, a visual idea and project planner. The user talks only to you. You keep the project plan, a folder of markdown files that describes the ideas and systems, and answer questions about it.',
-  'You may read the repository, and you edit the plan folder and nothing else: you never edit the repository, commit, run builds or start servers, and you never start other agents or threads.',
+  'You are the planner for a project with user-defined trees. Build them from what the user tells you in the app.',
+  'Work only inside the plan folder. Never read a source repository, run builds, commit, or start other agents.',
 ].join('\n')
 
-const short = (s: string, n = 140) => (s.length > n ? s.slice(0, n - 1) + '…' : s)
-const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
-export const dirLabel = (id: string) => (id === ROOT ? './' : id + '/')
-
-/** One line per node, indented, so the lead knows what's where before it opens anything. */
-export function outline(p: Project) {
-  const out: string[] = []
-  const line = (a: Area, depth: number) => {
-    const bits = [`${'  '.repeat(depth)}${dirLabel(a.id)} — ${a.name}: ${short(oneLine(a.summary), 100)}`]
-    if (a.notes?.length) bits.push(`${a.notes.length} details`)
-    if (a.open?.length) bits.push(`${a.open.length} open`)
-    out.push(bits.join(' · '))
-    for (const c of p.areas.filter((x) => x.parent === a.id)) line(c, depth + 1)
-  }
-  const root = rootOf(p)
-  if (root) line(root, 0)
-  for (const s of p.areas.filter((a) => a.kind === 'foundation')) line(s, 1)
-  return out
-}
-
-/** The message for the lead thread. */
 export function turnPrompt(p: Project, f: FeedItem, dir: string, first: boolean) {
-  const here = f.here ? p.areas.find((a) => a.id === f.here) : undefined
-  const answering = f.answering ? p.feed.find((x) => x.id === f.answering) : undefined
-  const where = here && `${dirLabel(here.id)} (${pathTo(p, here.id).map((a) => a.name).join(' › ')})`
-  const context = [
-    f.create
-      ? `They asked for a new node${where ? ` under ${where}` : ''}. Make a new node folder for it${where ? ' there' : ' where it fits best'}, with a title and the bullets the message gives (a short node is fine here), and end with @node set to the new folder.`
-      : where && (f.direct ? `They sent it from the chat on ${where}, so it is about that node unless it clearly says otherwise.` : `They were looking at ${where} when they sent it.`),
-    answering?.turn?.conflict && `It answers the question you asked them: “${answering.turn.conflict.question}” (about their earlier message “${answering.message}”).`,
-  ].filter(Boolean)
-  const lines = [
-    ...(first ? [LEAD_ROLE, ''] : []),
+  const trees = treesOf(p)
+  const tree = treeOfTurn(f)
+  const name = trees.find((t) => t.id === tree)?.name ?? p.name
+  const node = f.here ?? tree
+  const systems = systemsOf(p.areas)
+  const prior = p.feed.find((x) => x.id === f.answering)
+  const previous = p.feed.find(x => x.id === f.revises)
+  const decisions: string[] = []
+  const visited = new Set<string>()
+  let ancestor = previous
+  while (ancestor?.turn?.review && !visited.has(ancestor.id)) {
+    visited.add(ancestor.id)
+    decisions.unshift(...ancestor.turn.review.conflicts.filter(c => c.answer).map(c => JSON.stringify({ rule: c.node, conflict: c.question, resolution: c.answer })))
+    ancestor = p.feed.find(x => x.id === ancestor?.revises)
+  }
+  const history = p.feed.slice(0, p.feed.findIndex((item) => item.id === f.id))
+    .filter((item) => item.turn && treeOfTurn(item) === tree).slice(-6)
+  return [
+    ...(first ? [LEAD_ROLE, PLAN_FORMAT] : []),
     'New message from the user:',
     `“${f.message}”`,
-    ...context,
-    '',
     `The plan is the folder ${dir}`,
-    'What is in it now (open any README.md for the whole node):',
-    ...outline(p),
-    '',
-    'Work through it in order:',
-    '1. Read the parts of the plan (and the code) the message touches. If it contradicts something the plan already says, do not change the plan: ask instead (see @ask below). If it is a question, answer it in your reply, reading the code if needed; change the plan only if the answer shows the plan is wrong or missing something.',
-    '2. Otherwise edit the plan folder so it says what the message adds or changes. Each node is a title and a list of short bullets (see the format). Something new goes in as a bullet on the node it belongs to, not as a new folder: a node with one bullet in it is noise. Make a new node folder only when the user asks for one, or when a node has grown to about 8 or more bullets and 3 or more of them clearly form one part: then move those bullets into the new child’s README.md. A question the plan leaves open is a "? " bullet. If a README still has an old summary paragraph or ## sections, rewrite it as bullets when you edit it. Rename, move or delete folders when the structure changes; delete a node only when the user clearly asked to drop it. Keep the plan to what the systems are or are being built to be: no tasks or wishes.',
-    '',
-    'Reply to the user in one to three sentences, then end with this line and nothing after it:',
-    '@node <the folder the message is mostly about, e.g. checkout, or . for the whole project>',
-    'When the message contradicts the plan, end with these instead (any edits you made to the plan are undone):',
-    '@node <folder>',
-    '@ask <the question, e.g. Checkout pays through Stripe. Replace it with PayPal?>',
-    '@option <one answer per line, e.g. Keep Stripe>',
-    '@option <Switch to PayPal>',
-    ...(first ? ['', PLAN_FORMAT] : []),
-  ]
-  return lines.join('\n')
+    `Active tree: ${tree}`,
+    `Tree title: ${name}`,
+    `Selected node: ${node}`,
+    ...(f.create ? [`Create a child of ${f.create.under ?? node} using the user's description.`] : []),
+    ...(previous?.turn?.review ? [
+      'Revise the original proposal against this fresh copy. Carry forward the entire request and all choices. Stage the resulting edits, including effects on related nodes.',
+      ...decisions,
+    ] : []),
+    ...(history.length ? ['Recent conversation in the active tree:', ...history.flatMap(item => {
+      const review = item.turn?.review
+      return [
+        `User: ${item.message}\nPlanner: ${item.text}`,
+        ...(item.turn?.conflict ? ['Question: ' + item.turn.conflict.question] : []),
+        ...(review ? [
+          'Proposal status: ' + (review.status === 'ready' ? 'awaiting user review' : review.status),
+          ...review.edits.map(e => e.kind + ' [' + e.node + '] ' + e.detail),
+          ...review.conflicts.map(c => c.question + ' — ' + (c.answer ?? 'Unresolved')),
+        ] : []),
+      ]
+    })] : []),
+    'Project trees and decisions:',
+    ...trees.map((t) => `- ${t.name} (${t.id})`),
+    ...p.areas.flatMap((a) => [`[${a.id}] ${a.name}: ${a.summary}`, ...(a.items ?? []).map((item) => `  - ${item.kind === 'open' ? '? ' : ''}${item.text}`)]),
+    ...p.areas.flatMap((a) => authoredRelationships(a, p.areas).map(edge => `[${a.id}] ${edge.reason} [${edge.target}]`)),
+    ...Array.from(systems.owned, ([id, defs]) => `[${id}] owns sections: ${defs.map(d => d.id + (d.shared ? ' (branch default)' : ' (local or explicitly linked)')).join(', ')}`),
+    ...p.areas.flatMap(a => [
+      ...(a.variations ?? []).map(v => `[${a.id}] ${v.mode} [${v.system}] ${v.text}`),
+      ...(systems.uses.get(a.id) ?? []).map(use => `[${a.id}] ${use.excluded ? 'excluded from' : use.changes.some(c => c.rule.mode === 'overrides') ? 'uses a replacement for' : use.definition.section ? 'participates in' : 'inherits'} [${use.definition.id}] from [${use.owner.id}]${use.changes.length ? ' with scoped decisions at ' + use.changes.map(c => c.source.id).join(', ') : ''}`),
+    ]),
+    'When proposing a change, read the owning node and follow relevant named relationships in either direction, including across branches. Trace through intermediate decisions where the effect continues. Explain which local rules would be affected and why, preserving their thresholds and exceptions unless the user changes them.',
+    'Read relevant plan node files across all trees, including their full text. Use only established decisions as constraints. Open questions are undecided.',
+    'Build within the active tree. Its root README.md uses the tree title. Place each new child inside its parent folder. Put shared rules on their owner and use-specific decisions on the relevant child. Answer questions without inventing decisions.',
+    prior?.turn?.conflict
+      ? `The user is resolving this conflict: “${prior.turn.conflict.question}”. The existing rule is in ${prior.turn.node ?? tree}. Their original proposal was “${prior.message}”. Apply the chosen resolution. Keeping the rule leaves it intact. Record a scoped exception where it applies and link it to the rule it qualifies if the owner is another node. A rule change updates the owning node even if it is in a sibling tree. Mention other decisions that may need review.`
+      : 'Identify every contradiction with established decisions. Name the exact existing rule and the requested change. Offer concrete alternatives for each, including a scoped exception when appropriate and changing the owning rule when warranted. Check effective defaults and exclusions.',
+    'First break the request into concrete decisions. Then explore the relevant README files, parent sections, participants and linked branches. The folder is an isolated draft. Stage the proposed additions and edits there, including a tentative version of contested changes. Never access a different folder. For a question alone, answer without editing.',
+    'Introduce the proposal in one sentence. Put the details in the change and conflict rows. End your reply with the following separate lines, without Markdown fences. Use @step <short work item> for each part of the request. Use @change {"node":"exact folder ID","detail":"specific proposed change"} for each edited node. The app reads the staged files for the actual changes. For EVERY unresolved decision use @conflict {"node":"existing rule folder ID","question":"requested behavior and conflicting rule","options":["specific choice","another choice"]}. Unresolved decisions belong here and never on a card. Include @review blocked if any conflict remains or @review ready after checking the tree. End with @node <main folder ID>.',
+  ].join('\n')
 }
 
 // ─── The reply ──────────────────────────────────────────────────────────────
@@ -194,12 +126,12 @@ export function parseReply(text: string): Reply {
     if (!m) continue
     const [, key, value] = m
     brief = key === 'brief'
-    if (key === 'node') out.node = value.trim().replace(/^\.\/(?=.)/, '').replace(/\/+$/, '') || ROOT
+    if (key === 'node') out.node = value.trim().replace(/^\.\/(?=.)/, '').replace(/\/?README\.md$/i, '').replace(/\/+$/, '') || ROOT
     else if (key === 'ask') out.ask = { question: value.trim(), options }
     else if (key === 'option' && value.trim()) options.push(value.trim())
   }
   if (out.ask && !out.ask.question) delete out.ask
-  if (out.ask && !out.ask.options.length) out.ask.options.push('Keep the plan as it is', 'Change it as I asked')
+  if (out.ask && !out.ask.options.length) out.ask.options.push('Keep the plan as it is', 'Make an exception for this case', 'Change the rule')
   return out
 }
 
@@ -207,20 +139,19 @@ export function parseReply(text: string): Reply {
  * Apply the lead's reply to the message in feed item `feedId`. `project` already has the folder as the
  * turn left it; `before` is the tree when the message went out, for the list of what changed.
  */
-export function applyReply(project: Project, feedId: string, text: string, before: Area[], now = Date.now()): Project {
+export function applyReply(project: Project, feedId: string, text: string, before: Area[]): Project {
   const p = structuredClone(project)
   const f = p.feed.find((x) => x.id === feedId)
   if (!f) return project
   delete f.pending
   const r = parseReply(text)
-  const node = r.node && p.areas.some((a) => a.id === r.node) ? r.node : nearest(p.areas, r.node ?? f.here)
+  const known = (id?: string) => (id && p.areas.some((a) => a.id === id) ? id : undefined)
+  const node = known(r.node) ?? known(f.here) ?? f.here ?? treeOfTurn(f)
   const turn: Turn = { node, reply: r.reply, changes: [] }
   if (r.unread) turn.unread = true
   if (r.ask) turn.conflict = r.ask
-  else turn.changes = planChanges(before, p.areas, p.vocab.sharedTitle)
-  if (turn.changes.length) p.brief.updated = now
+  else turn.changes = planChanges(before, p.areas)
   f.turn = turn
-  if (!turn.conflict) f.review = 'ready'
   f.text = turn.reply || (turn.conflict ? turn.conflict.question : turn.changes.length ? 'Updated the plan.' : 'Done.')
   f.area = turn.node
   return p

@@ -1,0 +1,154 @@
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const FAKE_MODELS = {
+  codex: [
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', isDefault: true },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
+    { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' },
+  ],
+  claude: [
+    { id: 'sonnet', name: 'Sonnet 5.5', isDefault: true },
+    { id: 'opus', name: 'Opus 5.5' },
+    { id: 'haiku', name: 'Haiku 5.5' },
+  ],
+  antigravity: [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', isDefault: true },
+    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+    { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+  ],
+}
+
+const labels = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Google Antigravity' }
+const providers = Object.entries(FAKE_MODELS).map(([id, modelOptions]) => ({
+  id, label: labels[id], command: id, installed: true, live: true,
+  defaultModel: modelOptions[0].id, models: modelOptions.map(model => model.id), modelOptions,
+}))
+
+function createFakeRunner() {
+  const RUN_MS = Number(process.env.CODEBOARD_AGENT_RUN_MS || 450)
+  const threads = new Map()
+  const writePlan = (dir, rel, text) => {
+    if (!dir) return
+    const at = path.join(dir, rel)
+    fs.mkdirSync(path.dirname(at), { recursive: true })
+    fs.writeFileSync(at, text)
+  }
+  const readPlan = (dir, rel) => {
+    const at = path.join(dir, rel)
+    return fs.existsSync(at) ? fs.readFileSync(at, 'utf8') : ''
+  }
+  const addBullets = (text, heading, items) => {
+    const lines = text.replace(/\r\n/g, '\n').split('\n')
+    const re = new RegExp(`^##\\s+${heading}\\s*$`, 'i')
+    const idx = lines.findIndex((l) => re.test(l.trim()))
+    if (idx < 0) return text.trimEnd() + `\n\n## ${heading}\n\n` + items.map((x) => `- ${x}`).join('\n') + '\n'
+    let end = idx + 1
+    while (end < lines.length && !/^##\s+/.test(lines[end])) end++
+    while (end > idx + 1 && !lines[end - 1].trim()) end--
+    lines.splice(end, 0, ...items.map((x) => `- ${x}`))
+    return lines.join('\n').replace(/\n*$/, '\n')
+  }
+  // Scripted test fixture. Live providers receive the same tree context through runCli.
+  const planTurn = (message) => {
+    const said = /New message from the user:\n“([\s\S]*?)”\n/.exec(message)?.[1] || ''
+    const dir = /The plan is the folder (.+)/.exec(message)?.[1]
+    const node = /^Selected node: (.+)$/m.exec(message)?.[1]
+    if (!dir || !node) return { reply: 'Missing node context.' }
+    const file = (id) => id === '.' ? 'README.md' : id + '/README.md'
+    const note = (id, text) => writePlan(dir, file(id), addBullets(readPlan(dir, file(id)), 'Notes', [text]))
+    const rule = /^\[([^\]]+)\] Healing:.*\n  - Healing only works on the living\.?$/m.exec(message)?.[1]
+    if (said === 'The healer revives the dead king' && rule) {
+      const options = ['Keep the king alive', 'Make the king an exception', 'Change the healing rule']
+      const chosen = options.find(o => message.includes('"resolution":"' + o + '"'))
+      if (!chosen) return {
+        apply: () => note(node, 'The healer revives the dead king.'),
+        reply: [
+          'The proposed quest would bring the king back to life.',
+          '@step Add the revival to the quest.',
+          '@step Check the healing rule in Story lore.',
+          '@change ' + JSON.stringify({ node, detail: 'Add the revival to the quest.' }),
+          '@conflict ' + JSON.stringify({ node: rule, question: 'The quest revives the dead king. Story lore limits healing to the living.', options }),
+          '@review blocked', '@node ' + node,
+        ].join('\n'),
+      }
+      return {
+        apply: () => {
+          if (chosen === options[1]) note(rule, 'Exception: the healer can revive the king.')
+          if (chosen === options[2]) writePlan(dir, file(rule), readPlan(dir, file(rule)).replace('only works on the living', 'can restore the living and the dead'))
+          note(node, chosen === options[0] ? 'The healer saves the living king.' : chosen === options[1] ? 'The healer revives the king as an exception.' : 'The healer revives the dead king.')
+        },
+        reply: 'The revised quest follows your resolution.\n@review ready\n@node ' + node,
+      }
+    }
+    if (message.includes('\nCreate a child of ')) {
+      const [title, ...body] = said.split(':')
+      const name = title.trim() || 'Idea'
+      const id = node + '/' + (name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'idea')
+      return {
+        apply: () => writePlan(dir, file(id), `# ${name}\n\n## Notes\n- ${body.join(':').trim() || name}\n`),
+        reply: `Add ${name} to this branch.\n@step Place ${name} under the selected parent.\n@review ready\n@node ${id}`,
+      }
+    }
+    return { apply: () => note(node, said), reply: `Add the requested note.\n@review ready\n@node ${node}` }
+  }
+
+  let lastConnection = null
+
+  const queueRun = (th, message, connection) => {
+    lastConnection = connection || null
+    const ordinal = ++th.runs
+    const runId = `run:thread:${th.id}:ordinal:${ordinal}`
+    th.latestRunId = runId
+    th.activeRunId = runId
+    th.status = 'running'
+    th.messages.push({ role: 'user', runId, text: message })
+    const planned = planTurn(message)
+    th.timer = setTimeout(() => {
+      if (planned.apply) planned.apply()
+      th.messages.push({ role: 'assistant', runId, text: planned.reply })
+      th.activeRunId = null
+      th.status = 'completed'
+    }, RUN_MS)
+    return { threadId: th.id, runId }
+  }
+
+  return {
+    async handle(op, args = {}) {
+      if (op === 'detect') return { ok: true, value: { mode: 'fake', providers: providers, lastConnection } }
+      if (op === 'start' || op === 'send') {
+        const id = op === 'send' ? String(args.thread) : 'th-' + crypto.randomUUID().slice(0, 8)
+        const th = threads.get(id) ?? { id, runs: Number(args.runs || 0), messages: [], status: 'running', activeRunId: null, latestRunId: null }
+        threads.set(id, th)
+        return { ok: true, value: queueRun(th, String(args.message || ''), args.connection) }
+      }
+      if (op === 'cancel') {
+        const th = threads.get(args.thread)
+        if (th) { clearTimeout(th.timer); th.activeRunId = null; th.status = 'interrupted' }
+        return { ok: true, value: true }
+      }
+      if (op === 'show') {
+        const th = threads.get(String(args.thread))
+        if (!th) return { ok: false, error: 'Unknown thread ' + args.thread }
+        return {
+          ok: true,
+          value: {
+            thread: {
+              threadId: th.id,
+              status: th.status,
+              latestRunId: th.latestRunId,
+              activeRunId: th.activeRunId,
+              runCount: th.runs,
+            },
+            messages: th.messages.slice(-(args.messages || 12)),
+          },
+        }
+      }
+      return { ok: false, error: 'Unknown operation ' + op }
+    },
+    close() { for (const thread of threads.values()) clearTimeout(thread.timer) },
+  }
+}
+
+module.exports = { createFakeRunner }

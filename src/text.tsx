@@ -21,7 +21,7 @@ async function filesCall(op: string, args: Record<string, unknown>) {
   if (!r.ok) throw new Error(r.error || 'Failed')
 }
 
-type Env = { root?: string; plan?: PlanContext; onError?: (msg: string) => void }
+type Env = { plan?: PlanContext; onError?: (msg: string) => void }
 const decode = (s: string) => s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[e as 'amp']!)
 
 function Link({ href, children, env }: { href: string; children: React.ReactNode; env: Env }) {
@@ -45,23 +45,21 @@ function Link({ href, children, env }: { href: string; children: React.ReactNode
       </a>
     )
   }
-  const repoFile = explicitRepo ? href.replace(/^(repo|file):/i, '') : !web && !/^[a-z]+:/i.test(href) ? href : undefined
-  if (!web && !repoFile) return <span className="plink">{children}</span>
+  const filePath = explicitRepo ? href.replace(/^(repo|file):/i, '') : !web && !/^[a-z]+:/i.test(href) ? href : undefined
+  if (!web && !filePath) return <span className="plink">{children}</span>
   const go = (e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
     const p = web
       ? filesCall('openLink', { url: href })
-      : repoFile && env.root
-        ? filesCall('reveal', { root: env.root, path: repoFile })
-        : repoFile && env.plan
-          ? filesCall('revealPlan', { project: env.plan.project, path: resolvePlanPath(env.plan.nodeDir, repoFile) ?? repoFile })
-          : Promise.reject(new Error('No folder connected'))
+      : filePath && env.plan
+        ? filesCall('revealPlan', { project: env.plan.project, path: resolvePlanPath(env.plan.nodeDir, filePath) ?? filePath })
+        : Promise.reject(new Error('No folder connected'))
     p.catch((err: Error) => env.onError?.(err.message))
   }
   return (
-    <a href={web ? href : '#'} className={'plink ' + (web ? 'web' : 'file')} onClick={go} title={web ? href : `Show ${repoFile} in Finder`}>
-      {repoFile && <FileText size={11} />}
+    <a href={web ? href : '#'} className={'plink ' + (web ? 'web' : 'file')} onClick={go} title={web ? href : `Show ${filePath} in Finder`}>
+      {filePath && <FileText size={11} />}
       {children}
       {web && <ExternalLink size={10} />}
     </a>
@@ -97,12 +95,12 @@ function inline(tokens: Token[] | undefined, env: Env): React.ReactNode {
   })
 }
 
-export function NodeText({ text, root, plan }: { text: string; root?: string; plan?: PlanContext }) {
+export function NodeText({ text, plan }: { text: string; plan?: PlanContext }) {
   const tokens = useMemo(() => Lexer.lexInline(text), [text])
   const [error, setError] = useState('')
   return (
     <span className="nodetext">
-      {inline(tokens, { root, plan, onError: setError })}
+      {inline(tokens, { plan, onError: setError })}
       {error && <small role="alert">{error}</small>}
     </span>
   )

@@ -1,0 +1,87 @@
+import type { Area } from './model.ts'
+import { planChanges, treeFromFiles } from './planfs.ts'
+import type { PlanFile } from './planfs.ts'
+import { treeOfNode } from './trees.ts'
+
+export type Decision = { node: string; question: string; options: string[]; answer?: string }
+export type NodeEdit = { path: string; text: string | null; removedText?: string; node: string; name: string; detail: string; kind: 'Add' | 'Change' | 'Remove' }
+export type Review = {
+  base: string
+  steps: string[]
+  edits: NodeEdit[]
+  conflicts: Decision[]
+  status: 'ready' | 'applied' | 'superseded' | 'stale' | 'discarded'
+}
+export const unresolved = (review: Review) => review.conflicts.filter(c => !c.answer?.trim()).length
+
+/** The draft folder supplies the edits. Model annotations only describe them. */
+export function readAnnotations(text: string) {
+  const steps: string[] = []
+  const details = new Map<string, string>()
+  const conflicts: Decision[] = []
+  let verdict: 'ready' | 'blocked' | undefined
+  const prose: string[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*@(step|change|conflict|review)\b\s*(.*)$/.exec(line)
+    if (!match) { prose.push(line); continue }
+    const [, tag] = match
+    const value = match[2].trim()
+    if (tag === 'review') {
+      if (verdict || (value !== 'ready' && value !== 'blocked')) throw new Error('Invalid review status.')
+      verdict = value
+      continue
+    }
+    if (tag === 'step') {
+      if (value) steps.push(value)
+      continue
+    }
+    const data = JSON.parse(value)
+    if (typeof data?.node !== 'string') throw new Error('A review row has no node.')
+    if (tag === 'change') {
+      if (typeof data.detail === 'string') details.set(data.node, data.detail)
+    } else {
+      if (typeof data.question !== 'string' || !data.question.trim() || !Array.isArray(data.options) || data.options.some((s: unknown) => typeof s !== 'string' || !s.trim())) throw new Error('Incomplete conflict.')
+      conflicts.push({ node: data.node, question: data.question, options: [...new Set<string>(data.options)] })
+    }
+  }
+  return { steps, conflicts, details, verdict, reply: prose.join('\n').trim() }
+}
+
+export function buildReview(base: string, before: PlanFile[], draft: PlanFile[], annotations: ReturnType<typeof readAnnotations>): Review {
+  const old = new Map(before.map(f => [f.path, f.text]))
+  const next = new Map(draft.map(f => [f.path, f.text]))
+  const prior = new Map(treeFromFiles(before).areas.map(a => [a.id, a]))
+  const areas = new Map(treeFromFiles(draft).areas.map(a => [a.id, a]))
+  if (annotations.conflicts.some(c => !prior.has(c.node))) throw new Error('A conflict refers to an unknown rule.')
+  const roots = new Set([...prior.keys()].map(treeOfNode))
+  const edits: NodeEdit[] = []
+  for (const path of new Set([...next.keys(), ...old.keys()])) {
+    if (next.get(path) === old.get(path)) continue
+    const node = path.replace(/\/?README\.md$/i, '') || '.'
+    const kind = !old.has(path) ? 'Add' : !next.has(path) ? 'Remove' : 'Change'
+    if ((roots.size && !roots.has(treeOfNode(node))) || (kind === 'Remove' && roots.has(node))) throw new Error('Draft changes must stay inside existing trees.')
+    const area = areas.get(node)
+    const previous = prior.get(node)
+    const existingQuestions = new Set(previous?.items?.filter(i => i.kind === 'open').map(i => i.text))
+    if (area?.items?.some(i => i.kind === 'open' && !existingQuestions.has(i.text))) throw new Error('New questions belong in the conversation.')
+    const name = area?.name ?? previous!.name
+    const fallback = kind === 'Change' && previous && area ? planChanges([previous], [area]).join(' · ') : ''
+    const detail = annotations.details.get(node) || fallback || area?.summary || area?.items?.find(i => i.kind === 'note')?.text || ''
+    edits.push({ path, node, name, kind, text: next.get(path) ?? null, ...(kind === 'Remove' ? { removedText: old.get(path) } : {}), detail })
+  }
+  if (annotations.verdict === 'blocked' && !annotations.conflicts.length) throw new Error('The planner flagged a conflict without identifying its rule.')
+  if (edits.length && !annotations.conflicts.length && annotations.verdict !== 'ready') throw new Error('The planner did not complete its conflict check.')
+  return { base, steps: annotations.steps, edits, conflicts: annotations.conflicts, status: 'ready' }
+}
+
+/** Overlay only while inspecting a review. Include removed nodes so their rows have a destination. */
+export function previewAreas(saved: Area[], review: Review): Area[] {
+  const draft = review.edits.flatMap(edit => {
+    const text = edit.text ?? edit.removedText
+    return text === undefined ? [] : [{ path: edit.path, text }]
+  })
+  const edited = new Set(review.edits.filter(e => e.text !== null || e.removedText !== undefined).map(e => e.node))
+  const unchanged = saved.filter(a => !edited.has(a.id))
+  const refs = unchanged.map(a => ({ path: a.id === '.' ? 'README.md' : a.id + '/README.md', text: '# ' + a.name }))
+  return [...unchanged, ...treeFromFiles([...refs, ...draft]).areas.filter(a => edited.has(a.id))]
+}
