@@ -10,6 +10,8 @@ import { Runner, beginPlanner, bridge, onPlanChanged } from './live'
 import type { ProviderStatus } from './live'
 import { loadPlan } from './lead'
 import { addTree, ancestorsOf, treeOfNode, treeOfTurn, treesOf, treesOfTurn } from './trees'
+import { systemsOf } from './systems'
+import { cardOf, ruleView } from './links'
 import type { Review } from './review'
 import { previewAreas, unresolved } from './review'
 import { reviewBusy } from './routing'
@@ -194,6 +196,7 @@ function App() {
   const draftKey = JSON.stringify([p.id, creation])
   const draft = drafts[draftKey] ?? ''
   const setDraft = (text: string) => setDrafts(old => ({ ...old, [draftKey]: text }))
+  const shows = (id: string, visible = areas) => !p.filters?.length || ruleView(visible, systemsOf(visible).uses, p.filters).visible.has(cardOf(visible, id))
   const focus = (id: string, addChild = false, revealNode = false, visibleAreas = areas) => {
     const tree = treeOfNode(id)
     setCreation(addChild ? { under: id } : undefined)
@@ -205,10 +208,9 @@ function App() {
         if (parent === id) return !addChild
         return !ancestors.includes(parent)
       })
-      const systemFilters = { ...project.systemFilters }
-      if (revealNode || addChild) for (const parent of ancestors) delete systemFilters[parent]
-      if (addChild) delete systemFilters[id]
-      return { ...project, activeTree: tree, collapsed, systemFilters }
+      // Going to a node the filter hides, or adding one, shows everything again.
+      const keep = !addChild && (!revealNode || shows(id, visibleAreas))
+      return { ...project, activeTree: tree, collapsed, filters: keep ? project.filters : undefined }
     })
   }
 
@@ -319,7 +321,7 @@ function App() {
               const waiting = conflictsOf(project).some((f) => treesOfTurn(f).has(t.id))
               return <button key={t.id} aria-label={t.name} aria-description={waiting ? 'Decision needed' : undefined} className={'project tree-link' + (current ? ' chosen' : '')} aria-current={current ? 'page' : undefined}
                 onClick={() => {
-                  setWs((old) => ({ ...old, active: project.id, projects: old.projects.map((x) => x.id === project.id ? { ...x, activeTree: t.id } : x) }))
+                  setWs((old) => ({ ...old, active: project.id, projects: old.projects.map((x) => x.id === project.id ? { ...x, activeTree: t.id, filters: x.id === p.id && shows(t.id) ? x.filters : undefined } : x) }))
                   setHereMap(old => ({ ...old, [project.id]: t.id }))
                   setReveal(n => n + 1)
                   if (project.id !== p.id) resetChatView()
@@ -391,14 +393,17 @@ function App() {
                 </div>
               </TreeChat>}
               onNavigate={id => focus(id, false, true)}
-              onFilter={(id, filters, target) => {
-                focus(target)
-                update(project => ({ ...project, collapsed: project.collapsed?.filter(n => n !== id),
-                  systemFilters: { ...project.systemFilters, [id]: filters } }))
+              onFilter={(filters, target) => {
+                setCreation(undefined)
+                setHereMap(old => ({ ...old, [p.id]: target ?? '' }))
+                update(project => {
+                  const { visible } = ruleView(areas, systemsOf(areas).uses, filters)
+                  return { ...project, filters, collapsed: filters.length ? project.collapsed?.filter(n => !visible.has(n)) : project.collapsed }
+                })
               }}
               onFold={(id) => {
                 if (here && !p.collapsed?.includes(id) && ancestorsOf(p.areas, here).includes(id)) focus(id)
-                update((x) => ({ ...x, systemFilters: { ...x.systemFilters, [id]: [] }, collapsed: x.collapsed?.includes(id) ? x.collapsed.filter((n) => n !== id) : [...(x.collapsed ?? []), id] }))
+                update((x) => ({ ...x, collapsed: x.collapsed?.includes(id) ? x.collapsed.filter((n) => n !== id) : [...(x.collapsed ?? []), id] }))
               }} />
           </div> : <section className="blank-project">
           <GitBranch size={28} /><h1>{p.name}</h1>
@@ -414,7 +419,7 @@ function App() {
           const owner = ws.projects.find(x => x.id === creating)
           if (!owner) return
           const added = addTree(owner, name)
-          setWs((old) => ({ ...old, active: creating, projects: old.projects.map((x) => x.id === creating ? { ...x, trees: added.trees, activeTree: added.activeTree } : x) }))
+          setWs((old) => ({ ...old, active: creating, projects: old.projects.map((x) => x.id === creating ? { ...x, trees: added.trees, activeTree: added.activeTree, filters: undefined } : x) }))
           setHereMap(old => ({ ...old, [creating]: added.activeTree! }))
           setReveal(n => n + 1)
           resetChatView()

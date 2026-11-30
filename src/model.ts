@@ -133,7 +133,8 @@ export type Project = {
   /** Left to right on the canvas. New trees join at the end. */
   treeOrder?: string[]
   collapsed?: string[]
-  systemFilters?: Record<string, string[]>
+  /** Sections filtering the canvas. */
+  filters?: string[]
 }
 
 export type Workspace = {

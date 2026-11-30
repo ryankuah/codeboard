@@ -15,7 +15,8 @@ import {
 import type { Bridge, Show } from './live.ts'
 import { turnPrompt } from './lead.ts'
 import { memoryPlan, treeFromFiles } from './planfs.ts'
-import { linksOf, shownAt } from './links.ts'
+import { linksOf, ruleView, shownAt } from './links.ts'
+import { systemsOf } from './systems.ts'
 import { buildReview, dependencyPaths, readAnnotations } from './review.ts'
 import type { PlanFile } from './planfs.ts'
 
@@ -376,6 +377,23 @@ test('selecting a node finds its connections in every tree, and folded ends fall
   assert.deepEqual(text('trees/game/people/borrowing'), ['trees/game/people/borrowing sets limits using trees/game/people/hearts', shows])
   assert.deepEqual(text('trees/game/time'), [])
   assert.equal(shownAt(areas, new Set(['trees/game', 'trees/ui']), 'trees/game/people/borrowing'), 'trees/game')
+})
+
+test('a section filters every tree to its owner, the nodes it applies to and the nodes linked to it', () => {
+  const extra = [['trees/game/people/pets', '# Pets\n\n## Excludes [[trees/game/people/borrowing]]\n\nNo.'],
+    ['trees/game/people/friends', '# Friends'],
+    ['trees/game/time/energy', '---\nsection: true\n---\n# Energy\n\n## Relationships\n### applies to\n- [[trees/game/people/friends]]\n- [[trees/ui/menu/calm]]'],
+    ['trees/ui/menu/calm', '---\nsection: true\n---\n# Calm mode'], ['trees/sound', '# Sound'],
+  ].map(([id, text]) => ({ path: id + '/README.md', text }))
+  const { areas } = treeFromFiles([...LIFE, ...extra])
+  const uses = systemsOf(areas).uses
+  const borrowing = ruleView(areas, uses, ['trees/game/people/borrowing'])
+  assert.deepEqual([...borrowing.visible].sort(), ['trees/game', 'trees/game/people', 'trees/game/people/friends', 'trees/game/people/parents', 'trees/ui', 'trees/ui/menu'])
+  assert.deepEqual([...borrowing.linked], [['trees/ui/menu', ['shows Borrowing']]])
+  const energy = ruleView(areas, uses, ['trees/game/time/energy'])
+  assert.deepEqual([...energy.nodes].sort(), ['trees/game/people/friends', 'trees/game/time', 'trees/ui/menu'], 'a rule applied to a section shows its card')
+  assert.deepEqual(energy.linked.get('trees/ui/menu'), ['Energy applies to Calm mode'])
+  assert.ok(ruleView(areas, uses, ['trees/game/people/borrowing', 'trees/game/time/energy']).visible.has('trees/game/time'))
 })
 
 test('a proposal goes stale only when something it edits or depends on changed', async () => {

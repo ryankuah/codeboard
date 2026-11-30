@@ -57,20 +57,3 @@ export function systemsOf(areas: Area[]) {
   }
   return { owned, uses }
 }
-
-/** Keep the path to an applicable descendant even when an intermediate node opted out. */
-export function projectSystems(owner: string, selected: string[], branches: Map<string, Area[]>, uses: Map<string, SystemUse[]>) {
-  const visible = new Set<string>()
-  function visit(parent: string) {
-    for (const child of branches.get(parent) ?? []) {
-      if (child.shared || child.section) continue
-      visit(child.id)
-      if (visible.has(child.id) || uses.get(child.id)?.some(use => !use.excluded && selected.includes(use.definition.id))) {
-        visible.add(child.id)
-        visible.add(parent)
-      }
-    }
-  }
-  visit(owner)
-  return { selected, visible }
-}

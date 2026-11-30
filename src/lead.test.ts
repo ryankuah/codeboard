@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { ask, conflictsOf, newProject } from './model.ts'
 import { applyReply, loadPlan, parseReply, turnPrompt } from './lead.ts'
 import { addTree, branchesOf, treeOfTurn, treesOf } from './trees.ts'
-import { projectSystems, systemsOf } from './systems.ts'
+import { systemsOf } from './systems.ts'
+import { ruleView } from './links.ts'
 import { planChanges } from './planfs.ts'
 
 const blank = () => newProject('Game')
@@ -110,7 +111,8 @@ test('shared defaults flow to new descendants, retain local provenance and stop 
   for (const id of ['/loose', '/loose/note']) assert.equal(use(id).definition.id, loan)
   assert.ok(use('/pets/cat').excluded)
   assert.equal(use('/pets/talking').excluded, false)
-  const borrowingView = projectSystems(tree, [loan], branchesOf(p.areas, tree), uses)
+  const borrowingView = ruleView(p.areas, uses, [loan])
+  assert.ok(!borrowingView.visible.has('trees/other'), 'a tree the rule never reaches is hidden')
   assert.ok(borrowingView.visible.has(tree + '/pets/talking'))
   assert.ok(borrowingView.visible.has(tree + '/pets'))
   assert.ok(!borrowingView.visible.has(tree + '/pets/cat'))
