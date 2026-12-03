@@ -7,16 +7,12 @@ import {
   beginPlanner,
   jobsFor,
   leadShown,
-  leadStarted,
   planReady,
   runState,
-  turnSent,
 } from './live.ts'
 import type { Bridge, Show } from './live.ts'
 import { turnPrompt } from './lead.ts'
-import { memoryPlan, treeFromFiles } from './planfs.ts'
-import { linksOf, ruleView, shownAt } from './links.ts'
-import { systemsOf } from './systems.ts'
+import { memoryPlan, readNodes } from './planfs.ts'
 import { buildReview, dependencyPaths, readAnnotations } from './review.ts'
 import type { PlanFile } from './planfs.ts'
 
@@ -35,7 +31,7 @@ const show = (status: string, latest: number, active: number | null, replies: [n
 })
 
 const MAP_FILES: PlanFile[] = [
-  { path: 'README.md', text: '# Shop\n\nA shop.\n\n## Connections\n- [[Checkout]]\n' },
+  { path: 'shop/README.md', text: '# Shop\n\nA shop.\n\n## Pages\n- [[Checkout]]\n' },
   { path: 'checkout/README.md', text: '# Checkout\n\nCart to payment.\n\n## Notes\n- Pays through [[Payments]]\n' },
   { path: 'cart/README.md', text: '# Cart\n\nItems.\n' },
   { path: 'payments/README.md', text: '# Payments\n\nStripe.\n' },
@@ -43,17 +39,15 @@ const MAP_FILES: PlanFile[] = [
 
 function ready(): { p: Project; files: PlanFile[] } {
   const files = structuredClone(MAP_FILES)
-  let p = planReady(beginPlanner('Shop', T), DIR, files, T)
-  p = leadStarted(p, { threadId: 'th' }, T)
-  return { p, files }
+  return { p: planReady(beginPlanner('Shop', T), DIR, files, T), files }
 }
 
-function viaLead(p: Project, text: string, reply: string, run: number, before: PlanFile[], after: PlanFile[]) {
+/** A message whose planner run (on thread `th`) has started from a snapshot of `files`. */
+function running(p: Project, text: string) {
   const sent = ask(p, text, {}, T + 6000)
   const f = sent.p.feed.find((x) => x.id === sent.id)!
   assert.match(turnPrompt(sent.p, f, DIR, false), /New message from the user/)
-  const q = turnSent(sent.p, sent.id, run)
-  return leadShown(q, show('completed', run, null, [[run, reply]]), T + 9000, [{ id: sent.id, before, after }])
+  return { id: sent.id, p: { ...sent.p, feed: sent.p.feed.map(x => x.id === sent.id ? { ...x, worker: 'th', leadRun: 1, snap: 'base' } : x) } }
 }
 
 test('a reply belongs to the run that asked for it', () => {
@@ -64,15 +58,20 @@ test('a reply belongs to the run that asked for it', () => {
   assert.equal(runState(show('failed', 1, null), 1).state, 'failed')
 })
 
-test('the lead reply lands on the message: folder edits become changes', () => {
+test('the planner reply lands on the message: draft edits become a proposal to review', () => {
   const { p: start, files } = ready()
-  const after = [...files, { path: 'gift-cards/README.md', text: '# Gift cards\n\nRedeem at checkout.\n\n## Connections\n- [[Checkout]]\n' }]
-  const p = viaLead(start, 'Add gift cards', 'Added Gift cards to Checkout.\n@node checkout', 2, files, after)
-  const f = p.feed.find((x) => x.message === 'Add gift cards')!
+  const draft = [...files, { path: 'gift-cards/README.md', text: '# Gift cards\n\nRedeem at checkout.\n\n## Pages\n- [[Checkout]] — redeemed here\n' }]
+  const { id, p: sent } = running(start, 'Add gift cards')
+  const p = leadShown(sent, show('completed', 1, null, [[1, 'Added Gift cards to Checkout.\n@review ready\n@node checkout']]), [{ id, before: files, draft }])
+  const f = p.feed.find((x) => x.id === id)!
   assert.equal(f.pending, undefined)
   assert.equal(f.text, 'Added Gift cards to Checkout.')
-  assert.deepEqual(f.turn!.changes, ['Added Gift cards', 'Connected Gift cards and Checkout'])
+  assert.equal(f.turn?.node, 'checkout')
+  assert.deepEqual(f.turn?.review?.edits.map(e => [e.kind, e.name, e.detail]), [['Add', 'Gift cards', 'Redeem at checkout.']])
+  assert.deepEqual(p.areas.map(a => a.id).sort(), ['cart', 'checkout', 'payments', 'shop'], 'nothing is saved until the proposal is applied')
   assert.deepEqual(jobsFor(p, CONN, T + 10_000), [])
+  const failed = leadShown(sent, show('failed', 1, null), [{ id }]).feed.find(x => x.id === id)!
+  assert.match(failed.text, /interrupted/)
 })
 
 const unusedOperation = async (): Promise<never> => {
@@ -116,7 +115,7 @@ test('the runner passes the globally active connection on every start and send, 
   assert.equal(p.feed.find((f) => f.message === 'Plan a shop')?.leadRun, 1)
   const firstId = p.feed.at(-1)!.id
   for (const f of MAP_FILES) plan.files('draft:' + p.id + '/' + firstId).set(f.path, f.text)
-  showReply = show('completed', 1, null, [[1, 'Plan the shop.\n@review ready\n@node .']])
+  showReply = show('completed', 1, null, [[1, 'Plan the shop.\n@review ready\n@node shop']])
   p = (await jobsFor(p, CONN, T + 5000)[0].run(fake))(p)
   assert.equal(p.areas.length, 0)
   const proposal = p.feed.at(-1)!.turn!.review!
@@ -128,7 +127,7 @@ test('the runner passes the globally active connection on every start and send, 
   p = (await jobsFor(p, claudeOpus, T + 6000)[0].run(fake))(p)
   assert.deepEqual(seenConnections[1], claudeOpus)
   plan.files('draft:' + p.id + '/' + p.feed.at(-1)!.id).set('payments/README.md', '# PayPal\n')
-  showReply = show('completed', 1, null, [[1, 'Payments uses Stripe.\n@node payments\n@ask Replace Stripe with PayPal?\n@option Keep Stripe\n@option Switch']])
+  showReply = show('completed', 1, null, [[1, 'Payments uses Stripe.\n@conflict {"node":"payments","question":"Replace Stripe with PayPal?","options":["Keep Stripe","Switch"]}\n@review blocked\n@node payments']])
   p = (await jobsFor(p, claudeOpus, T + 10000)[0].run(fake))(p)
   assert.equal(p.areas.find(a => a.id === 'payments')!.name, 'Payments')
   const blocked = p.feed.find(f => f.message === 'Replace Stripe')!
@@ -330,10 +329,9 @@ test('concurrent messages steer, queue and finish independent proposals in isola
 
 test('only a read-only answer is routed to chat', () => {
   const { p, files } = ready()
-  const sent = ask(p, 'Tell me how payments work')
-  const running = turnSent(sent.p, sent.id, 1, 'base', true)
+  const sent = running(p, 'Tell me how payments work')
   function finish(reply: string, draft = files) {
-    const out = leadShown(running, show('completed', 1, null, [[1, reply]]), T, [{ id: sent.id, before: files, draft, after: files }])
+    const out = leadShown(sent.p, show('completed', 1, null, [[1, reply]]), [{ id: sent.id, before: files, draft }])
     return out.feed.find(f => f.id === sent.id)!
   }
   assert.equal(finish('Payments use Stripe.\n@answer').turn?.kind, 'answer')
@@ -346,7 +344,7 @@ test('only a read-only answer is routed to chat', () => {
   assert.equal(blocked.turn?.kind, 'work')
 })
 
-test('only user-added connections survive loading and offline trees still initialize', () => {
+test('only user-added connections survive loading and offline plans still initialize', () => {
   const manual = { ...CONN, command: '/my/codex' }
   assert.deepEqual(savedConnections(), [])
   assert.deepEqual(savedConnections([{ ...CONN, id: 'codex-default' }, manual]), [manual])
@@ -358,43 +356,14 @@ test('only user-added connections survive loading and offline trees still initia
 })
 
 const LIFE: PlanFile[] = [
-  ['trees/game', '# Game'],
-  ['trees/game/people', '# People'],
-  ['trees/game/people/hearts', '---\nshared: true\n---\n# Hearts'],
-  ['trees/game/people/borrowing', '---\nshared: true\n---\n# Borrowing\n\n## Relationships\n### sets limits using\n- [[trees/game/people/hearts]]'],
-  ['trees/game/people/parents', '# Parents\n\n## Adds to [[trees/game/people/hearts]]\n\nAt least 7.'],
-  ['trees/game/time', '# Time'],
-  ['trees/ui', '# UI'],
-  ['trees/ui/menu', '# People menu\n\n## Relationships\n### shows\n- [[trees/game/people/borrowing]]'],
+  ['life', '# Life\n\n## Game systems\n- [[Hearts]]\n- [[Borrowing]]'],
+  ['game-systems', '# Game systems'],
+  ['hearts', '# Hearts'],
+  ['borrowing', '# Borrowing\n\n## Limits\n- [[Hearts]] — the lender sets the limit'],
+  ['parents', '# Parents\n\n## Limits\n- [[Hearts]] — at least 7'],
+  ['time', '# Time'],
+  ['menu', '# People menu\n\n## Screens\n- [[Borrowing]]'],
 ].map(([id, text]) => ({ path: id + '/README.md', text }))
-
-test('selecting a node finds its connections in every tree, and folded ends fall back to a drawn ancestor', () => {
-  const { areas } = treeFromFiles(LIFE)
-  const text = (id: string) => linksOf(areas, id).map(l => [l.source, l.reason, l.target].join(' '))
-  const shows = 'trees/ui/menu shows trees/game/people/borrowing'
-  assert.deepEqual(text('trees/ui/menu'), [shows])
-  assert.deepEqual(text('trees/game/people'), [shows], 'a card includes its sections, without redrawing its own branch')
-  assert.deepEqual(text('trees/game/people/borrowing'), ['trees/game/people/borrowing sets limits using trees/game/people/hearts', shows])
-  assert.deepEqual(text('trees/game/time'), [])
-  assert.equal(shownAt(areas, new Set(['trees/game', 'trees/ui']), 'trees/game/people/borrowing'), 'trees/game')
-})
-
-test('a section filters every tree to its owner, the nodes it applies to and the nodes linked to it', () => {
-  const extra = [['trees/game/people/pets', '# Pets\n\n## Excludes [[trees/game/people/borrowing]]\n\nNo.'],
-    ['trees/game/people/friends', '# Friends'],
-    ['trees/game/time/energy', '---\nsection: true\n---\n# Energy\n\n## Relationships\n### applies to\n- [[trees/game/people/friends]]\n- [[trees/ui/menu/calm]]'],
-    ['trees/ui/menu/calm', '---\nsection: true\n---\n# Calm mode'], ['trees/sound', '# Sound'],
-  ].map(([id, text]) => ({ path: id + '/README.md', text }))
-  const { areas } = treeFromFiles([...LIFE, ...extra])
-  const uses = systemsOf(areas).uses
-  const borrowing = ruleView(areas, uses, ['trees/game/people/borrowing'])
-  assert.deepEqual([...borrowing.visible].sort(), ['trees/game', 'trees/game/people', 'trees/game/people/friends', 'trees/game/people/parents', 'trees/ui', 'trees/ui/menu'])
-  assert.deepEqual([...borrowing.linked], [['trees/ui/menu', ['shows Borrowing']]])
-  const energy = ruleView(areas, uses, ['trees/game/time/energy'])
-  assert.deepEqual([...energy.nodes].sort(), ['trees/game/people/friends', 'trees/game/time', 'trees/ui/menu'], 'a rule applied to a section shows its card')
-  assert.deepEqual(energy.linked.get('trees/ui/menu'), ['Energy applies to Calm mode'])
-  assert.ok(ruleView(areas, uses, ['trees/game/people/borrowing', 'trees/game/time/energy']).visible.has('trees/game/time'))
-})
 
 test('a proposal goes stale only when something it edits or depends on changed', async () => {
   const propose = (path: string, text: string) => {
@@ -411,16 +380,16 @@ test('a proposal goes stale only when something it edits or depends on changed',
     assert.equal(plan.files('p').get(changed.path), changed.text, 'the other edit is kept')
     return result
   }
-  const parents = propose('trees/game/people/parents/README.md', '# Parents\n\n## Adds to [[trees/game/people/hearts]]\n\nAt least 6.')
+  const parents = propose('parents/README.md', '# Parents\n\n## Limits\n- [[Hearts]] — at least 6')
   const at = (id: string, text: string) => ({ path: id + '/README.md', text })
-  assert.equal(await outcome(at('trees/ui/menu', '# Contacts'), parents), 'applied')
-  assert.equal(await outcome(at('trees/game/time', '# Clock'), parents), 'applied')
-  assert.equal(await outcome(at('trees/game/people/hearts', '---\nshared: true\n---\n# Hearts\n\nCapped at 5.'), parents), 'stale')
-  assert.equal(await outcome(at('trees/game/people/parents', '# Guardians'), parents), 'stale')
-  assert.equal(await outcome(at('trees/game/people/gifts', '---\nshared: true\n---\n# Gifts'), parents), 'stale', 'a new rule on an ancestor reaches it')
-  const screen = propose('trees/ui/loan/README.md', '# Loan screen\n\n## Relationships\n### shows\n- [[trees/game/people/borrowing]]')
-  assert.equal(await outcome(at('trees/game/people/borrowing', '---\nshared: true\n---\n# Lending'), screen), 'stale', 'a link added by the proposal counts')
-  assert.equal(await outcome(at('trees/game/people/parents', '# Guardians'), screen), 'applied')
-  assert.equal(propose('trees/sound/README.md', '# Sound').edits[0].kind, 'Add')
-  assert.throws(() => propose('loose/README.md', '# Loose'), /inside a tree/)
+  assert.equal(await outcome(at('menu', '# Contacts'), parents), 'applied')
+  assert.equal(await outcome(at('time', '# Clock'), parents), 'applied')
+  assert.equal(await outcome(at('hearts', '# Hearts\n\nCapped at 5.'), parents), 'stale', 'a node it links to changed')
+  assert.equal(await outcome(at('parents', '# Guardians'), parents), 'stale')
+  assert.equal(await outcome(at('limits', '# Limits\n\nHow much can be borrowed.'), parents), 'stale', 'a new category node for its relationship counts')
+  const screen = propose('loan/README.md', '# Loan screen\n\n## Screens\n- [[Borrowing]]')
+  assert.equal(await outcome(at('borrowing', '# Lending'), screen), 'stale', 'a link added by the proposal counts')
+  assert.equal(await outcome(at('parents', '# Guardians'), screen), 'applied')
+  assert.equal(propose('sound/README.md', '# Sound').edits[0].kind, 'Add')
+  assert.throws(() => propose('README.md', '# Loose'), /its own folder/)
 })

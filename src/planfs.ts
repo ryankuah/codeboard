@@ -1,30 +1,78 @@
-// Markdown node files in the app-owned plan folder. Folder nesting defines parentage.
-import type { Area, Item, LinkGroup, SystemVariation } from './model.ts'
+// Markdown node files in the app-owned plan folder. Each node is a folder; its ## sections are its relationships.
+import { Lexer, walkTokens } from 'marked'
+import type { Area, Item, Link, Relation } from './model.ts'
 
+/** A README with its text, or an image or HTML visual beside one with its content id. */
 export type PlanFile = { path: string; text: string }
 export const ROOT = '.'
 
 export const PLAN_FORMAT = [
-  'Each tree has a named root folder. Its README.md describes the root. A child lives in a subfolder of its parent and has its own README.md. Use short kebab-case folder names. Never move or rename a tree root folder. Start a new tree, as trees/<name>/README.md, only when the user asks for one. All trees share one canvas and every node has exactly one home. When a node in one tree concerns a node in another, such as a screen that shows a game rule, link to it under ## Relationships. Never copy the other decision.',
-  'Write a # title, a short description, and a ## Notes list. Keep each decision on its owning node. Keep unresolved questions in the planner conversation.',
-  'For an agreed shared default, choose the lowest parent where it applies. Give the system one child folder there with YAML frontmatter shared: true. Its README holds the common rules. All sections are flat and always visible on their owner card. Write component details directly into the section description or Notes. Never create subsections. Keep the section folder ID stable for links and edits. Ordinary children, including future children, inherit it through their branch. Shared definitions start a separate scope.',
-  'For a local rule or one shared by specific participants, use section: true instead of shared: true. Its owner is its parent folder. Under ## Relationships use ### applies to and exact target ID bullets for each confirmed participant. This targets only the named nodes, including across branches. A section with no targets describes the owner alone. Preserve the difference between a confirmed participant and a hypothetical one.',
-  'Store only differences on participating children. A Markdown heading "## Adds to [[exact/system/folder]]" introduces local details. "## Overrides [[exact/system/folder]]" gives a replacement for the inherited rule at this branch. "## Excludes [[exact/system/folder]]" opts the branch out, with the reason below. Use at most one such heading per system per node. A descendant can explicitly re-enable an excluded system with Overrides. With no variation, the default applies. Never copy inherited text or add manual inheritance links.',
-  'A repeated local decision suggests a shared default. Unless the user has already approved that scope, flag a conflict in the proposal and ask whether it should apply to all current and future children of the proposed owner or stay local. After approval move the common rule once, preserving local differences, opt-outs and links to the decision.',
-  'Record each relationship once, in the source node README under ## Relationships. Use a ### heading with a specific verb phrase read from source to target (for example, "schedules" or "sets the lending limit for"), then one bullet per target using its exact project-relative folder ID: - [[trees/people/borrowing]]. Follow the link in either direction when checking a proposal. Skip links that only repeat folder containment. Update links when the user changes how nodes interact.',
-  'Create a node only when the user describes a distinct concept with its own details. A single fact can stay a note. Leave unspecified parts blank.',
+  'The plan is a set of nodes joined by named relationships. Each node is a folder directly inside the plan folder with its own README.md. Use a short kebab-case folder name and never rename or move a folder. Give every node a unique title. Folders are never nested.',
+  'A node README has a # title, a short description, optional ## Notes bullets, then one ## section per relationship.',
+  'Every ## heading other than Notes is a relationship. Its heading is the name of the category the linked nodes are to this node, such as Phases of life, Game systems, Story arcs or Inventory. Never use a verb or a vague phrase such as "relates to", "gives to", "uses", "links" or "references". Each category is itself a node: if no node has that exact title, create one with a short description of the category. Reuse an existing category instead of a near synonym.',
+  'Under a relationship heading write one short line saying what the category means for this node, then one bullet per linked node using its exact title: - [[Title]]. Add " — note" after the link only when the link needs to say how the two connect, for example - [[Blankie]] — added to your items. Bullets are shown in the order written.',
+  'Any node can be linked from any number of nodes, under any category. Write each link once, on the node it starts from, and never write the reverse link. The app shows a category node together with every node that uses it as a relationship.',
+  'Nothing is inherited. When a node uses something, link it. Do not repeat another node\'s decisions; link to the node that owns them.',
+  'Create a node only when the user describes a distinct concept with its own details. A single fact can stay a note or a link note. Leave unspecified parts blank. Link every new node from at least one existing node unless it starts a new top-level idea.',
+  'A node can show images and HTML visuals. Put the file in the node\'s folder and embed it on its own line under the description as ![Short title](file.png) or ![Short title](file.html). Do not put it under a ## section. Images are png, jpg, gif, webp, avif or svg, up to 10 MB. Keep existing embeds unless the user changes them, and remove the file when you remove its last embed. A file nothing embeds is ignored.',
+  'Make an HTML visual when the user asks for one, or when a decision is easier to see than to read, such as a chart, flow, timeline, layout or screen mockup. The decision itself still goes in the description or Notes. A visual is one self-contained .html file up to 512 KB with inline <style> and <script>. It has no network, storage or access to other files, so use inline SVG or data: URLs, never a CDN, remote font or relative path. It shows in a frame about 490px wide and can be opened larger, so use fluid widths. Give charts a fixed pixel height and let content set the page height. Never use vh units or height: 100% on html or body. The frame already supplies the dark card behind it, so leave html, body and the outer element without a background, border, title or outer padding. Use these CSS variables instead of fixed colors: --background, --foreground, --card, --muted, --muted-foreground, --border, --primary, --primary-foreground, --accent, --accent-foreground, --destructive, --warning, --success, --info, --code-background, --chart-1 to --chart-6, --radius, --font-sans, --font-mono.',
 ].join('\n')
-
-// ─── Frontmatter (older files may still have it; it is skipped) ─────────────
-
-export function splitFrontmatter(text: string): { fm: string; body: string } {
-  const norm = text.replace(/\r\n/g, '\n')
-  const f = /^---\n([\s\S]*?)\n---\n?/.exec(norm)
-  return f ? { fm: f[1], body: norm.slice(f[0].length) } : { fm: '', body: norm }
-}
 
 /** Path of a node's README.md inside the plan folder. */
 export const readmeOf = (dir: string) => (dir === ROOT ? 'README.md' : dir + '/README.md')
+
+// ─── Images and HTML visuals ────────────────────────────────────────────────
+
+export const isAsset = (path: string) => /\.(png|jpe?g|gif|webp|avif|svg|html)$/i.test(path)
+const isReadme = (path: string) => /(^|\/)README\.md$/i.test(path)
+/** An embed alone on its line. */
+const EMBED_LINE = /^!\[[^\]\n]*\]\([^)\n]+\)\s*$/
+
+/** The plan path of an embedded file, or undefined if it is not in the plan. */
+export function resolveAsset(href: string, fromDir: string, assets: Record<string, string>): string | undefined {
+  let decoded = href
+  try { decoded = decodeURI(href) } catch { /* Use it as written. */ }
+  return [href, decoded].map(h => resolvePlanPath(fromDir, h)).find(path => path !== undefined && Object.hasOwn(assets, path))
+}
+
+export const assetsOf = (files: PlanFile[]): Record<string, string> =>
+  Object.fromEntries(files.filter(f => isAsset(f.path)).map(f => [f.path, f.text]))
+
+/** Drop files a draft added but never embeds, such as an agent's scratch output. */
+export function withoutStrayFiles(before: PlanFile[], draft: PlanFile[]): PlanFile[] {
+  const old = new Set(before.map(f => f.path))
+  const assets = assetsOf(draft)
+  const used = new Set<string | undefined>()
+  for (const f of draft) if (isReadme(f.path)) walkTokens(Lexer.lex(f.text), token => {
+    if (token.type === 'image') used.add(resolveAsset(token.href, dirOf(f.path), assets))
+  })
+  return draft.filter(f => !isAsset(f.path) || old.has(f.path) || used.has(f.path))
+}
+
+/** The file with embeds added under the description. */
+export function embedInFile(text: string, embeds: { title: string; file: string }[]): string {
+  const lines = text.replace(/\r\n/g, '\n').replace(/\n*$/, '').split('\n')
+  let at = lines.length
+  let inCode = false
+  for (let i = 0; i < lines.length; i++) {
+    if (fence.test(lines[i])) inCode = !inCode
+    else if (!inCode && /^##\s+\S/.test(lines[i])) { at = i; break }
+  }
+  const head = lines.slice(0, at).join('\n').trimEnd()
+  const added = embeds.map(e => `![${e.title.replace(/[[\]\\\n]/g, ' ').trim()}](${e.file})`).join('\n\n')
+  const rest = lines.slice(at).join('\n')
+  return [head, added, rest].filter(Boolean).join('\n\n') + '\n'
+}
+
+/** A file name for an added file that is not taken in the node's folder. */
+export function assetName(name: string, taken: (file: string) => boolean): string {
+  const dot = name.lastIndexOf('.')
+  const base = slug(name.slice(0, dot))
+  const ext = name.slice(dot).toLowerCase()
+  let file = base + ext
+  for (let n = 2; taken(file); n++) file = base + '-' + n + ext
+  return file
+}
 
 /** Resolve a relative path from a node's folder inside the plan, or undefined if it escapes the root. */
 export function resolvePlanPath(fromDir: string, rel: string): string | undefined {
@@ -78,30 +126,16 @@ const text0 = (text: string) => text.replace(WIKI, ' ').replace(/\s+/g, ' ').tri
 // ─── One node ───────────────────────────────────────────────────────────────
 
 export type ParsedNode = {
-  shared?: boolean
-  section?: boolean
-  variations?: SystemVariation[]
   dir: string
   name: string
   summary: string
   items: Item[]
-  /** Raw references under ## Connections by ### group ('' before any heading), resolved against the other nodes later. */
-  groups: { name: string; refs: string[] }[]
+  /** Each ## section other than Notes, with raw references resolved against the other nodes later. */
+  relations: { name: string; line: string; refs: { ref: string; note?: string }[] }[]
   page: string
 }
 const fence = /^\s*(```|~~~)/
-const SECTIONS: Record<string, 'notes' | 'open' | 'links'> = {
-  notes: 'notes',
-  details: 'notes',
-  'open questions': 'open',
-  questions: 'open',
-  relationships: 'links',
-  connections: 'links',
-  links: 'links',
-  related: 'links',
-  categories: 'links',
-  ideas: 'links',
-}
+const NOTES: Record<string, Item['kind']> = { notes: 'note', 'open questions': 'open' }
 
 /** Bullets of a list section; indented lines continue the bullet above. */
 function bullets(lines: string[]) {
@@ -115,37 +149,18 @@ function bullets(lines: string[]) {
 }
 const titleCase = (s: string) => (s ? s.replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase()) : 'Project')
 
-/** What a Connections bullet points at: [[Name]], [Name](path/), or a bare name. */
-function linkRefs(text: string): string[] {
-  const wiki = tagRefs(text)
-  if (wiki.length) return wiki
-  const md = /^\[([^\]]+)\]\(([^)\s]+)\)/.exec(text)
-  if (md) return ['path:' + md[2]]
-  const bare = text.replace(/\s+[—–-]\s.*$/, '').trim()
-  return bare ? [bare] : []
-}
-
-/** The lines of a Connections section split at its ### headings. */
-function linkGroups(lines: string[]) {
-  const out: { name: string; lines: string[] }[] = [{ name: '', lines: [] }]
-  for (const l of lines) {
-    const h = /^###\s+(.+?)\s*#*\s*$/.exec(l)
-    if (h) out.push({ name: h[1].trim(), lines: [] })
-    else out[out.length - 1].lines.push(l)
-  }
-  return out.map((g) => ({ name: g.name, refs: bullets(g.lines).flatMap(linkRefs) }))
-}
-
-/** Add refs to the group called `name`, merging groups that differ only in case. */
-function addGroup<T>(groups: { name: string; refs: T[] }[], name: string, refs: T[]) {
-  const at = groups.find((g) => g.name.toLowerCase() === name.toLowerCase())
-  if (at) at.refs.push(...refs)
-  else groups.push({ name, refs: [...refs] })
+/** What a relationship bullet points at, and its note: [[Title]] — note, [Title](path/) — note, or Title — note. */
+export function linkOf(text: string): { ref: string; note?: string } | undefined {
+  const wiki = /^\[\[([^\]\n|]+)(?:\|[^\]\n]+)?\]\]\s*(.*)$/.exec(text)
+  const md = /^\[[^\]]+\]\(([^)\s]+)\)\s*(.*)$/.exec(text)
+  const bare = /^(.*?)\s+[—–-]\s+(.*)$/.exec(text)
+  const [ref, rest] = wiki ? [wiki[1], wiki[2]] : md ? ['path:' + md[1], md[2]] : bare ? [bare[1], bare[2]] : [text, '']
+  const note = rest.replace(/^[—–:-]+\s*/, '').trim()
+  return ref.trim() ? { ref: ref.trim(), ...(note ? { note } : {}) } : undefined
 }
 
 export function parseNode(dir: string, text: string): ParsedNode {
-  const { body, fm } = splitFrontmatter(text)
-  const lines = body.split('\n')
+  const lines = text.replace(/\r\n/g, '\n').split('\n')
   const blocks: { title?: string; lines: string[] }[] = [{ lines: [] }]
   let inCode = false
   for (const l of lines) {
@@ -161,21 +176,16 @@ export function parseNode(dir: string, text: string): ParsedNode {
   while (i < head.length && !head[i].trim()) i++
   const para: string[] = []
   while (i < head.length && head[i].trim() && !/^(#|```|~~~|[-*+]\s|\||<|!\[)/.test(head[i].trim())) para.push(head[i++].trim())
-  const out: ParsedNode = { dir, name: name || titleCase(dir.split('/').pop() ?? ''), summary: para.join(' '), items: [], groups: [], page: '' }
-  if (/^shared:[ \t]*true[ \t]*$/m.test(fm)) out.shared = true
-  if (!out.shared && /^section:[ \t]*true[ \t]*$/m.test(fm)) out.section = true
+  const out: ParsedNode = { dir, name: name || titleCase(dir.split('/').pop() ?? ''), summary: para.join(' '), items: [], relations: [], page: '' }
   const add = (t: string, fallback: Item['kind']) => {
     let kind = fallback
     const open = /^\?\s*/.exec(t)
     if (open && open[0]) (kind = 'open'), (t = t.slice(open[0].length))
     if (!t.trim()) return
-    const refs = tagRefs(t)
     if (kind === 'open') {
       const m = /^(.*?\?)\s*(?:—|–|-{1,2}|:)\s*(.+)$/.exec(t) ?? /^(.*?)\s+(?:—|–|--)\s+(.+)$/.exec(t)
-      const item: Item = m ? { text: m[1].trim(), kind, options: m[2].split(/\s*\/\s*|\s*\|\s*/).filter(Boolean) } : { text: t.trim(), kind }
-      if (refs.length) item.refs = refs
-      out.items.push(item)
-    } else out.items.push(refs.length ? { text: t, kind, refs } : { text: t, kind })
+      out.items.push(m ? { text: m[1].trim(), kind, options: m[2].split(/\s*\/\s*|\s*\|\s*/).filter(Boolean) } : { text: t.trim(), kind })
+    } else out.items.push({ text: t, kind })
   }
   // Bullets right under the description are notes too.
   const rest = head.slice(i)
@@ -183,18 +193,15 @@ export function parseNode(dir: string, text: string): ParsedNode {
   const restPage = rest.filter((l) => !/^\s{0,3}[-*+]\s/.test(l) && !/^\s+\S/.test(l)).join('\n').trim()
   const page: string[] = restPage ? [restPage] : []
   for (const b of blocks.slice(1)) {
-    const variation = /^(Adds to|Overrides|Excludes)\s+\[\[([^\]|]+)\]\]$/i.exec(b.title!)
-    if (variation) {
-      const verb = variation[1].toLowerCase()
-      const mode = verb === 'adds to' ? 'adds' : verb === 'overrides' ? 'overrides' : 'excludes'
-      out.variations ??= []
-      out.variations.push({ system: variation[2].trim(), mode, text: b.lines.join('\n').trim() })
-      continue
-    }
-    const kind = SECTIONS[b.title!.toLowerCase()]
-    if (kind === 'links') for (const g of linkGroups(b.lines)) addGroup(out.groups, g.name, g.refs)
-    else if (kind) for (const t of bullets(b.lines)) add(t, kind === 'notes' ? 'note' : 'open')
-    else page.push(`## ${b.title}\n\n${b.lines.join('\n').trim()}`.trim())
+    page.push(...b.lines.filter(l => EMBED_LINE.test(l)))
+    const kind = NOTES[b.title!.toLowerCase()]
+    if (kind) { for (const t of bullets(b.lines)) add(t, kind); continue }
+    const line = b.lines.filter(l => l.trim() && !EMBED_LINE.test(l) && !/^\s{0,3}[-*+]\s/.test(l) && !/^\s+\S/.test(l) && !fence.test(l))
+      .map(l => l.replace(/^#+\s+/, '').trim()).join(' ')
+    const refs = bullets(b.lines).flatMap(t => linkOf(t) ?? [])
+    const same = out.relations.find(r => r.name.toLowerCase() === b.title!.toLowerCase())
+    if (same) { same.refs.push(...refs); if (!same.line) same.line = line }
+    else out.relations.push({ name: b.title!, line, refs })
   }
   out.page = page.join('\n\n').trim()
   return out
@@ -224,73 +231,36 @@ export function nodeResolver(nodes: { id: string; name: string }[]) {
   }
 }
 
-/** Read the folder into nodes. Node ids are folder paths ("." for the project). */
-export function treeFromFiles(files: PlanFile[], prev: Area[] = [], now = Date.now()): { areas: Area[]; overview: string } {
+/** Read the folder into nodes. Node ids are folder paths. */
+export function readNodes(files: PlanFile[], prev: Area[] = [], now = Date.now()): Area[] {
   const parsed = files
-    .filter((f) => /(^|\/)README\.md$/i.test(f.path) && !f.path.split('/').some((s) => s.startsWith('.')))
+    .filter((f) => isReadme(f.path) && !f.path.split('/').some((s) => s.startsWith('.')))
     .map((f) => parseNode(dirOf(f.path), f.text))
     .sort((a, b) => (a.dir === ROOT ? -1 : b.dir === ROOT ? 1 : a.dir.localeCompare(b.dir)))
   const resolve = nodeResolver(parsed.map((n) => ({ id: n.dir, name: n.name })))
   const old = new Map(prev.map((a) => [a.id, a]))
-  const areas: Area[] = parsed.map((n) => {
-    const ids = (refs: string[], includeRoot = false) => [...new Set(refs.map((r) => resolve(r, n.dir)).filter((x): x is string => !!x && x !== n.dir && (includeRoot || x !== ROOT)))]
-    const groups: LinkGroup[] = n.groups.map((g) => ({ name: g.name, nodes: ids(g.refs, true) })).filter((g) => g.nodes.length)
-    const items = n.items.map((it) => {
-      const { refs, ...rest } = it
-      const tags = refs ? ids(refs) : []
-      return tags.length ? { ...rest, tags } : rest
+  return parsed.map((n): Area => {
+    const relations: Relation[] = n.relations.map((r) => {
+      const seen = new Set<string>()
+      const links: Link[] = r.refs.flatMap(({ ref, note }) => {
+        const node = resolve(ref, n.dir)
+        if (!node || node === n.dir || seen.has(node)) return []
+        seen.add(node)
+        return [note ? { node, note } : { node }]
+      })
+      const type = resolve(r.name, n.dir)
+      return { name: r.name, ...(type ? { type } : {}), ...(r.line ? { line: r.line } : {}), links }
     })
     return {
       id: n.dir,
-      ...(n.shared ? { shared: true } : {}),
-      ...(n.section ? { section: true } : {}),
-      ...(n.variations ? { variations: n.variations } : {}),
-      kind: n.dir === ROOT ? 'root' : 'node',
       name: n.name,
       summary: n.summary,
-      items: items.length ? items : undefined,
-      groups: groups.length ? groups : undefined,
+      items: n.items.length ? n.items : undefined,
+      relations: relations.length ? relations : undefined,
       page: n.page || undefined,
       updated: old.get(n.dir)?.updated ?? now,
     }
   })
-  return { areas, overview: parsed.find((n) => n.dir === ROOT)?.summary ?? '' }
-}
-
-/**
- * The file with [[name]] listed under ## Connections, in the ### group called `group` ('' for a plain
- * link above the groups). The section and the group are added if missing.
- */
-export function connectInFile(text: string, name: string, group = ''): string {
-  const g = group.trim()
-  const parsed = parseNode('x', text)
-  const have = parsed.groups.find((x) => x.name.toLowerCase() === g.toLowerCase())
-  if (have?.refs.some((l) => l.toLowerCase() === name.toLowerCase())) return text
-  const lines = text.replace(/\r\n/g, '\n').replace(/\n*$/, '').split('\n')
-  const bullet = `- [[${name}]]`
-  const at = lines.findIndex((l) => /^##\s+(relationships|connections|links|related|categories|ideas)\s*$/i.test(l.trim()))
-  if (at < 0) return lines.join('\n') + `\n\n## Connections\n` + (g ? `\n### ${g}\n` : '') + bullet + '\n'
-  let end = at + 1
-  while (end < lines.length && !/^##\s+/.test(lines[end])) end++
-  // Where the group's bullets end: the next ### (or the section end), before any blank lines.
-  const close = (from: number, to: number) => {
-    let i = from
-    while (i < to && !/^###\s+/.test(lines[i])) i++
-    while (i > from && !lines[i - 1].trim()) i--
-    return i
-  }
-  if (!g) {
-    lines.splice(close(at + 1, end), 0, bullet)
-    return lines.join('\n') + '\n'
-  }
-  const head = lines.findIndex((l, i) => i > at && i < end && /^###\s+/.test(l) && l.replace(/^###\s+/, '').replace(/\s+#*\s*$/, '').trim().toLowerCase() === g.toLowerCase())
-  if (head >= 0) lines.splice(close(head + 1, end), 0, bullet)
-  else {
-    let last = end
-    while (last > at + 1 && !lines[last - 1].trim()) last--
-    lines.splice(last, 0, '', `### ${g}`, bullet)
-  }
-  return lines.join('\n') + '\n'
 }
 
 // ─── What changed ───────────────────────────────────────────────────────────
@@ -301,56 +271,31 @@ export function planChanges(before: Area[], after: Area[]): string[] {
   const was = new Map(before.map((a) => [a.id, a]))
   const now = new Map(after.map((a) => [a.id, a]))
   const name = (id: string) => now.get(id)?.name ?? was.get(id)?.name ?? id
-  const names = (ids: string[]) => ids.map(name).join(', ')
-  for (const a of after) if (!was.has(a.id)) out.push(a.kind === 'root' ? `Described ${a.name}` : `Added ${a.name}`)
+  for (const a of after) if (!was.has(a.id)) out.push(`Added ${a.name}`)
   for (const b of before) if (!now.has(b.id)) out.push(`Removed ${b.name}`)
-  const linked = new Set<string>()
-  const where = (a: Area, group: string) => (group ? `${a.name} › ${group}` : a.name)
-  const pairs = (a?: Area) => (a?.groups ?? []).flatMap((g) => g.nodes.map((n) => ({ group: g.name, node: n, key: g.name.toLowerCase() + '\n' + n })))
+  const facts = (a?: Area) => (a?.relations ?? []).flatMap((r) => r.links.map((l) => ({ relation: r.name, ...l, key: r.name.toLowerCase() + '\n' + l.node })))
   for (const a of after) {
     const b = was.get(a.id)
-    if (!!b?.section !== !!a.section) out.push(a.section ? `Made ${a.name} a section` : `Made ${a.name} a node`)
-    if (!!b?.shared !== !!a.shared) out.push(a.shared ? `Shared ${a.name} as a branch default` : `Stopped sharing ${a.name} as a default`)
-    for (const variation of a.variations ?? []) {
-      const prior = b?.variations?.find((v) => v.system === variation.system)
-      if (prior?.mode !== variation.mode || prior.text !== variation.text) out.push(`${a.name} ${variation.mode} ${name(variation.system)}${variation.text ? ': ' + variation.text : ''}`)
-    }
-    for (const prior of b?.variations ?? []) {
-      if (!a.variations?.some((v) => v.system === prior.system)) out.push(`Removed local rule for ${name(prior.system)} on ${a.name}`)
-    }
     if (b && a.name !== b.name) out.push(`Renamed ${b.name} to ${a.name}`)
     else if (b && a.summary !== b.summary) out.push(`Updated ${a.name}`)
     const old = new Map((b?.items ?? []).map((it) => [noteKey(it), it]))
     const fresh = new Set((a.items ?? []).map(noteKey))
     for (const it of a.items ?? []) {
-      const prior = old.get(noteKey(it))
-      const tags = it.tags ?? []
-      if (!prior) {
-        const on = tags.length ? ` (${names(tags)})` : ''
-        out.push(it.kind === 'open' ? `Open question on ${a.name}: ${noteWords(it.text)}` : `Noted on ${a.name}: ${noteWords(it.text)}${on}`)
-      } else {
-        const added = tags.filter((t) => !prior.tags?.includes(t))
-        if (added.length) out.push(`Tagged “${noteWords(it.text)}” with ${names(added)}`)
-      }
+      if (old.has(noteKey(it))) continue
+      out.push(it.kind === 'open' ? `Open question on ${a.name}: ${noteWords(it.text)}` : `Noted on ${a.name}: ${noteWords(it.text)}`)
     }
     for (const it of b?.items ?? []) {
       if (fresh.has(noteKey(it))) continue
       out.push(it.kind === 'open' ? `Settled on ${a.name}: ${noteWords(it.text)}` : `Took off ${a.name}: ${noteWords(it.text)}`)
     }
-    const had = new Set(pairs(b).map((x) => x.key))
-    const has = new Set(pairs(a).map((x) => x.key))
-    for (const { group, node, key } of pairs(a)) {
-      if (had.has(key)) continue
-      if (group) out.push(`Linked ${name(node)} under ${where(a, group)}`)
-      else {
-        // A plain link runs both ways: it is new only if neither side had it.
-        const pair = [a.id, node].sort().join('\n')
-        const back = was.get(node)?.groups?.some((g) => !g.name && g.nodes.includes(a.id))
-        if (!back && !linked.has(pair)) out.push(`Connected ${a.name} and ${name(node)}`)
-        linked.add(pair)
-      }
+    const had = new Map(facts(b).map((x) => [x.key, x]))
+    const has = new Set(facts(a).map((x) => x.key))
+    for (const fact of facts(a)) {
+      const prior = had.get(fact.key)
+      if (!prior) out.push(`Linked ${name(fact.node)} under ${a.name} › ${fact.relation}`)
+      else if ((prior.note ?? '') !== (fact.note ?? '')) out.push(`Updated the link from ${a.name} to ${name(fact.node)}`)
     }
-    if (b) for (const { group, node, key } of pairs(b)) if (!has.has(key) && now.has(node) && group) out.push(`Unlinked ${name(node)} from ${where(a, group)}`)
+    for (const fact of facts(b)) if (!has.has(fact.key) && now.has(fact.node)) out.push(`Unlinked ${name(fact.node)} from ${a.name} › ${fact.relation}`)
   }
   return out.slice(0, 30)
 }
@@ -362,16 +307,20 @@ export type DraftSeed = { base: string; edits: { path: string; text: string | nu
 export interface PlanStore {
   init(project: string, files?: PlanFile[]): Promise<{ dir: string }>
   read(project: string): Promise<PlanFile[]>
-  write(project: string, path: string, data: { text?: string; bytes?: Uint8Array }): Promise<unknown>
+  write(project: string, path: string, data: { text: string }): Promise<unknown>
+  /** Add files beside a README and replace its text, unless it no longer reads `before`. */
+  attach(project: string, path: string, change: { before: string; text: string; files: { name: string; bytes: Uint8Array }[] }): Promise<unknown>
   snapshot(project: string, message: string): Promise<string>
   readAt(project: string, commit: string): Promise<PlanFile[]>
-  restore(project: string, commit: string): Promise<void>
   prepareDraft(project: string, message: string, work?: string, inherit?: DraftSeed, round?: number): Promise<{ base: string; dir: string; files: PlanFile[]; inherited: boolean }>
   readDraft(project: string, work?: string): Promise<PlanFile[]>
   /** Stale when an edited file, or one it depends on, has changed since `base`. */
   applyReview(project: string, base: string, edits: { path: string; text: string | null }[], depends: string[]): Promise<'applied' | 'stale'>
   watch?(project: string): Promise<void>
+  /** Write or remove node files by hand, unless one no longer reads `before` (null: does not exist). */
+  edit(project: string, changes: PlanEdit[], message: string): Promise<unknown>
 }
+export type PlanEdit = { path: string; before: string | null; text: string | null }
 
 /** A plan folder held in memory, with snapshots. Tests use it; `files` is exposed so they can play an agent editing it. */
 export function memoryPlan() {
@@ -379,7 +328,7 @@ export function memoryPlan() {
   const snaps = new Map<string, PlanFile[]>()
   let n = 0
   const of = (project: string) => files.get(project) ?? files.set(project, new Map()).get(project)!
-  const list = (project: string) => [...of(project)].filter(([k]) => /(^|\/)README\.md$/i.test(k)).map(([path, text]) => ({ path, text }))
+  const list = (project: string) => [...of(project)].filter(([k]) => isReadme(k) || isAsset(k)).map(([path, text]) => ({ path, text }))
   const store: PlanStore & { files: (project: string) => Map<string, string> } = {
     files: of,
     async init(project, seed) {
@@ -390,7 +339,12 @@ export function memoryPlan() {
       return list(project)
     },
     async write(project, path, data) {
-      of(project).set(path, data.text ?? '')
+      of(project).set(path, data.text)
+    },
+    async attach(project, path, { before, text, files }) {
+      if (of(project).get(path) !== before) throw new Error('This node changed. Add the file again.')
+      for (const f of files) of(project).set(path.replace(/README\.md$/i, '') + f.name, 'id-' + f.name)
+      of(project).set(path, text)
     },
     async snapshot(project) {
       const id = (++n).toString(16).padStart(7, '0')
@@ -424,13 +378,16 @@ export function memoryPlan() {
       }
       return 'applied'
     },
+    async edit(project, changes) {
+      const m = of(project)
+      if (changes.some(c => (m.get(c.path) ?? null) !== c.before)) throw new Error('This node changed. Try again.')
+      for (const c of changes) {
+        if (c.text === null) m.delete(c.path)
+        else m.set(c.path, c.text)
+      }
+    },
     async readAt(_project, commit) {
       return snaps.get(commit) ?? []
-    },
-    async restore(project, commit) {
-      const m = of(project)
-      m.clear()
-      for (const f of snaps.get(commit) ?? []) m.set(f.path, f.text)
     },
   }
   return store

@@ -1,9 +1,10 @@
-// Inline markdown for node card bullets: bold, italic, code, and clickable links.
+// Markdown on node cards: text, links, images and HTML visuals.
 import React, { useMemo, useState } from 'react'
 import { Lexer } from 'marked'
 import type { Token, Tokens } from 'marked'
 import { ExternalLink, FileText, Folder } from 'lucide-react'
-import { resolveNodeLink, resolvePlanPath } from './planfs'
+import { Embed, MissingEmbed } from './embed'
+import { resolveAsset, resolveNodeLink, resolvePlanPath } from './planfs'
 
 type Raw = { call: (op: string, args?: Record<string, unknown>) => Promise<{ ok: boolean; value?: unknown; error?: string }> }
 const files = (globalThis as { files?: Raw }).files
@@ -11,6 +12,7 @@ const files = (globalThis as { files?: Raw }).files
 export type PlanContext = {
   project: string
   nodeDir: string
+  assets?: Record<string, string>
   areas?: { id: string; name: string }[]
   onNavigate?: (nodeId: string) => void
 }
@@ -85,6 +87,13 @@ function inline(tokens: Token[] | undefined, env: Env): React.ReactNode {
             {inline((t as Tokens.Link).tokens, env)}
           </Link>
         )
+      case 'image': {
+        const { href, text } = t as Tokens.Image
+        const title = decode(text)
+        const path = env.plan && resolveAsset(href, env.plan.nodeDir, env.plan.assets ?? {})
+        return path === undefined ? <MissingEmbed key={i} title={title} href={href} />
+          : <Embed key={i} project={env.plan!.project} path={path} id={env.plan!.assets![path]} title={title} />
+      }
       case 'text':
         return 'tokens' in t && t.tokens ? <React.Fragment key={i}>{inline(t.tokens, env)}</React.Fragment> : decode((t as Tokens.Text).text)
       case 'escape':
@@ -104,4 +113,50 @@ export function NodeText({ text, plan }: { text: string; plan?: PlanContext }) {
       {error && <small role="alert">{error}</small>}
     </span>
   )
+}
+
+function blocks(tokens: Token[], env: Env): React.ReactNode {
+  return tokens.map((t, i) => {
+    switch (t.type) {
+      case 'space':
+      case 'def':
+        return null
+      case 'heading':
+        return <h4 key={i}>{inline((t as Tokens.Heading).tokens, env)}</h4>
+      case 'paragraph':
+        return <p key={i}>{inline((t as Tokens.Paragraph).tokens, env)}</p>
+      case 'code':
+        return <pre key={i}><code>{(t as Tokens.Code).text}</code></pre>
+      case 'blockquote':
+        return <blockquote key={i}>{blocks((t as Tokens.Blockquote).tokens, env)}</blockquote>
+      case 'hr':
+        return <hr key={i} />
+      case 'list': {
+        const list = t as Tokens.List
+        const items = list.items.map((item, n) => <li key={n}>{blocks(item.tokens, env)}</li>)
+        return list.ordered ? <ol key={i} start={list.start || 1}>{items}</ol> : <ul key={i}>{items}</ul>
+      }
+      case 'checkbox':
+        return (t as Tokens.Checkbox).checked ? '☑ ' : '☐ '
+      case 'table': {
+        const table = t as Tokens.Table
+        return <div className="node-table" key={i}><table>
+          <thead><tr>{table.header.map((c, n) => <th key={n}>{inline(c.tokens, env)}</th>)}</tr></thead>
+          <tbody>{table.rows.map((row, n) => <tr key={n}>{row.map((c, m) => <td key={m}>{inline(c.tokens, env)}</td>)}</tr>)}</tbody>
+        </table></div>
+      }
+      case 'text':
+        return <React.Fragment key={i}>{inline([t], env)}</React.Fragment>
+      default:
+        // Raw HTML stays text. Visuals are separate files.
+        return <p key={i}>{t.raw.trim()}</p>
+    }
+  })
+}
+
+/** The free-form part of a node. */
+export function NodePage({ text, plan }: { text: string; plan?: PlanContext }) {
+  const tokens = useMemo(() => Lexer.lex(text), [text])
+  const [error, setError] = useState('')
+  return <div className="node-page">{blocks(tokens, { plan, onError: setError })}{error && <small role="alert">{error}</small>}</div>
 }

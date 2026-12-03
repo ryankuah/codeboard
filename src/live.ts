@@ -1,9 +1,9 @@
 // Runs planner turns against the globally active agent connection (Codex, Claude Code, or Google Antigravity).
 import { activeConnectionOf, newProject } from './model.ts'
 import { currentTarget, readRoute, requestChain, waitingForContext, workContext } from './routing.ts'
-import type { Area, Connection, FeedItem, Project, ProviderKind, ThreadRef, Workspace } from './model.ts'
-import { applyReply, loadPlan, parseReply, turnPrompt } from './lead.ts'
-import { connectInFile, readmeOf, treeFromFiles } from './planfs.ts'
+import type { Connection, FeedItem, Project, ProviderKind, Workspace } from './model.ts'
+import { loadPlan, parseReply, turnPrompt } from './lead.ts'
+import { assetName, embedInFile, readmeOf } from './planfs.ts'
 import { buildReview, dependencyPaths, readAnnotations, unchangedDraft, unresolved } from './review.ts'
 import type { PlanFile, PlanStore } from './planfs.ts'
 
@@ -94,14 +94,31 @@ export function planStore(): PlanStore | undefined {
     init: (project, files) => call('init', { project, files }),
     read: (project) => call('read', { project }),
     write: (project, path, data) => call('write', { project, path, ...data }),
+    attach: (project, path, change) => call('attach', { project, path, ...change }),
     snapshot: (project, message) => call('snapshot', { project, message }),
     readAt: (project, commit) => call('readAt', { project, commit }),
-    restore: (project, commit) => call('restore', { project, commit }),
     prepareDraft: (project, message, work, inherit, round) => call('prepareDraft', { project, message, work, inherit, round }),
     readDraft: (project, work) => call('readDraft', { project, work }),
     applyReview: (project, base, edits, depends) => call('applyReview', { project, base, edits, depends }),
     watch: (project) => call('watch', { project }),
+    edit: (project, changes, message) => call('edit', { project, changes, message }),
   }
+}
+
+/** Show files a person added on a node. */
+export async function attachFiles(store: PlanStore, project: string, node: string, added: { name: string; bytes: Uint8Array }[]) {
+  const files = await store.read(project)
+  const path = readmeOf(node)
+  const before = files.find(f => f.path === path)?.text
+  if (before === undefined) throw new Error('This node no longer exists.')
+  const taken = new Set(files.map(f => f.path.toLowerCase()))
+  const named = added.map(({ name, bytes }) => {
+    const file = assetName(name, f => taken.has(readmeOf(node).replace(/README\.md$/, f).toLowerCase()))
+    taken.add(readmeOf(node).replace(/README\.md$/, file).toLowerCase())
+    return { name: file, title: name.replace(/\.[^.]*$/, ''), bytes }
+  })
+  const text = embedInFile(before, named.map(f => ({ title: f.title, file: f.name })))
+  await store.attach(project, path, { before, text, files: named.map(({ name, bytes }) => ({ name, bytes })) })
 }
 
 export const onPlanChanged = (fn: (project: string) => void) => planRaw()?.onChanged(fn) ?? (() => undefined)
@@ -138,79 +155,49 @@ export function beginPlanner(title: string, now = Date.now()): Project {
   return project
 }
 
-const ref = (s: Started): ThreadRef => ({ id: s.threadId, runs: ordinalOf(s.runId) ?? 1, seen: 0 })
-
-export function leadStarted(p: Project, s: Started, now: number): Project {
-  const out = clone(p)
-  out.live!.lead = ref(s)
-  out.live!.lead.checked = now
-  return out
-}
-
 export function planReady(p: Project, dir: string, files: PlanFile[], now: number): Project {
   const out = clone(p)
   out.live!.planDir = dir
   return loadPlan(out, files, now)
 }
 
-export function turnSent(p: Project, feedId: string, run: number, snap?: string, draftRun = false): Project {
-  const out = clone(p)
-  const f = out.feed.find((x) => x.id === feedId)
-  if (!f) return p
-  f.leadRun = run
-  f.snap = snap
-  if (draftRun) f.draftRun = true
-  f.text = draftRun ? 'Exploring the tree and preparing a proposal…' : 'Working…'
-  out.live!.lead!.runs = Math.max(out.live!.lead!.runs, run)
-  return out
-}
-
 export function finishedRuns(p: Project, show: Show) {
   return p.feed
-    .filter((f) => f.pending !== undefined && f.leadRun !== undefined && (f.worker ?? p.live?.lead?.id) === show.thread.threadId)
+    .filter((f) => f.pending !== undefined && f.leadRun !== undefined && f.worker === show.thread.threadId)
     .map((f) => ({ f, r: runState(show, f.leadRun!) }))
     .filter(({ r }) => r.state === 'done' || r.state === 'failed')
 }
 
-type FinishedTurn = { id: string; before?: PlanFile[]; after: PlanFile[]; draft?: PlanFile[] }
+type FinishedTurn = { id: string; before?: PlanFile[]; draft?: PlanFile[] }
 
-export function leadShown(p: Project, show: Show, now: number, files: FinishedTurn[]): Project {
+export function leadShown(p: Project, show: Show, files: FinishedTurn[]): Project {
   if (!p.live) return p
-  let out = clone(p)
-  if (out.live?.lead && out.live.lead.id === show.thread.threadId) {
-    out.live.lead.checked = now
-    out.live.lead.status = show.thread.status
-  }
+  const out = clone(p)
   const done = finishedRuns(out, show)
   for (const { f, r } of done) {
     const got = files.find((x) => x.id === f.id)
     if (!got) continue
-    const before: Area[] = got.before ? treeFromFiles(got.before, out.areas, now).areas : out.areas
-    if (!f.worker) out = loadPlan(out, got.after, now)
+    const item = out.feed.find((x) => x.id === f.id)!
+    delete item.pending
     if (r.state === 'failed') {
-      const item = out.feed.find((x) => x.id === f.id)!
-      delete item.pending
       item.text = r.reply || 'The planner was interrupted. Send the message again to retry.'
-      const previous = out.feed.find((x) => x.id === f.answering)
-      if (previous?.turn?.conflict) delete previous.turn.conflict.answered
-    } else if (f.draftRun && got.draft && got.before && f.snap) {
-      const item = out.feed.find(x => x.id === f.id)!
-      delete item.pending
+    } else if (!got.draft || !got.before || !f.snap) {
+      item.text = 'The planner finished, but its draft could not be read. Send the message again to retry.'
+    } else {
       try {
         const annotations = readAnnotations(r.reply ?? '')
         const reply = parseReply(annotations.reply)
-        if (reply.ask) annotations.conflicts.push({ node: reply.node ?? f.here ?? '.', ...reply.ask })
         if (annotations.answer && !annotations.verdict && !annotations.conflicts.length && !annotations.steps.length && !annotations.details.size) {
           const inherited = out.feed.find(x => x.id === f.inheritedFrom)?.turn?.review
           if (!reply.reply || !unchangedDraft(got.before, got.draft, inherited)) throw new Error('Expected an answer with no new edits.')
           item.text = reply.reply
-          item.turn = { kind: 'answer', node: reply.node ?? f.here, reply: reply.reply, changes: [] }
+          item.turn = { kind: 'answer', node: reply.node ?? f.here, reply: reply.reply }
           continue
         }
         const review = buildReview(f.snap, got.before, got.draft, annotations)
         const proposal = review.edits.length > 0 || review.conflicts.length > 0
         item.text = reply.reply || (proposal ? 'Ready to review.' : 'No changes proposed.')
-        item.turn = { kind: 'work', node: reply.node ?? f.here, reply: item.text, changes: [], ...(proposal ? { review } : {}) }
+        item.turn = { kind: 'work', node: reply.node ?? f.here, reply: item.text, ...(proposal ? { review } : {}) }
         if (proposal || f.revises || f.continuation?.kind === 'steer') {
           for (const parent of requestChain(out.feed, item).slice(0, -1)) {
             const previous = parent.turn?.review
@@ -218,12 +205,9 @@ export function leadShown(p: Project, show: Show, now: number, files: FinishedTu
           }
         }
       } catch (error) {
-        const previous = out.feed.find(x => x.id === f.answering)?.turn?.conflict
-        if (previous) delete previous.answered
-        item.text = 'Could not read the proposal. ' + (error instanceof Error ? error.message : String(error)) + ' The saved tree is unchanged.'
+        item.text = 'Could not read the proposal. ' + (error instanceof Error ? error.message : String(error)) + ' The saved plan is unchanged.'
       }
-    } else {
-      out = applyReply(out, f.id, r.reply?.trim() || 'The planner finished without a reply.', before)
+
     }
   }
   return out
@@ -239,9 +223,7 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
   if (!live) return []
   const jobs: Job[] = []
   const active = p.feed.filter(f => f.pending !== undefined && f.leadRun !== undefined)
-  // A pending turn from older versions can still own the shared project folder.
-  const legacy = active.some(f => !f.worker)
-  const next = !legacy && unsent(p).find(f => (connection || f.applies || f.relationship) && !waitingForContext(p, f))
+  const next = unsent(p).find(f => (connection || f.applies) && !waitingForContext(p, f))
   const dir = live.planDir
   if (!dir) {
     jobs.push({
@@ -254,9 +236,9 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
     })
     return jobs
   }
-  const missing = (p.trees ?? []).filter((t) => !p.areas.some((a) => a.id === t.id))
-  if (!legacy && missing.length) {
-    // The runner owns plan writes, so creating a sidebar tree during a turn survives rollback.
+  const missing = (p.seeds ?? []).filter((t) => !p.areas.some((a) => a.id === t.id))
+  if (missing.length) {
+    // The runner owns plan writes, so a node created from the app during a turn survives rollback.
     return [{
       key: `${p.id}:roots`,
       run: async (b) => {
@@ -266,7 +248,7 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
           if (!existing.has(path)) await b.plan.write(p.id, path, { text: `# ${t.name}\n` })
         }
         const files = await b.plan.read(p.id)
-        return (project) => loadPlan(project, files, Date.now())
+        return (project) => ({ ...loadPlan(project, files, Date.now()), seeds: undefined })
       },
     }]
   }
@@ -286,27 +268,14 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
             if (source && status) source.status = status
             const item = out.feed.find(x => x.id === next.id)!
             delete item.pending
-            item.text = status === 'applied' ? 'Changes applied.' : status === 'stale' ? 'The tree changed. Refresh the proposal before applying it.' : 'This proposal needs review.'
+            item.text = status === 'applied' ? 'Changes applied.' : status === 'stale' ? 'The plan changed. Refresh the proposal before applying it.' : 'This proposal needs review.'
             return out
           }
-        }
-        if (next.relationship && next.here) {
-          const files = await b.plan.read(p.id)
-          const current = loadPlan(p, files)
-          const { to, reason } = next.relationship
-          const path = readmeOf(next.here)
-          const source = files.find((f) => f.path === path)
-          const target = current.areas.find((a) => a.id === to)
-          if (!source || !target) return (x) => applyReply(x, next.id, 'One of these nodes no longer exists.', x.areas)
-          await b.plan.write(p.id, path, { text: connectInFile(source.text, to, reason) })
-          const updated = await b.plan.read(p.id)
-          await b.plan.snapshot(p.id, 'Define relationship: ' + reason)
-          return (x) => applyReply(loadPlan(x, updated), next.id, `Saved the relationship.\n@node ${next.here}`, current.areas)
         }
         if (!connection) throw new Error('Add an agent connection first.')
         const source = p.feed.find(x => x.id === next.revises)?.turn?.review
         if (next.revises && (!source || unresolved(source) || !['ready', 'stale'].includes(source.status))) {
-          return project => applyReply(project, next.id, 'Resolve each conflict first.', project.areas)
+          return project => ({ ...project, feed: project.feed.map(f => f.id === next.id ? { ...f, pending: undefined, text: 'Resolve each conflict first.' } : f) })
         }
         const prior = next.continuation && currentTarget(p.feed, next.continuation.target, next)
         if (prior && next.continuation && prior.id !== next.continuation.target) {
@@ -343,19 +312,17 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
           item.checked = now
           item.snap = draft.base
           item.inheritedFrom = draft.inherited ? previousItem?.id : undefined
-          item.draftRun = true
           item.text = item.continuation ? 'Updating the proposal with your follow-up…' :
-            item.candidates?.length ? 'Checking related work and planning…' : 'Exploring the tree and preparing a proposal…'
+            item.candidates?.length ? 'Checking related work and planning…' : 'Exploring the plan and preparing a proposal…'
           return out
         }
       },
     })
   }
-  const due = active.filter(f => (f.checked ?? live.lead?.checked ?? 0) + POLL_MS <= now)
+  const due = active.filter(f => f.worker && (f.checked ?? 0) + POLL_MS <= now)
     .sort((a, b) => (a.checked ?? 0) - (b.checked ?? 0))
   for (const f of due) {
-    const thread = f.worker ?? live.lead?.id
-    if (!thread) continue
+    const thread = f.worker!
     jobs.push({
       key: p.id + ':show:' + f.id,
       run: async b => {
@@ -384,10 +351,8 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
           }
         }
         const before = f.snap ? await b.plan.readAt(p.id, f.snap) : undefined
-        if (!f.draftRun && f.snap && (r.state === 'failed' || parseReply(r.reply ?? '').ask)) await b.plan.restore(p.id, f.snap)
-        const draft = f.draftRun && r.state === 'done' ? await b.plan.readDraft(p.id, f.worker ? f.id : undefined) : undefined
-        const after = f.worker ? [] : await b.plan.read(p.id)
-        return project => leadShown(project, show, now, [{ id: f.id, before, after, draft }])
+        const draft = r.state === 'done' ? await b.plan.readDraft(p.id, f.id) : undefined
+        return project => leadShown(project, show, [{ id: f.id, before, draft }])
       },
     })
   }

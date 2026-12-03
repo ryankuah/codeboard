@@ -1,36 +1,38 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
-import { ChevronDown, ChevronRight, GitBranch, Link2, ListFilter, MessageSquare, X } from 'lucide-react'
-import type { Area, PlanTree, Project } from './model'
-import { NodeText } from './text'
-import type { PlanContext } from './text'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, ChevronRight, GitBranch, MessageSquare, Pencil, Plus, Shapes } from 'lucide-react'
+import type { Area, Project } from './model'
+import { NodePage, NodeText } from './text'
 import { CanvasZoom } from './canvas-zoom'
 import type { ZoomHandle } from './canvas-zoom'
-import { LinkLines } from './link-lines'
-import { cardOf as cardIn, linksOf, ruleView, shownAt } from './links'
-import { ancestorsOf, branchesOf } from './trees'
-import { systemsOf } from './systems'
-import type { SystemUse } from './systems'
+import { categoryKey, childPath, orderOf, rootsOf, sectionKey, sectionsOf } from './graph'
+import type { Section } from './graph'
+import type { Editing } from './editor'
 
-function NodeBody({ area, plan, lead }: { area: Area; plan: PlanContext; lead?: string }) {
+function NodeBody({ area, project, assets, areas, onNavigate }: { area: Area; project: string; assets?: Record<string, string>; areas: Area[]; onNavigate: (id: string) => void }) {
+  const plan = { project, nodeDir: area.id, areas, assets, onNavigate }
   const notes = area.items?.filter(item => item.kind !== 'open')
   return <>
-    {(lead || area.summary) && <p>{lead && <b>{lead}. </b>}<NodeText text={area.summary} plan={plan} /></p>}
+    {area.summary && <p><NodeText text={area.summary} plan={plan} /></p>}
     {!!notes?.length && <ul className="node-notes">{notes.map((item, i) => <li key={i}>
       <NodeText text={item.text} plan={plan} />
       {item.options?.length ? ' — ' + item.options.join(' / ') : ''}
     </li>)}</ul>}
-    {area.page && <div className="node-page">{area.page}</div>}
+    {area.page && <NodePage text={area.page} plan={plan} />}
   </>
 }
 
 type Props = {
   p: Project
-  trees: PlanTree[]
   here?: string
+  /** Sections opened on the canvas, by place. Everything starts closed. */
+  opened: ReadonlySet<string>
+  onToggle: (key: string) => void
   onSelect: (id?: string) => void
   onNavigate: (id: string) => void
-  onFilter: (filters: string[], target?: string) => void
-  onFold: (id: string) => void
+  /** Absent while a proposal is on the canvas. */
+  onAttach?: (id: string, files: File[]) => void
+  /** Absent while nodes cannot be edited by hand. */
+  onEdit?: (editing: Editing) => void
   chat: React.ReactNode
   onToggleChat: () => void
   preview?: ReadonlyMap<string, string>
@@ -39,197 +41,148 @@ type Props = {
   onExitPreview: () => void
 }
 
-type Branch = {
-  id: string
-  name: string
-  area?: Area
-  definitions: Area[]
-  uses: SystemUse[]
-  open: boolean
-  foldable: boolean
-  children: Branch[]
-}
-
-export function Canvas({ p, trees, here, onSelect, onNavigate, onFilter, onFold, chat, onToggleChat, preview, onExitPreview, reveal }: Props) {
-  const systems = useMemo(() => systemsOf(p.areas), [p.areas])
+export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAttach, onEdit, chat, onToggleChat, preview, onExitPreview, reveal }: Props) {
   const viewport = useRef<HTMLDivElement>(null)
   const layout = useRef<HTMLDivElement>(null)
   const zoom = useRef<ZoomHandle>(null)
-  const drag = useRef<{ x: number; y: number; left: number; top: number; moved: boolean }>(undefined)
+  const drag = useRef<{ x: number; y: number; lastX: number; lastY: number; moved: boolean }>(undefined)
+  const [dropping, setDropping] = useState<string>()
+  const byId = useMemo(() => new Map(p.areas.map(a => [a.id, a])), [p.areas])
+  const order = useMemo(() => orderOf(p.areas), [p.areas])
+  const roots = useMemo(() => rootsOf(p.areas), [p.areas])
   const filled = p.areas.length > 0
-  useEffect(() => { if (filled && !here) zoom.current?.fit() }, [filled])
+  // The canvas has room to scroll past its edges, so it opens centred on the selection or on everything.
   useEffect(() => {
-    if (reveal && here) viewport.current?.querySelector('[data-node="' + CSS.escape(here) + '"]')?.scrollIntoView({ block: 'center', inline: 'center' })
+    if (!filled) return
+    const selected = here && viewport.current?.querySelector('article[data-node="' + CSS.escape(here) + '"]')
+    if (selected) zoom.current?.show(selected)
+    else zoom.current?.fit()
+  }, [filled])
+  useEffect(() => {
+    const selected = reveal && here && viewport.current?.querySelector('article[data-node="' + CSS.escape(here) + '"]')
+    if (selected) zoom.current?.show(selected)
   }, [reveal])
   useEffect(() => {
     function key(event: KeyboardEvent) {
       if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return
       if (event.target instanceof HTMLElement && event.target.closest('input, textarea, select')) return
       if (here) onSelect()
-      else if (p.filters?.length) onFilter([])
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
   })
 
-  const filters = (p.filters ?? []).filter(id => p.areas.some(a => a.id === id && (a.shared || a.section)))
-  const view = filters.length ? ruleView(p.areas, systems.uses, filters) : undefined
-  // Filtering closes up the canvas. Hold the card that was clicked where it is.
-  const held = useRef<{ id: string; left: number; top: number }>(undefined)
-  const at = (id: string) => viewport.current?.querySelector('article[data-node="' + CSS.escape(id) + '"]')?.getBoundingClientRect()
-  function filterBy(next: string[], card: string, target?: string) {
-    const box = at(card)
-    held.current = box && { id: card, left: box.left, top: box.top }
-    onFilter(next, target)
+  // Opening a section grows the tree around its card. Hold that card where it was clicked.
+  const held = useRef<{ path: string; left: number; top: number }>(undefined)
+  const at = (path: string) => viewport.current?.querySelector('article[data-path="' + CSS.escape(path) + '"]')?.getBoundingClientRect()
+  function toggle(path: string, key: string) {
+    const box = at(path)
+    held.current = box && { path, left: box.left, top: box.top }
+    onToggle(key)
   }
-  const filterKey = filters.join('\n')
   useLayoutEffect(() => {
-    const box = held.current && at(held.current.id)
-    if (box) viewport.current!.scrollBy(box.left - held.current!.left, box.top - held.current!.top)
+    const box = held.current && at(held.current.path)
+    if (box) zoom.current?.pan(held.current!.left - box.left, held.current!.top - box.top)
     held.current = undefined
-  }, [filterKey])
+  }, [opened])
 
-  // Work out what is drawn first. Connections attach to the nearest drawn node.
-  const shown = new Set<string>()
-  const roots = trees.filter(tree => !view || view.visible.has(tree.id)).map(tree => {
-    const branches = branchesOf(p.areas, tree.id)
-    function branch(id: string, name: string, area?: Area): Branch {
-      const children = branches.get(id) ?? []
-      const definitions = systems.owned.get(id) ?? []
-      const uses = systems.uses.get(id) ?? []
-      const ordinary = children.filter(child => !definitions.includes(child) && (!view || view.visible.has(child.id)))
-      const open = !p.collapsed?.includes(id)
-      shown.add(id)
-      for (const d of definitions) shown.add(d.id)
-      return {
-        id, name, area, definitions, uses, open, foldable: ordinary.length > 0,
-        children: open ? ordinary.map(child => branch(child.id, child.name, child)) : [],
-      }
-    }
-    return { tree, branches, root: branch(tree.id, tree.name, p.areas.find(a => a.id === tree.id)) }
-  })
-
-  const cardOf = (id: string) => cardIn(p.areas, id)
-  const names = new Map(p.areas.map(a => [a.id, a.name]))
-  // Clicking a section filters the canvas. Links are for whole cards.
-  const section = p.areas.find(a => a.id === here && (a.shared || a.section))
-  const links = useMemo(() => here && !section ? linksOf(p.areas, here) : [], [p.areas, here, section])
-  const drawn = here && shownAt(p.areas, shown, here)
-  const selectedCard = drawn && cardOf(drawn)
-  const labels = new Map<string, string[]>()
-  const lines: { key: string; from: string; to: string }[] = []
-  for (const link of links) {
-    const from = shownAt(p.areas, shown, link.source)
-    const to = shownAt(p.areas, shown, link.target)
-    if (!from || !to || cardOf(from) === cardOf(to)) continue
-    const other = cardOf(from) === selectedCard ? cardOf(to) : cardOf(from)
-    // The card's own title completes the sentence unless the link belongs to a part of it.
-    const label = [link.source !== other && names.get(link.source), link.reason, link.target !== other && names.get(link.target)].filter(Boolean).join(' ')
-    if (!labels.get(other)?.includes(label)) labels.set(other, [...labels.get(other) ?? [], label])
-    const key = from + '\n' + to
-    if (!lines.some(l => l.key === key)) lines.push({ key, from, to })
-  }
-  function faded(id: string) {
-    if (!labels.size || !selectedCard || id === selectedCard || labels.has(id)) return false
-    return !ancestorsOf(p.areas, id).includes(selectedCard) && !ancestorsOf(p.areas, selectedCard).includes(id)
+  function sectionRow(path: string, card: Area, section: Section) {
+    const key = sectionKey(path, section.key)
+    const open = opened.has(key)
+    const category = section.type && section.type !== card.id ? byId.get(section.type) : undefined
+    const categoryOpen = opened.has(categoryKey(path, section.key))
+    return <section key={section.key} className={'relation' + (open ? ' open' : '')} aria-label={section.name}
+      onClick={e => { e.stopPropagation(); toggle(path, key) }}>
+      <div className="relation-head">
+        <button className="relation-title" aria-expanded={open} aria-label={(open ? 'Close ' : 'Open ') + section.name + ' on ' + card.name}
+          onClick={e => { e.stopPropagation(); toggle(path, key) }}>
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<span>{section.name}</span>
+          <small>{section.links.length}</small>
+        </button>
+        {category && <button className={'iconbtn relation-category' + (categoryOpen ? ' on' : '')} aria-pressed={categoryOpen}
+          aria-label={'Show the ' + category.name + ' node'} title={'Show the ' + category.name + ' node'}
+          onClick={e => { e.stopPropagation(); if (!open) onToggle(key); toggle(path, categoryKey(path, section.key)) }}><Shapes size={12} /></button>}
+        {onEdit && <button className="iconbtn relation-add" aria-label={'Add to ' + section.name + ' on ' + card.name} title={'Add a node to ' + section.name}
+          onClick={e => { e.stopPropagation(); onEdit({ kind: 'link', from: section.source ?? card.id, relation: section.relation, open: [key] }) }}><Plus size={13} /></button>}
+      </div>
+      {section.line && <p>{section.line}</p>}
+    </section>
   }
 
-  function card({ id, name, area, definitions, uses, open, foldable, children }: Branch, branches: Map<string, Area[]>): React.ReactNode {
-    const plan = { project: p.id, nodeDir: id, areas: p.areas, onNavigate }
-    function section(def: Area, use?: SystemUse) {
-      const active = filters.includes(def.id)
-      const toggle = () => filterBy(active ? filters.filter(s => s !== def.id) : [...filters, def.id], id, active ? undefined : def.id)
-      const local = use?.changes.find(c => c.source.id === id)
-      const status = use?.excluded ? 'Excluded' : local?.rule.mode === 'overrides' ? 'Override' : local ? 'Local details' : def.section ? 'Applies here' : 'Inherited'
-      return <section key={def.id} className={'flat-section' + (use ? ' inherited' : '') + (active ? ' active' : '') + (!use && here === def.id ? ' selected' : '')} aria-label={def.name}
-        data-node={use ? undefined : def.id} onClick={e => { e.stopPropagation(); toggle() }}>
-        <button className="section-title" aria-label={'Filter by ' + def.name} aria-pressed={active}
-          onClick={e => { e.stopPropagation(); toggle() }}>{def.name}</button>
-        {!use && preview?.has(def.id) && <small className="preview-tag">Preview · {preview.get(def.id)}</small>}
-        {use ? <>
-          <button className="source-location" aria-label={'Open ' + def.name + ' on ' + use.owner.name}
-            onClick={e => { e.stopPropagation(); onNavigate(def.id) }}>{status}{status === 'Inherited' ? ' from ' : ' · '}{use.owner.name}</button>
-          {use.changes.map(({ source, rule }) => <div key={source.id}>
-            {source.id !== id && <button className="source-location" onClick={e => { e.stopPropagation(); onNavigate(source.id) }}>{source.name}</button>}
-            {rule.text && <p><NodeText text={rule.text} plan={{ ...plan, nodeDir: source.id }} /></p>}
-          </div>)}
-        </> : flatContent(def)}
-      </section>
-    }
-    // Older plans stored component details in child files. Keep their addresses and read them inline.
-    function flatContent(part: Area): React.ReactNode {
-      return <React.Fragment key={part.id}>
-        <div data-node={definitions.includes(part) ? undefined : part.id}>
-          <NodeBody area={part} plan={{ ...plan, nodeDir: part.id }} lead={definitions.includes(part) ? undefined : part.name} />
-          {part.variations?.map(v => <p key={v.system}><NodeText text={v.text} plan={{ ...plan, nodeDir: part.id }} /></p>)}
-        </div>
-        {(branches.get(part.id) ?? []).map(flatContent)}
-      </React.Fragment>
-    }
-    const connected = labels.get(id) ?? (labels.size ? undefined : view?.linked.get(id))
-    return <li key={id}>
-      <article className={'treecard' + (trees.some(t => t.id === id) ? ' root' : '') + (here === id ? ' selected' : '') + (connected ? ' connected' : '') + (faded(id) ? ' faded' : '')}
-        aria-label={name} data-node={id} onClick={() => onSelect(id)}>
-        {connected && <div className="link-label" title={connected.join('\n')}>
-          <span>{connected[0]}</span>{connected.length > 1 && <b>+{connected.length - 1}</b>}
-        </div>}
+  function card(id: string, path: string, note?: string, category = false): React.ReactNode {
+    const area = byId.get(id)
+    if (!area) return null
+    const { own, flipped } = sectionsOf(p.areas, id, order)
+    const root = !note && !category && path === id
+    const lanes = [...own, ...flipped].filter(s => opened.has(sectionKey(path, s.key)))
+    return <li key={path}>
+      <article className={'treecard' + (root ? ' root' : '') + (category ? ' category' : '') + (here === id ? ' selected' : '') + (dropping === path ? ' dropping' : '')}
+        aria-label={area.name} data-node={id} data-path={path} onClick={() => onSelect(id)}
+        onDragOver={e => { if (onAttach && e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDropping(path) } }}
+        onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(undefined) }}
+        onDrop={e => { e.preventDefault(); setDropping(undefined); onAttach?.(id, [...e.dataTransfer.files]) }}>
+        {note && <div className="link-note" title={note}>{note}</div>}
         <div className="cardhead">
-          {trees.some(t => t.id === id) && <GitBranch size={14} />}
-          <button className="node-name" aria-pressed={here === id} onClick={e => { e.stopPropagation(); onSelect(id) }}>{name}</button>
-          {foldable && <button className="iconbtn" aria-label={(open ? 'Collapse ' : 'Expand ') + name}
-            aria-expanded={open} onClick={e => { e.stopPropagation(); onFold(id) }}>
-            {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-          </button>}
+          {root && <GitBranch size={14} />}
+          {category && <Shapes size={13} />}
+          <button className="node-name" aria-pressed={here === id} onClick={e => { e.stopPropagation(); onSelect(id) }}>{area.name}</button>
         </div>
         {preview?.has(id) && <small className="preview-tag">Preview · {preview.get(id)}</small>}
         <div className="card-detail">
-          {area && <NodeBody area={area} plan={plan} />}
-          {definitions.map(d => section(d))}
-          {uses.map(u => section(u.definition, u))}
-          {area?.variations?.filter(v => !uses.some(u => u.definition.id === v.system)).map(v =>
-            <div className="flat-section" key={v.system}>Unresolved system · {v.system}<p>{v.text}</p></div>)}
+          <NodeBody area={area} project={p.id} assets={p.assets} areas={p.areas} onNavigate={onNavigate} />
+          {own.map(s => sectionRow(path, area, s))}
+          {flipped.length > 0 && <div className="flipped" aria-label={'Nodes using ' + area.name}>
+            <div className="flipped-caption">{area.name} on other nodes</div>
+            {flipped.map(s => sectionRow(path, area, s))}
+          </div>}
+          {onEdit && here === id && <div className="card-actions">
+            <button aria-label={'Edit ' + area.name} onClick={e => { e.stopPropagation(); onEdit({ kind: 'text', id }) }}><Pencil size={12} />Edit</button>
+            <button aria-label={'Add a relationship to ' + area.name} onClick={e => {
+              e.stopPropagation()
+              onEdit({ kind: 'relation', from: id, open: name => [sectionKey(path, 'r:' + (own.find(s => s.name.toLowerCase() === name.toLowerCase())?.name ?? name))] })
+            }}><Plus size={12} />Relationship</button>
+          </div>}
         </div>
       </article>
-      {children.length > 0 && <ul className="branches">{children.map(child => card(child, branches))}</ul>}
+      {lanes.length > 0 && <ul className="branches">{lanes.map(s => {
+        const showCategory = s.type && s.type !== id && byId.has(s.type) && opened.has(categoryKey(path, s.key))
+        return <li key={s.key} className="lane">
+          <div className="lane-label">{s.name}</div>
+          <ul className="branches">
+            {showCategory && card(s.type!, childPath(path, s.key + ':category', s.type!), undefined, true)}
+            {s.links.map(l => card(l.node, childPath(path, s.key, l.node), l.note))}
+          </ul>
+        </li>
+      })}</ul>}
     </li>
   }
+
   return (
     <section className="tree-canvas" aria-label="Project canvas">
       <div className="tree-heading"><h1>{p.name}</h1><CanvasZoom ref={zoom} viewport={viewport} layout={layout} />
-        {view && <div className="link-summary">
-          <button title="Fit every shown node on screen" onClick={() => zoom.current?.fit()}>
-            <ListFilter size={13} />{filters.map(id => names.get(id)).join(' + ')} · {view.nodes.size} {view.nodes.size === 1 ? 'node' : 'nodes'}</button>
-          <button className="iconbtn" aria-label="Clear filter" title="Show everything" onClick={() => filterBy([], cardOf(filters[0]))}><X size={13} /></button>
-        </div>}
-        {!!labels.size && here && <div className="link-summary">
-          <button aria-label={'Show everything connected to ' + names.get(here)} title="Fit every connected node on screen"
-            onClick={() => zoom.current?.fit([selectedCard!, ...labels.keys()])}>
-            <Link2 size={13} />{names.get(here)} · {labels.size} connected</button>
-          <button className="iconbtn" aria-label="Clear selection" title="Clear selection" onClick={() => onSelect()}><X size={13} /></button>
-        </div>}
+        {onEdit && <button className="new-node" onClick={() => onEdit({ kind: 'new' })}><Plus size={14} />New node</button>}
         <button className="planner-toggle" aria-controls="planner-sidebar" aria-expanded={!!chat} aria-label={chat ? 'Hide planner' : 'Open planner'} onClick={onToggleChat}><MessageSquare size={14} />Planner</button>
         {preview && <button className="exit-preview" onClick={onExitPreview}>Exit preview</button>}</div>
       <div className="tree-workspace">
-      <div className="tree-scroll" ref={viewport}
+      <div className="tree-viewport" ref={viewport}
         onPointerDown={e => {
-          const pane = e.currentTarget
-          const box = pane.getBoundingClientRect()
-          if (e.button || (e.target as Element).closest('.treecard') || e.clientX - box.left > pane.clientWidth || e.clientY - box.top > pane.clientHeight) return
-          pane.setPointerCapture(e.pointerId)
-          drag.current = { x: e.clientX, y: e.clientY, left: pane.scrollLeft, top: pane.scrollTop, moved: false }
+          if (e.button || (e.target as Element).closest('.treecard')) return
+          e.currentTarget.setPointerCapture(e.pointerId)
+          drag.current = { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false }
         }}
         onPointerMove={e => {
           const d = drag.current
           if (!d) return
           if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) d.moved = true
-          if (d.moved) e.currentTarget.scrollTo(d.left + d.x - e.clientX, d.top + d.y - e.clientY)
+          if (d.moved) zoom.current?.pan(e.clientX - d.lastX, e.clientY - d.lastY)
+          d.lastX = e.clientX
+          d.lastY = e.clientY
         }}
         onPointerUp={() => { if (drag.current && !drag.current.moved) onSelect(); drag.current = undefined }}
         onPointerCancel={() => { drag.current = undefined }}>
+        <div className="plan-room" aria-hidden="true" />
         <div className="plan-layout" ref={layout}>
-          {roots.map(({ tree, branches, root }) =>
-            <ul key={tree.id} className="branches tree-root" aria-label={tree.name + ' tree'}>{card(root, branches)}</ul>)}
-          <LinkLines lines={lines} layout={layout} />
+          {roots.map(root => <ul key={root.id} className="branches tree-root" aria-label={root.name}>{card(root.id, root.id)}</ul>)}
         </div>
       </div>
       {chat}

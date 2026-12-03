@@ -50,7 +50,7 @@ function createFakeRunner() {
     lines.splice(end, 0, ...items.map((x) => `- ${x}`))
     return lines.join('\n').replace(/\n*$/, '\n')
   }
-  // Scripted test fixture. Live providers receive the same tree context through runCli.
+  // Scripted test fixture. Live providers receive the same plan context through runCli.
   const planTurn = (message) => {
     const said = /New message from the user:\n“([\s\S]*?)”\n/.exec(message)?.[1] || ''
     const dir = /The plan is the folder (.+)/.exec(message)?.[1]
@@ -83,13 +83,23 @@ function createFakeRunner() {
         reply: 'The revised quest follows your resolution.\n@review ready\n@node ' + node,
       }
     }
-    if (message.includes('\nCreate a child of ')) {
+    if (said === 'Draw the flow') return {
+      apply: () => {
+        writePlan(dir, node + '/flow.html', '<div id="probe" style="height:300px;background:var(--chart-1)">Draft flow</div>')
+        writePlan(dir, file(node), readPlan(dir, file(node)).trimEnd() + '\n\n![Draft flow](flow.html)\n')
+      },
+      reply: 'Add a flow.\n@review ready\n@node ' + node,
+    }
+    if (message.includes("\nCreate a new node from the user's description and link it from [")) {
       const [title, ...body] = said.split(':')
       const name = title.trim() || 'Idea'
-      const id = node + '/' + (name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'idea')
+      const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'idea'
       return {
-        apply: () => writePlan(dir, file(id), `# ${name}\n\n## Notes\n- ${body.join(':').trim() || name}\n`),
-        reply: `Add ${name} to this branch.\n@step Place ${name} under the selected parent.\n@review ready\n@node ${id}`,
+        apply: () => {
+          writePlan(dir, file(id), `# ${name}\n\n## Notes\n- ${body.join(':').trim() || name}\n`)
+          writePlan(dir, file(node), addBullets(readPlan(dir, file(node)), 'Parts', [`[[${name}]]`]))
+        },
+        reply: `Add ${name} as a part of this node.\n@step Link ${name} from the selected node.\n@review ready\n@node ${id}`,
       }
     }
     return { apply: () => note(node, said), reply: `Add the requested note.\n@review ready\n@node ${node}` }

@@ -1,22 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ArrowUp, Folder, GitBranch, Plus, Terminal, X } from 'lucide-react'
+import { ArrowUp, Folder, GitBranch, ImagePlus, Plus, Terminal, X } from 'lucide-react'
 import '@fontsource-variable/geist'
 import '@fontsource/ibm-plex-mono/latin-400.css'
 import { ask, conflictsOf, savedConnections, reconcileConnections, readingOf } from './model'
 import type { Connection, FeedItem, Project, Workspace } from './model'
 import { Canvas } from './canvas'
-import { Runner, beginPlanner, bridge, onPlanChanged } from './live'
+import { Runner, attachFiles, beginPlanner, bridge, onPlanChanged } from './live'
 import type { ProviderStatus } from './live'
 import { loadPlan } from './lead'
-import { addTree, ancestorsOf, treeOfNode, treeOfTurn, treesOf, treesOfTurn } from './trees'
-import { systemsOf } from './systems'
-import { cardOf, ruleView } from './links'
+import { isAsset, slug } from './planfs'
+import { revealKeys } from './graph'
 import type { Review } from './review'
-import { previewAreas, unresolved } from './review'
+import { previewAreas, previewAssets, previewMarks, unresolved } from './review'
 import { reviewBusy } from './routing'
-import { TreeChat } from './nodechat'
+import { PlannerChat } from './nodechat'
 import { ConnectionPanel, ConnectionsModal } from './connections'
+import { NodeEditor } from './editor'
+import type { Editing } from './editor'
 import './style.css'
 
 const storageKey = 'codeboard.workspace.v1'
@@ -32,16 +33,16 @@ function withBlankProject(ws: Workspace): Workspace {
 function load(): Workspace {
   try {
     const stored = JSON.parse(localStorage.getItem(storageKey) || 'null')
-    if (stored?.version === 10 && Array.isArray(stored.projects)) {
-      const connections: Connection[] = savedConnections(stored.connections)
-      const activeConnection = connections.some((c) => c.id === stored.activeConnection) ? stored.activeConnection : connections[0]?.id ?? ''
-      const ws = { ...stored, connections, activeConnection }
-      return ws.projects.length ? ws : withBlankProject(ws)
-    }
+    const connections: Connection[] = savedConnections(stored?.connections)
+    const activeConnection = connections.some((c) => c.id === stored.activeConnection) ? stored.activeConnection : connections[0]?.id ?? ''
+    // Boards from before nodes and relationships are not carried over. Connections are.
+    const projects = stored?.version === 11 && Array.isArray(stored.projects) ? stored.projects : []
+    const ws: Workspace = { version: 11, active: stored?.active ?? '', projects, connections, activeConnection }
+    return ws.projects.length ? ws : withBlankProject(ws)
   } catch {
     /* Start empty if saved data cannot be read. */
   }
-  return withBlankProject({ version: 10, active: '', projects: [], connections: [], activeConnection: '' })
+  return withBlankProject({ version: 11, active: '', projects: [], connections: [], activeConnection: '' })
 }
 
 function App() {
@@ -65,7 +66,10 @@ function App() {
     if (!open) setInspection(undefined)
   }
   const [creating, setCreating] = useState<string>()
-  const [treeName, setTreeName] = useState('')
+  const [nodeName, setNodeName] = useState('')
+  // Opened sections live only as long as the app is open, so each visit builds the tree again.
+  const [opened, setOpened] = useState<Record<string, string[]>>({})
+  const [editing, setEditing] = useState<Editing>()
   const [creation, setCreation] = useState<FeedItem['create']>()
   const createDialog = useRef<HTMLDialogElement>(null)
   const [connectionsOpen, setConnectionsOpen] = useState(false)
@@ -127,7 +131,7 @@ function App() {
       try {
         const files = await agent.plan.read(id)
         setWs((old) => ({ ...old, projects: old.projects.map((project) =>
-          project.id === id && revisions.get(id) === revision && !readingOf(project).some(f => f.leadRun !== undefined && !f.draftRun)
+          project.id === id && revisions.get(id) === revision
             ? loadPlan(project, files, Date.now()) : project) }))
       } catch (e) {
         setLiveError((old) => ({ ...old, [id]: String(e) }))
@@ -139,7 +143,7 @@ function App() {
       void reloadPlan(project.id)
     }
     const stopWatch = onPlanChanged((id) => {
-      if (wsRef.current.projects.some((project) => project.id === id && !readingOf(project).some(f => f.leadRun !== undefined && !f.draftRun))) void reloadPlan(id)
+      if (wsRef.current.projects.some((project) => project.id === id)) void reloadPlan(id)
     })
     const runner = new Runner(
       agent,
@@ -179,44 +183,38 @@ function App() {
     setWs((old) => ({ ...old, projects: old.projects.map((project) => (project.id === p.id ? fn(project) : project)) }))
   }
 
-  const trees = treesOf(p)
   const turns = p.feed.filter(f => f.role === 'lead')
   const inspectedTurn = p.feed.find(f => f.id === inspection?.id)
   const review = inspectedTurn?.turn?.review
   const preview = review && review.status === inspection?.status ? review : undefined
   const areas = useMemo(() => preview ? previewAreas(p.areas, preview) : p.areas, [p.areas, preview])
-  const places = new Map<string, string>([...trees, ...areas].map(x => [x.id, x.name]))
+  const assets = useMemo(() => preview ? previewAssets(p.assets, preview) : p.assets, [p.assets, preview])
+  const places = new Map<string, string>(areas.map(x => [x.id, x.name]))
   const here = places.has(hereMap[p.id]) ? hereMap[p.id] : undefined
   // A node that exists only in a preview cannot be written to yet.
   const wanted = preview ? inspectedTurn?.here : here
-  const target = [...trees, ...p.areas].some(x => x.id === wanted) ? wanted : undefined
+  const target = p.areas.some(x => x.id === wanted) ? wanted : undefined
   const hereTitle = target ? places.get(target)! : p.name
-  const sectionIds = new Set(p.areas.filter(a => a.shared || a.section).map(a => a.id))
-  const inSystem = target && [target, ...ancestorsOf(p.areas, target)].some(id => sectionIds.has(id))
   const draftKey = JSON.stringify([p.id, creation])
   const draft = drafts[draftKey] ?? ''
   const setDraft = (text: string) => setDrafts(old => ({ ...old, [draftKey]: text }))
-  const shows = (id: string, visible = areas) => !p.filters?.length || ruleView(visible, systemsOf(visible).uses, p.filters).visible.has(cardOf(visible, id))
+  const openedHere = useMemo(() => new Set(opened[p.id] ?? []), [opened, p.id])
+  const toggleSection = (key: string) => setOpened(old => {
+    const list = old[p.id] ?? []
+    return { ...old, [p.id]: list.includes(key) ? list.filter(k => k !== key) : [...list, key] }
+  })
   const focus = (id: string, addChild = false, revealNode = false, visibleAreas = areas) => {
-    const tree = treeOfNode(id)
     setCreation(addChild ? { under: id } : undefined)
-    if (revealNode) setReveal(n => n + 1)
     setHereMap((old) => ({ ...old, [p.id]: id }))
-    update((project) => {
-      const ancestors = ancestorsOf(visibleAreas, id)
-      const collapsed = project.collapsed?.filter((parent) => {
-        if (parent === id) return !addChild
-        return !ancestors.includes(parent)
-      })
-      // Going to a node the filter hides, or adding one, shows everything again.
-      const keep = !addChild && (!revealNode || shows(id, visibleAreas))
-      return { ...project, activeTree: tree, collapsed, filters: keep ? project.filters : undefined }
-    })
+    if (!revealNode) return
+    const keys = revealKeys(visibleAreas, id)
+    if (keys.length) setOpened(old => ({ ...old, [p.id]: [...new Set([...(old[p.id] ?? []), ...keys])] }))
+    setReveal(n => n + 1)
   }
 
-  function newTree(id: string) {
+  function newNode(id: string) {
     setCreating(id)
-    setTreeName('')
+    setNodeName('')
     createDialog.current?.showModal()
   }
 
@@ -234,13 +232,46 @@ function App() {
     if (!text) return
     if (!ws.activeConnection) { manage(); return }
     resumePlanning()
-    update((project) => ask(project, text, {
-      ...(target ? { tree: treeOfNode(target), here: target } : {}), create: creation,
-    }).p)
+    update((project) => ask(project, text, { ...(target ? { here: target } : {}), create: creation }).p)
     setDraft('')
     setCreation(undefined)
     input.current?.focus()
   }
+
+  const fileInput = useRef<HTMLInputElement>(null)
+  async function attach(id: string, files: File[]) {
+    const project = p.id
+    const usable = files.filter(f => isAsset(f.name))
+    const fail = (message: string) => setLiveError(old => ({ ...old, [project]: message }))
+    if (!usable.length) { if (files.length) fail('Only images and HTML files can be added to a node.'); return }
+    try {
+      const read = await Promise.all(usable.map(async f => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })))
+      await attachFiles(agent!.plan, project, id, read)
+      fail(usable.length < files.length ? 'Only images and HTML files can be added to a node.' : '')
+    } catch (e) {
+      fail(e instanceof Error ? e.message : String(e))
+    }
+  }
+  const canAttach = agent && !preview
+  const canEdit = canAttach && !!p.live?.planDir
+  async function saveEdits(changes: Parameters<NonNullable<typeof agent>['plan']['edit']>[1], message: string) {
+    const project = p.id
+    await agent!.plan.edit(project, changes, message)
+    const files = await agent!.plan.read(project)
+    setWs(old => ({ ...old, projects: old.projects.map(x => x.id === project ? loadPlan(x, files, Date.now()) : x) }))
+  }
+  const attachTo = canAttach && target && p.areas.some(a => a.id === target) ? target : undefined
+  useEffect(() => {
+    if (!attachTo) return
+    function paste(event: ClipboardEvent) {
+      const files = [...event.clipboardData?.files ?? []].filter(f => isAsset(f.name))
+      if (!files.length || document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      void attach(attachTo!, files)
+    }
+    window.addEventListener('paste', paste)
+    return () => window.removeEventListener('paste', paste)
+  }, [attachTo, p.id])
 
   function resetChatView() {
     setCreation(undefined)
@@ -268,7 +299,7 @@ function App() {
       if (unresolved(review)) return project
       if (action === 'apply' && (review.status !== 'ready' || review.conflicts.length)) return project
       return ask(out, action === 'apply' ? 'Apply changes' : source.message!, {
-        tree: source.tree, here: source.here, create: source.create,
+        here: source.here, create: source.create,
         ...(action === 'apply' ? { applies: source.id } : { revises: source.id }),
       }).p
     })
@@ -314,22 +345,8 @@ function App() {
                   onClick={() => { setWs((old) => ({ ...old, active: project.id })); resetChatView() }}>
                 <Folder size={15} /><span>{project.name}</span>
               </button>}
-              <button className="iconbtn" title="New tree" aria-label={'New tree in ' + project.name} onClick={() => newTree(project.id)}><Plus size={14} /></button>
+              {conflictsOf(project).length > 0 && <i className="dot amber" title="Decision needed" />}
             </div>
-            {treesOf(project).map((t) => {
-              const current = p.id === project.id && project.activeTree === t.id
-              const waiting = conflictsOf(project).some((f) => treesOfTurn(f).has(t.id))
-              return <button key={t.id} aria-label={t.name} aria-description={waiting ? 'Decision needed' : undefined} className={'project tree-link' + (current ? ' chosen' : '')} aria-current={current ? 'page' : undefined}
-                onClick={() => {
-                  setWs((old) => ({ ...old, active: project.id, projects: old.projects.map((x) => x.id === project.id ? { ...x, activeTree: t.id, filters: x.id === p.id && shows(t.id) ? x.filters : undefined } : x) }))
-                  setHereMap(old => ({ ...old, [project.id]: t.id }))
-                  setReveal(n => n + 1)
-                  if (project.id !== p.id) resetChatView()
-                  else setCreation(undefined)
-                }}>
-                <GitBranch size={14} /><span>{t.name}</span>{waiting && <i className="dot amber" title="Decision needed" />}
-              </button>
-            })}
           </div>)}
         </nav>
         <div className="sidefoot">
@@ -350,26 +367,28 @@ function App() {
       <main>
         <div className="dragstrip drag" aria-hidden="true" />
         {saveError && <div className="receipt" role="alert">Local saving is unavailable</div>}
-        {trees.length ?
+        {areas.length || p.seeds?.length || p.feed.length ?
           <div className="body">
-            <Canvas key={p.id} p={{ ...p, areas }} trees={treesOf({ ...p, areas })} here={here}
+            <Canvas key={p.id} p={{ ...p, areas, assets }} here={here} opened={openedHere} onToggle={toggleSection}
               onSelect={id => { if (id) focus(id); else { setCreation(undefined); setHereMap(old => ({ ...old, [p.id]: '' })) } }}
-              reveal={reveal} preview={preview && new Map(preview.edits.map(e => [e.node, e.kind]))}
+              reveal={reveal} preview={preview && previewMarks(preview)}
+              onAttach={canAttach ? attach : undefined}
+              onEdit={canEdit ? setEditing : undefined}
               onToggleChat={() => toggleChat(!chatOpen)} onExitPreview={() => setInspection(undefined)}
-              chat={chatOpen && <TreeChat key={p.id} project={p.name} trees={trees} turns={turns} areas={p.areas}
+              chat={chatOpen && <PlannerChat key={p.id} project={p.name} turns={turns} areas={p.areas}
                 isBusy={id => reviewBusy(p, id)} onClose={() => toggleChat(false)} onVisit={visit} onAction={reviewAction} onAnswer={answer}
-                onResume={paused.has(p.id) && turns.some(f => f.pending !== undefined && !f.applies && !f.relationship && f.leadRun === undefined) ? () => {
+                onResume={paused.has(p.id) && turns.some(f => f.pending !== undefined && !f.applies && f.leadRun === undefined) ? () => {
                   if (!ws.activeConnection) { manage(); return }
                   resumePlanning()
-                } : undefined}
-                onLegacyAnswer={(item, value) => {
-                  if (!ws.activeConnection) { manage(); return }
-                  resumePlanning()
-                  update(project => ask(project, value, { tree: treeOfTurn(item), here: item.here, answering: item.id }).p)
-                }}>
-                <div className="compose-target"><span>{creation ? 'New child of ' + hereTitle : hereTitle}</span>
-                  {target && !inSystem && !creation && <button className="compose-add" aria-label={'Add child to ' + hereTitle}
-                    onClick={() => { focus(target, true); input.current?.focus() }}><Plus size={12} />Add child</button>}
+                } : undefined}>
+                <div className="compose-target"><span>{creation ? 'New node linked from ' + hereTitle : hereTitle}</span>
+                  {attachTo && !creation && <>
+                    <button className="compose-add" aria-label={'Add image to ' + hereTitle} title="Add an image or HTML file. You can also drop it on a card or paste it."
+                      onClick={() => fileInput.current?.click()}><ImagePlus size={12} />Add image</button>
+                    <input ref={fileInput} type="file" hidden multiple accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml,.html"
+                      onChange={e => { void attach(attachTo, [...e.target.files ?? []]); e.target.value = '' }} /></>}
+                  {target && !creation && <button className="compose-add" aria-label={'Add a node linked from ' + hereTitle}
+                    onClick={() => { focus(target, true); input.current?.focus() }}><Plus size={12} />Add node</button>}
                   {creation && <button className="iconbtn" aria-label="Cancel new node" onClick={() => setCreation(undefined)}><X size={13} /></button>}
                 </div>
                 <div className="composer">
@@ -378,7 +397,7 @@ function App() {
                     ref={input}
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
-                    placeholder={creation ? 'Describe the child…' : 'Ask a question or suggest a change…'}
+                    placeholder={creation ? 'Describe the new node…' : 'Ask a question or suggest a change…'}
                     rows={1}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -391,43 +410,40 @@ function App() {
                     <ArrowUp size={17} />
                   </button>
                 </div>
-              </TreeChat>}
-              onNavigate={id => focus(id, false, true)}
-              onFilter={(filters, target) => {
-                setCreation(undefined)
-                setHereMap(old => ({ ...old, [p.id]: target ?? '' }))
-                update(project => {
-                  const { visible } = ruleView(areas, systemsOf(areas).uses, filters)
-                  return { ...project, filters, collapsed: filters.length ? project.collapsed?.filter(n => !visible.has(n)) : project.collapsed }
-                })
-              }}
-              onFold={(id) => {
-                if (here && !p.collapsed?.includes(id) && ancestorsOf(p.areas, here).includes(id)) focus(id)
-                update((x) => ({ ...x, collapsed: x.collapsed?.includes(id) ? x.collapsed.filter((n) => n !== id) : [...(x.collapsed ?? []), id] }))
-              }} />
+              </PlannerChat>}
+              onNavigate={id => focus(id, false, true)} />
           </div> : <section className="blank-project">
           <GitBranch size={28} /><h1>{p.name}</h1>
-          <button className="action" onClick={() => newTree(p.id)}><Plus size={15} />Create first tree</button>
+          <button className="action" onClick={() => newNode(p.id)}><Plus size={15} />Create first node</button>
         </section>}
       </main>
 
-      <dialog ref={createDialog} className="modal tree-dialog" aria-label="New tree" onClose={() => setCreating(undefined)}>
+      {editing && <NodeEditor key={p.id + JSON.stringify(editing, (_k, v) => typeof v === 'function' ? undefined : v)} editing={editing} areas={p.areas}
+        read={() => agent!.plan.read(p.id)} save={saveEdits}
+        onDone={result => {
+          setEditing(undefined)
+          if (result?.open?.length) setOpened(old => ({ ...old, [p.id]: [...new Set([...(old[p.id] ?? []), ...result.open!])] }))
+          if (result?.id) { setHereMap(old => ({ ...old, [p.id]: result.id! })); setReveal(n => n + 1) }
+        }} />}
+
+      <dialog ref={createDialog} className="modal tree-dialog" aria-label="New node" onClose={() => setCreating(undefined)}>
         <form onSubmit={(e) => {
           e.preventDefault()
-          const name = treeName.trim()
+          const name = nodeName.trim()
           if (!name || !creating) return
           const owner = ws.projects.find(x => x.id === creating)
           if (!owner) return
-          const added = addTree(owner, name)
-          setWs((old) => ({ ...old, active: creating, projects: old.projects.map((x) => x.id === creating ? { ...x, trees: added.trees, activeTree: added.activeTree, filters: undefined } : x) }))
-          setHereMap(old => ({ ...old, [creating]: added.activeTree! }))
-          setReveal(n => n + 1)
+          const used = new Set([...owner.areas.map(a => a.id), ...(owner.seeds ?? []).map(n => n.id)])
+          let id = slug(name)
+          for (let n = 2; used.has(id); n++) id = slug(name) + '-' + n
+          setWs((old) => ({ ...old, active: creating, projects: old.projects.map((x) => x.id === creating ? { ...x, seeds: [...(x.seeds ?? []), { id, name }] } : x) }))
+          setHereMap(old => ({ ...old, [creating]: id }))
           resetChatView()
           createDialog.current?.close()
         }}>
-          <label>Tree name<input autoFocus value={treeName} maxLength={80} placeholder="e.g. Story lore" onChange={(e) => setTreeName(e.target.value)} /></label>
+          <label>Node name<input autoFocus value={nodeName} maxLength={80} placeholder="e.g. Life" onChange={(e) => setNodeName(e.target.value)} /></label>
           <div><button type="button" className="action secondary" onClick={() => createDialog.current?.close()}>Cancel</button>
-            <button className="action" disabled={!treeName.trim()}>Create tree</button></div>
+            <button className="action" disabled={!nodeName.trim()}>Create node</button></div>
         </form>
       </dialog>
 

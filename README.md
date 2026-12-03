@@ -1,30 +1,29 @@
 # Codeboard
 
-Codeboard is a desktop app for working out what you want to build. Describe an idea in your own words, and an AI planner helps you turn it into trees of decisions you can explore and revise on one canvas.
+Codeboard is a desktop app for working out what you want to build. Describe an idea in your own words, and an AI planner helps you turn it into nodes and the relationships between them, which you explore and revise on one canvas.
 
 We built Codeboard around the belief that as language models get better at writing code, the idea matters more. A model can build a button that says “I’ll take it.” You still have to decide what tapping it means. Does it ask the owner for permission, or does the item immediately belong to the person who tapped? Codeboard helps you work through questions like that and remember the answers as the project grows.
 
 ## An example
 
-Imagine a neighborhood swap shelf for books and board games. You decide that anyone picking up an item needs a yes from the person who listed it. Later, you have another idea.
+Imagine a life simulation game. **Life** is the first node. Under it, **Phases of life** lists Toddler stage, and **Game systems** lists the Board and Events. Toddler stage has **Story arcs**: choose your name, pick a blankie in your favourite colour, first words and so on. Picking a blankie links to the Blankie under **Inventory**, with a note that it is added to your items.
 
-> For Friday book night, I’d love a button that says “I’ll take it.” Tap it and the book is yours right away.
+Each relationship is a category, never a verb. Inventory is a node too, so you can open it and see every node that puts something in your inventory: the Board, Favourite colour, Choose favourite toy and Parents give a book.
 
-The planner points back to the pickup rule and asks how the two should fit together. You decide that Friday book night gets an exception. Books on other days and all board games still need approval.
-
-Clicking **Approval before pickup** shows everywhere that rule reaches. Books and board games inherit it, and Friday book night changes it. The app’s screens have their own tree, and the page that asks for approval stays in view too.
-
-![The Swap shelf canvas filtered by its pickup approval rule. Books and board games inherit the rule, Friday book night overrides it, and the Item page in a separate Screens tree is linked to it.](docs/images/swap-shelf-canvas.png)
+![The Life board with Toddler stage's story arcs open. Favourite colour links to Blankie under Inventory, and the Inventory node lists every node that uses it.](docs/images/life-board.png)
 
 ## How it works
 
-- **Start with a blank tree.** Give it a subject, such as game design, story lore, or architecture. A project can hold several trees side by side on one canvas. Create one from the sidebar or ask the planner for it. You can start planning before you have a codebase.
+- **Nodes and relationships.** A node has a title, a description and notes. Each of its relationships is a named category, such as Story arcs or Game systems, with a line on what it means for that node and the nodes it links to. Any node can link to any other.
+- **Categories are nodes.** A relationship is named after a node. Open that node to see every node that uses it, so Story arcs shows each phase's arcs and Inventory shows everything that adds an item.
+- **Build the view as you look.** The canvas starts with the nodes nothing links to, with every section closed. Click a section to bring out the nodes it links to. The same node can show up in several places, and selecting one marks every copy. The tree is rebuilt fresh each time you open the project.
+- **A free canvas.** Scroll or swipe with two fingers to pan in any direction, drag the empty background, and pinch or hold ⌘/Ctrl while scrolling to zoom at the pointer. There are no edges.
+- **Edit by hand.** **New node** adds a node on its own. Select a card to **Edit** its Markdown or add a **Relationship**, and use **+** on a section to add a node to it. Typing an existing title links that node instead of making a new one. Renaming a node updates every link to it, and deleting one removes its links.
 - **Think out loud.** Add something you forgot, change your mind, or ask what you might be missing. You can keep talking while the planner works. Corrections steer the relevant request, dependent questions wait for its answer, and separate ideas run in parallel.
-- **Keep shared decisions in one place.** When the same rule turns up in several branches, the planner asks whether it should become a shared default. Each child can record what differs. The planner follows links across trees when checking what a change would affect.
-- **Filter by a rule.** Every card shows its sections. Click one to see only the nodes it applies to, in every tree. Select several to see them together.
-- **See what connects.** Each node has one home. Select a card, and lines show what it connects to in every tree while the rest fades. A screen can point at the rule it shows without copying it.
-- **Zoom out.** A project opens with the whole canvas in view. Cards shrink to their titles and section names, which still filter.
-- **Review suggestions and conflicts.** Questions and answers appear in **Chat**. A separate panel shows working requests and groups proposed edits by request. Click an edit to visit its node. If it conflicts with an earlier decision, follow the link to that rule and choose a resolution or write your own. **Apply changes** saves the edits you reviewed. Other proposals stay ready unless something they rely on changed.
+- **Nothing is inherited.** A node that uses something links to it. The planner follows links in both directions when checking what a change would affect.
+- **Zoom out.** Below half size, cards shrink to their titles and section names, which still open.
+- **Show it.** Drop, paste or choose an image for a card, or ask the planner for a chart, flow or mockup. Visuals are small HTML pages that run on the card without network access. Select the card to use one, or enlarge it.
+- **Review suggestions and conflicts.** Questions and answers appear in **Chat**. A separate panel shows working requests and groups proposed edits by request. Click an edit to visit its node. If it conflicts with an earlier decision, follow the link to that node and choose a resolution or write your own. **Apply changes** saves the edits you reviewed. Other proposals stay ready unless something they rely on changed.
 
 ## Install on macOS
 
@@ -41,9 +40,9 @@ npm install
 npm start
 ```
 
-Choose **Create first tree**, give it a name, and use **Add connection** to choose your provider and model. Open **Planner** and describe what you have in mind.
+Choose **Create first node**, give it a name, and use **Add connection** to choose your provider and model. Open **Planner** and describe what you have in mind.
 
-Codeboard stores your plan locally as Markdown. Each node has a `README.md`, nested folders define the tree, and Git snapshots preserve the plan’s history.
+Codeboard stores your plan locally as Markdown. Each node is a folder with a `README.md`, and every `##` heading other than Notes is a relationship listing the nodes it links to. Images and HTML visuals sit beside the README, and Git snapshots preserve the plan’s history.
 
 ## Development
 

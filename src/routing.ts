@@ -20,7 +20,7 @@ export function workContext(p: Project, item: FeedItem): string {
         proposal: f.turn?.review?.status, edits: f.turn?.review?.edits.map(e => [e.node, e.detail]),
         conflicts: f.turn?.review?.conflicts,
       })),
-      'Honor the latest correction. For a planning change, produce one complete revised proposal against the saved tree, preserving all still-requested work and unresolved decisions. Previously applied work is already saved. Respect discarded proposals. For a question only, answer from the prior results without modifying the draft, and end with a separate @answer line.',
+      'Honor the latest correction. For a planning change, produce one complete revised proposal against the saved plan, preserving all still-requested work and unresolved decisions. Previously applied work is already saved. Respect discarded proposals. For a question only, answer from the prior results without modifying the draft, and end with a separate @answer line.',
     ].join('\n')
   }
   const candidates = p.feed.filter(f => item.candidates?.includes(f.id))
@@ -66,5 +66,5 @@ export function waitingForContext(p: Project, item: FeedItem) {
 
 export function reviewBusy(p: Project, id: string) {
   return p.feed.some(f => f.pending !== undefined &&
-    (f.revises === id || f.applies === id || f.answering === id || f.continuation?.target === id))
+    (f.revises === id || f.applies === id || f.continuation?.target === id))
 }

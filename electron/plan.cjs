@@ -1,6 +1,6 @@
 // Each project's plan is a folder in the app's data folder (plans/<project id>), with its own git
-// history. Agents read and edit it like code; the app reads it, watches it, and snapshots it around
-// every lead turn so a turn's changes can be listed (and undone when the lead asked instead).
+// history. Planner turns work in draft copies; the app reads the plan, watches it, and snapshots it
+// before each turn so a proposal can be checked against what it started from.
 const { app, BrowserWindow, ipcMain } = require('electron')
 const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
@@ -21,25 +21,70 @@ function inside(project, rel) {
   return target
 }
 // The plan's history is its own repository, committed as the app (never as you).
+// Files a proposal adds exist only as loose objects until it is applied, so nothing may prune them.
+const gitArgs = (dir, args) => ['-c', 'user.name=Codeboard', '-c', 'user.email=plan@codeboard.local', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'gc.pruneExpire=never', '-C', dir, ...args]
 const gitRaw = (dir, ...args) =>
-  execFileSync('git', ['-c', 'user.name=Codeboard', '-c', 'user.email=plan@codeboard.local', '-c', 'commit.gpgsign=false', '-C', dir, ...args], {
+  execFileSync('git', gitArgs(dir, args), {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 64 * 1024 * 1024,
   })
 const git = (dir, ...args) => gitRaw(dir, ...args).trim()
 
-function readTree(root) {
+// ─── Images and HTML visuals beside a node's README ─────────────────────────
+// A README travels as its text. These files travel as the id of their content in the plan's repository.
+const ASSET = /\.(png|jpe?g|gif|webp|avif|svg|html)$/i
+const ASSET_ID = /^[0-9a-f]{40,64}$/
+const MAX_IMAGE = 10 * 1024 * 1024
+const MAX_VISUAL = 512 * 1024
+const isAsset = (name) => ASSET.test(name) && !/[\n"]/.test(name)
+const fitsAsset = (name, size) => size > 0 && size <= (/\.html$/i.test(name) ? MAX_VISUAL : MAX_IMAGE)
+const blob = (project, id) => {
+  if (!ASSET_ID.test(String(id))) throw new Error('Bad file id')
+  return execFileSync('git', gitArgs(dirOf(project), ['cat-file', 'blob', id]), { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: MAX_IMAGE + 1024 })
+}
+const contentOf = (project, rel, text) => (isAsset(rel) ? blob(project, text) : text)
+
+const known = new Map()
+/** Content ids for files on disk, storing any the repository has not seen. */
+function assetIds(project, files) {
+  const fresh = files.filter((file) => {
+    const s = fs.statSync(file, { throwIfNoEntry: false })
+    const stamp = s && [s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':')
+    if (stamp && known.get(file)?.stamp === stamp) return false
+    known.delete(file)
+    if (stamp) known.set(file, { stamp })
+    return !!stamp
+  })
+  if (fresh.length) {
+    try {
+      const ids = execFileSync('git', gitArgs(dirOf(project), ['hash-object', '-w', '--no-filters', '--stdin-paths']), {
+        input: fresh.join('\n') + '\n', encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+      }).trim().split('\n')
+      fresh.forEach((file, i) => { known.get(file).id = ids[i] })
+    } catch (error) {
+      for (const file of fresh) known.delete(file)
+      throw error
+    }
+  }
+  return new Map(files.flatMap((file) => (known.get(file)?.id ? [[file, known.get(file).id]] : [])))
+}
+
+/** Every node file and the images and visuals beside them. */
+function readTree(root, project) {
   const out = []
+  const assets = []
   const walk = (dir) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (e.name.startsWith('.')) continue
       const full = path.join(dir, e.name)
       if (e.isDirectory()) walk(full)
       else if (e.isFile() && e.name.toLowerCase() === 'readme.md') out.push({ path: path.relative(root, full).split(path.sep).join('/'), text: fs.readFileSync(full, 'utf8') })
+      else if (e.isFile() && isAsset(e.name) && fitsAsset(e.name, fs.statSync(full, { throwIfNoEntry: false })?.size ?? 0)) assets.push(full)
     }
   }
   if (fs.existsSync(root)) walk(root)
+  for (const [full, id] of assetIds(project, assets)) out.push({ path: path.relative(root, full).split(path.sep).join('/'), text: id })
   return out
 }
 
@@ -60,7 +105,7 @@ const indexFiles = files => new Map(files.map(f => [f.path, f.text]))
 
 // Keep the review recoverable even if the app closes between two node writes.
 const journalOf = project => path.join(dirOf(project), '.git', 'codeboard-applying.json')
-function replaceText(file, text) {
+function replaceFile(file, text) {
   if (text === null) { fs.rmSync(file, { force: true }); return }
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temp = path.join(path.dirname(file), '.codeboard-' + require('node:crypto').randomUUID())
@@ -74,8 +119,8 @@ function recoverReview(project) {
   if (!fs.existsSync(journal)) return
   for (const edit of JSON.parse(fs.readFileSync(journal, 'utf8'))) {
     const file = inside(project, edit.path)
-    const current = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null
-    if (current === edit.text) replaceText(file, edit.before)
+    const current = !fs.existsSync(file) ? null : isAsset(edit.path) ? assetIds(project, [file]).get(file) : fs.readFileSync(file, 'utf8')
+    if (current === edit.text) replaceFile(file, edit.before === null ? null : contentOf(project, edit.path, edit.before))
   }
   fs.unlinkSync(journal)
 }
@@ -86,7 +131,7 @@ const ops = {
     const dir = dirOf(project)
     fs.mkdirSync(dir, { recursive: true })
     if (!fs.existsSync(path.join(dir, '.git'))) git(dir, 'init', '-q')
-    if (Array.isArray(files) && !readTree(dir).length) {
+    if (Array.isArray(files) && !readTree(dir, project).length) {
       for (const f of files) {
         const at = inside(project, f.path)
         fs.mkdirSync(path.dirname(at), { recursive: true })
@@ -98,14 +143,52 @@ const ops = {
   },
   read({ project }) {
     recoverReview(project)
-    return readTree(dirOf(project))
+    return readTree(dirOf(project), project)
   },
-  write({ project, path: rel, text, bytes }) {
+  write({ project, path: rel, text }) {
     const at = inside(project, rel)
     fs.mkdirSync(path.dirname(at), { recursive: true })
-    if (bytes) fs.writeFileSync(at, Buffer.from(bytes))
-    else fs.writeFileSync(at, String(text ?? ''))
+    fs.writeFileSync(at, String(text ?? ''))
     return { path: path.relative(dirOf(project), at).split(path.sep).join('/') }
+  },
+  /** Put new files beside a node and show them on it, unless its README changed since `before` was read. */
+  attach({ project, path: rel, before, text, files }) {
+    const readme = inside(project, rel)
+    if (!/(^|[/\\])readme\.md$/i.test(readme) || !fs.existsSync(readme) || fs.readFileSync(readme, 'utf8') !== before) throw new Error('This node changed. Add the file again.')
+    const added = files.map(({ name, bytes }) => {
+      if (path.basename(name) !== name || name.startsWith('.') || !isAsset(name)) throw new Error('Only images and HTML files can be added')
+      if (!fitsAsset(name, bytes.byteLength)) throw new Error(/\.html$/i.test(name) ? 'HTML files can be up to 512 KB' : 'Images can be up to 10 MB')
+      const at = path.join(path.dirname(readme), name)
+      if (fs.existsSync(at)) throw new Error(name + ' is already there')
+      return { at, bytes: Buffer.from(bytes) }
+    })
+    try {
+      for (const { at, bytes } of added) fs.writeFileSync(at, bytes, { flag: 'wx' })
+      replaceFile(readme, String(text))
+    } catch (error) {
+      for (const { at } of added) fs.rmSync(at, { force: true })
+      throw error
+    }
+    ops.snapshot({ project, message: 'Add ' + files.map((f) => f.name).join(', ') })
+    return true
+  },
+  /**
+   * Edits made by hand: write or remove several node files together, unless one changed since it was read
+   * (`before` is its text then, or null for a file that should not exist yet).
+   */
+  edit({ project, changes, message }) {
+    const checked = changes.map(({ path: rel, before, text }) => {
+      const parts = String(rel).split('/')
+      const name = parts.at(-1)
+      if ((name.toLowerCase() !== 'readme.md' && !(text === null && isAsset(name))) || parts.some(p => !p || p.startsWith('.') || p.includes('\\'))) throw new Error('Invalid node path')
+      const at = inside(project, rel)
+      const current = fs.existsSync(at) ? (isAsset(name) ? assetIds(project, [at]).get(at) : fs.readFileSync(at, 'utf8')) : null
+      if (current !== before) throw new Error('This node changed. Try again.')
+      return { at, text }
+    })
+    for (const { at, text } of checked) replaceFile(at, text === null ? null : String(text))
+    ops.snapshot({ project, message: message || 'Edit the plan' })
+    return true
   },
   /** Commit whatever is there now. Returns the commit to come back to. */
   snapshot({ project, message }) {
@@ -118,10 +201,12 @@ const ops = {
   readAt({ project, commit }) {
     const dir = dirOf(project)
     if (!/^[0-9a-f]{7,40}$/.test(String(commit))) throw new Error('Bad snapshot')
-    const names = gitRaw(dir, 'ls-tree', '-rz', '--name-only', commit)
-      .split('\0')
-      .filter((n) => /(^|\/)README\.md$/i.test(n) && !n.split('/').some((s) => s.startsWith('.')))
-    return names.map((n) => ({ path: n, text: gitRaw(dir, 'show', `${commit}:${n}`) }))
+    return gitRaw(dir, 'ls-tree', '-rlz', commit).split('\0').flatMap((row) => {
+      const [, mode, id, size, name] = /^(\d+) \w+ ([0-9a-f]+) +(\S+)\t([\s\S]+)$/.exec(row) ?? []
+      if (!name || name.split('/').some((s) => s.startsWith('.'))) return []
+      if (/(^|\/)README\.md$/i.test(name)) return [{ path: name, text: gitRaw(dir, 'show', `${commit}:${name}`) }]
+      return mode.startsWith('100') && isAsset(name) && fitsAsset(name, Number(size)) ? [{ path: name, text: id }] : []
+    })
   },
   prepareDraft({ project, message, work, inherit, round = 1 }) {
     const dir = draftDir(project, work)
@@ -137,36 +222,38 @@ const ops = {
     for (const f of files) {
       const at = path.join(dir, f.path)
       fs.mkdirSync(path.dirname(at), { recursive: true })
-      fs.writeFileSync(at, f.text)
+      fs.writeFileSync(at, contentOf(project, f.path, f.text))
     }
     const inherited = !!inherit && /^[0-9a-f]{7,40}$/.test(inherit.base) && git(dirOf(project), 'rev-parse', base + '^{tree}') === git(dirOf(project), 'rev-parse', inherit.base + '^{tree}')
     if (inherited) {
       for (const edit of inherit.edits) {
         const target = path.join(dir, path.relative(dirOf(project), inside(project, edit.path)))
-        replaceText(target, edit.text)
+        replaceFile(target, edit.text === null ? null : contentOf(project, edit.path, edit.text))
       }
     }
     if (work) prepared.set(dir, { round, base, inherited })
     return { base, dir, files, inherited }
   },
   readDraft({ project, work }) {
-    return readTree(draftDir(project, work))
+    return readTree(draftDir(project, work), project)
   },
   applyReview({ project, base, edits, depends = [] }) {
     const baseline = indexFiles(ops.readAt({ project, commit: base }))
     for (const edit of edits) {
       const parts = edit.path.split('/')
-      if (parts.pop()?.toLowerCase() !== 'readme.md' || parts.some(p => !p || p.startsWith('.') || p.includes('\\'))) throw new Error('Invalid node path')
+      const name = parts.at(-1)
+      const asset = isAsset(name)
+      if ((name.toLowerCase() !== 'readme.md' && !asset) || parts.some(p => !p || p.startsWith('.') || p.includes('\\'))) throw new Error('Invalid node path')
       inside(project, edit.path)
-      if (edit.text !== null && typeof edit.text !== 'string') throw new Error('Invalid node content')
+      if (edit.text !== null && (typeof edit.text !== 'string' || (asset && !ASSET_ID.test(edit.text)))) throw new Error('Invalid node content')
     }
     const current = indexFiles(ops.read({ project }))
     if (edits.every(edit => (current.get(edit.path) ?? null) === edit.text)) return 'applied'
     if ([...edits.map(edit => edit.path), ...depends].some(p => current.get(p) !== baseline.get(p))) return 'stale'
     const journal = journalOf(project)
-    replaceText(journal, JSON.stringify(edits.map(edit => ({ ...edit, before: current.get(edit.path) ?? null }))))
+    replaceFile(journal, JSON.stringify(edits.map(edit => ({ ...edit, before: current.get(edit.path) ?? null }))))
     try {
-      for (const edit of edits) replaceText(inside(project, edit.path), edit.text)
+      for (const edit of edits) replaceFile(inside(project, edit.path), edit.text === null ? null : contentOf(project, edit.path, edit.text))
       ops.snapshot({ project, message: 'Apply reviewed plan' })
       fs.unlinkSync(journal)
     } catch (error) {
@@ -174,14 +261,6 @@ const ops = {
       throw error
     }
     return 'applied'
-  },
-  /** Put the folder back the way it was at a snapshot (used when the lead asked instead of changing it). */
-  restore({ project, commit }) {
-    const dir = dirOf(project)
-    if (!/^[0-9a-f]{7,40}$/.test(String(commit))) throw new Error('Bad snapshot')
-    git(dir, 'read-tree', '--reset', '-u', commit)
-    git(dir, 'clean', '-qfd')
-    return true
   },
 }
 
@@ -223,4 +302,4 @@ function servePlan() {
   })
 }
 
-module.exports = { servePlan, plansDir, inside, ops }
+module.exports = { servePlan, plansDir, inside, ops, blob, isAsset }

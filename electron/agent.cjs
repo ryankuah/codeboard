@@ -332,7 +332,7 @@ function discoverCodexModels(bin, env, signal) {
       id: 1,
       method: 'initialize',
       params: {
-        clientInfo: { name: 'codeboard', title: 'Codeboard', version: '0.1.0' },
+        clientInfo: { name: 'codeboard', title: 'Codeboard', version: require('../package.json').version },
         capabilities: { experimentalApi: true },
       },
     })

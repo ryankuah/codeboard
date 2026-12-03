@@ -3,6 +3,9 @@ const path = require('node:path')
 const { createAgentBridge } = require('./agent.cjs')
 const { serveFiles } = require('./files.cjs')
 const { servePlan } = require('./plan.cjs')
+const { registerAssets, serveAssets, SCHEME } = require('./assets.cjs')
+
+registerAssets()
 
 if (process.env.CODEBOARD_DATA_DIR)
   app.setPath('userData', process.env.CODEBOARD_DATA_DIR)
@@ -29,6 +32,10 @@ function openWindow() {
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
+  // A visual can only ever show plan files.
+  window.webContents.on('will-frame-navigate', (event) => {
+    if (!event.isMainFrame && !event.url.startsWith(SCHEME + ':')) event.preventDefault()
+  })
   window.loadFile(path.join(__dirname, '../dist/index.html'))
 }
 
@@ -58,6 +65,7 @@ app.on('before-quit', () => agent.close())
 app.whenReady().then(() => {
   serveFiles()
   servePlan()
+  serveAssets()
   const canUpdate = app.isPackaged && process.platform === 'darwin'
   const check = canUpdate && require('./updates.cjs').createUpdates(
     require('electron-updater').autoUpdater, options => dialog.showMessageBox(options), app.getVersion(),
