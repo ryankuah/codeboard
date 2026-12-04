@@ -11,8 +11,9 @@ import type { ProviderStatus } from './live'
 import { loadPlan } from './lead'
 import { isAsset, slug } from './planfs'
 import { revealKeys } from './graph'
-import type { Review } from './review'
-import { previewAreas, previewAssets, previewMarks, unresolved } from './review'
+import { unresolved } from './review'
+import { decide, overlay, pendingEdits } from './suggest'
+import type { Suggestion } from './suggest'
 import { reviewBusy } from './routing'
 import { PlannerChat } from './nodechat'
 import { ConnectionPanel, ConnectionsModal } from './connections'
@@ -58,12 +59,11 @@ function App() {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [hereMap, setHereMap] = useState<Record<string, string>>({})
   const [chatOpen, setChatOpen] = useState(() => localStorage.getItem('codeboard.planner.collapsed') !== 'true')
-  const [inspection, setInspection] = useState<{ id: string; status: Review['status'] }>()
   const [reveal, setReveal] = useState(0)
+  const [showing, setShowing] = useState<{ ids: string[]; n: number }>()
   function toggleChat(open: boolean) {
     setChatOpen(open)
     localStorage.setItem('codeboard.planner.collapsed', String(!open))
-    if (!open) setInspection(undefined)
   }
   const [creating, setCreating] = useState<string>()
   const [nodeName, setNodeName] = useState('')
@@ -184,16 +184,13 @@ function App() {
   }
 
   const turns = p.feed.filter(f => f.role === 'lead')
-  const inspectedTurn = p.feed.find(f => f.id === inspection?.id)
-  const review = inspectedTurn?.turn?.review
-  const preview = review && review.status === inspection?.status ? review : undefined
-  const areas = useMemo(() => preview ? previewAreas(p.areas, preview) : p.areas, [p.areas, preview])
-  const assets = useMemo(() => preview ? previewAssets(p.assets, preview) : p.assets, [p.assets, preview])
+  // Open proposals are drawn on the board where they would go.
+  const view = useMemo(() => overlay(p.areas, p.assets, p.feed, id => reviewBusy(p, id)), [p])
+  const areas = view.areas
   const places = new Map<string, string>(areas.map(x => [x.id, x.name]))
   const here = places.has(hereMap[p.id]) ? hereMap[p.id] : undefined
-  // A node that exists only in a preview cannot be written to yet.
-  const wanted = preview ? inspectedTurn?.here : here
-  const target = p.areas.some(x => x.id === wanted) ? wanted : undefined
+  // A suggested node cannot be written to until it is accepted.
+  const target = p.areas.some(x => x.id === here) ? here : undefined
   const hereTitle = target ? places.get(target)! : p.name
   const draftKey = JSON.stringify([p.id, creation])
   const draft = drafts[draftKey] ?? ''
@@ -203,11 +200,11 @@ function App() {
     const list = old[p.id] ?? []
     return { ...old, [p.id]: list.includes(key) ? list.filter(k => k !== key) : [...list, key] }
   })
-  const focus = (id: string, addChild = false, revealNode = false, visibleAreas = areas) => {
+  const focus = (id: string, addChild = false, revealNode = false) => {
     setCreation(addChild ? { under: id } : undefined)
     setHereMap((old) => ({ ...old, [p.id]: id }))
     if (!revealNode) return
-    const keys = revealKeys(visibleAreas, id)
+    const keys = revealKeys(areas, id)
     if (keys.length) setOpened(old => ({ ...old, [p.id]: [...new Set([...(old[p.id] ?? []), ...keys])] }))
     setReveal(n => n + 1)
   }
@@ -252,7 +249,7 @@ function App() {
       fail(e instanceof Error ? e.message : String(e))
     }
   }
-  const canAttach = agent && !preview
+  const canAttach = !!agent
   const canEdit = canAttach && !!p.live?.planDir
   async function saveEdits(changes: Parameters<NonNullable<typeof agent>['plan']['edit']>[1], message: string) {
     const project = p.id
@@ -275,14 +272,41 @@ function App() {
 
   function resetChatView() {
     setCreation(undefined)
-    setInspection(undefined)
   }
-  function visit(item: FeedItem, id: string, showPreview: boolean) {
-    const proposal = showPreview ? item.turn?.review : undefined
-    const visible = proposal ? previewAreas(p.areas, proposal) : p.areas
-    if (!visible.some(a => a.id === id)) return
-    setInspection(proposal ? { id: item.id, status: proposal.status } : undefined)
-    focus(id, false, true, visible)
+  function visit(id: string) {
+    if (areas.some(a => a.id === id)) focus(id, false, true)
+  }
+  const suggested = (item: string) => [...view.nodes].filter(([, s]) => s.item === item).map(([id]) => id)
+  const openTo = (ids: string[]) => {
+    const keys = ids.flatMap(id => revealKeys(areas, id))
+    if (keys.length) setOpened(old => ({ ...old, [p.id]: [...new Set([...(old[p.id] ?? []), ...keys])] }))
+  }
+  function showSuggestions(item: FeedItem) {
+    const ids = suggested(item.id)
+    openTo(ids)
+    setShowing({ ids, n: Date.now() })
+  }
+  // A proposal that arrives opens the sections its suggestions sit in. After a restart every section starts closed,
+  // and closed sections holding suggestions are marked.
+  const opening = useRef<Set<string>>(undefined)
+  opening.current ??= new Set(ws.projects.flatMap(x => x.feed.filter(f => f.turn?.review?.status === 'ready').map(f => f.id)))
+  useEffect(() => {
+    const fresh = p.feed.filter(f => f.turn?.review?.status === 'ready' && !opening.current!.has(f.id))
+    for (const f of fresh) opening.current!.add(f.id)
+    openTo(fresh.flatMap(f => suggested(f.id)))
+  }, [p.feed])
+  function decideSuggestion(s: Suggestion, choice: 'accept' | 'reject') {
+    update(project => {
+      if (reviewBusy(project, s.item)) return project
+      const out = structuredClone(project)
+      const source = out.feed.find(f => f.id === s.item)
+      const review = source?.turn?.review
+      if (!source || review?.status !== 'ready') return project
+      if (choice === 'reject') { decide(review, s.paths, 'rejected'); return out }
+      if (review.conflicts.length) return project
+      const paths = pendingEdits(review).filter(e => s.paths.includes(e.path)).map(e => e.path)
+      return paths.length ? ask(out, 'Accept suggestion', { here: source.here, applies: source.id, accepts: paths }).p : project
+    })
   }
   function reviewAction(item: FeedItem, action: 'apply' | 'revise' | 'discard') {
     if (action === 'revise') {
@@ -295,7 +319,7 @@ function App() {
       const source = out.feed.find(f => f.id === item.id)
       const review = source?.turn?.review
       if (!source || !review || !['ready', 'stale'].includes(review.status)) return project
-      if (action === 'discard') { review.status = 'discarded'; return out }
+      if (action === 'discard') { decide(review, review.edits.map(e => e.path), 'rejected'); return out }
       if (unresolved(review)) return project
       if (action === 'apply' && (review.status !== 'ready' || review.conflicts.length)) return project
       return ask(out, action === 'apply' ? 'Apply changes' : source.message!, {
@@ -369,14 +393,14 @@ function App() {
         {saveError && <div className="receipt" role="alert">Local saving is unavailable</div>}
         {areas.length || p.seeds?.length || p.feed.length ?
           <div className="body">
-            <Canvas key={p.id} p={{ ...p, areas, assets }} here={here} opened={openedHere} onToggle={toggleSection}
+            <Canvas key={p.id} p={{ ...p, areas, assets: view.assets }} here={here} opened={openedHere} onToggle={toggleSection}
               onSelect={id => { if (id) focus(id); else { setCreation(undefined); setHereMap(old => ({ ...old, [p.id]: '' })) } }}
-              reveal={reveal} preview={preview && previewMarks(preview)}
+              reveal={reveal} suggestions={view} onDecide={decideSuggestion} showing={showing}
               onAttach={canAttach ? attach : undefined}
               onEdit={canEdit ? setEditing : undefined}
-              onToggleChat={() => toggleChat(!chatOpen)} onExitPreview={() => setInspection(undefined)}
-              chat={chatOpen && <PlannerChat key={p.id} project={p.name} turns={turns} areas={p.areas}
-                isBusy={id => reviewBusy(p, id)} onClose={() => toggleChat(false)} onVisit={visit} onAction={reviewAction} onAnswer={answer}
+              onToggleChat={() => toggleChat(!chatOpen)}
+              chat={chatOpen && <PlannerChat key={p.id} project={p.name} turns={turns} areas={areas}
+                isBusy={id => reviewBusy(p, id)} onClose={() => toggleChat(false)} onVisit={visit} onShow={showSuggestions} onAction={reviewAction} onAnswer={answer}
                 onResume={paused.has(p.id) && turns.some(f => f.pending !== undefined && !f.applies && f.leadRun === undefined) ? () => {
                   if (!ws.activeConnection) { manage(); return }
                   resumePlanning()

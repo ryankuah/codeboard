@@ -1,15 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, ArrowUpRight, Check, ChevronRight, FilePenLine, ListChecks, Loader, MessageSquare, PanelRightClose, Plus, Trash2 } from 'lucide-react'
+import { AlertTriangle, ArrowUpRight, Check, ChevronRight, ListChecks, Loader, MessageSquare, PanelRightClose, Sparkles } from 'lucide-react'
 import type { Area, FeedItem } from './model'
 import type { Decision } from './review'
 import { NodeText } from './text'
 import { unresolved } from './review'
+import { pendingEdits } from './suggest'
 
 type Props = {
   project: string; turns: FeedItem[]; areas: Area[]; isBusy: (id: string) => boolean; children: React.ReactNode
   onResume?: () => void
   onClose: () => void
-  onVisit: (item: FeedItem, node: string, preview: boolean) => void
+  onVisit: (node: string) => void
+  /** Open the way to a request's suggestions on the board and fit them on screen. */
+  onShow: (item: FeedItem) => void
   onAnswer: (item: FeedItem, index: number, answer: string) => void
   onAction: (item: FeedItem, action: 'apply' | 'revise' | 'discard') => void
 }
@@ -33,7 +36,7 @@ function ConflictRow({ conflict, name, locked, onVisit, onAnswer }: {
   </section>
 }
 
-export function PlannerChat({ project, turns, areas, isBusy, children, onClose, onResume, onVisit, onAnswer, onAction }: Props) {
+export function PlannerChat({ project, turns, areas, isBusy, children, onClose, onResume, onVisit, onShow, onAnswer, onAction }: Props) {
   const conversation = useRef<HTMLDivElement>(null)
   const answers = turns.filter(f => f.turn?.kind === 'answer')
   useEffect(() => {
@@ -53,9 +56,12 @@ export function PlannerChat({ project, turns, areas, isBusy, children, onClose, 
   }
   function reviewItem(f: FeedItem) {
     const busy = isBusy(f.id)
+    // Once the proposal is being updated, its answered conflicts have done their job.
+    const updating = busy && turns.some(t => t.pending !== undefined && (t.revises === f.id || t.continuation?.target === f.id))
     const predecessor = turns.find(t => t.id === f.continuation?.target)
     const review = f.turn?.review
     const editable = !!review && ['ready', 'stale'].includes(review.status)
+    const pending = review ? pendingEdits(review) : []
     return <section className="review-request" key={f.id} aria-label={f.message}>
       <h3 className="request-title">{f.message}</h3>
       {predecessor && <small className="thread-origin">Follow-up to “{predecessor.message}”</small>}
@@ -65,26 +71,36 @@ export function PlannerChat({ project, turns, areas, isBusy, children, onClose, 
         <details className="breakdown"><summary>Request details</summary><p className="review-summary"><NodeText text={f.text} /></p>
           {!!review.steps.length && <ol>{review.steps.map((s, i) => <li key={i}>{s}</li>)}</ol>}
         </details>
-        {!!review.edits.length && <div className="review-group"><h4>{review.status === 'applied' ? 'Applied changes' : 'Suggestions'} <span>{review.edits.length}</span></h4>
+        {review.status === 'ready' && !!pending.length && <button className="board-link" onClick={() => onShow(f)}>
+          <Sparkles size={14} /><span>{pending.length === 1 ? '1 suggestion' : pending.length + ' suggestions'} on the board</span><ChevronRight size={14} />
+        </button>}
+        {!editable && !!review.edits.length && <details className="breakdown"><summary>Changes {review.edits.length}</summary>
           {review.edits.map(edit => {
-            const Icon = edit.kind === 'Add' ? Plus : edit.kind === 'Remove' ? Trash2 : FilePenLine
-            const preview = editable || !names.has(edit.node)
+            const outcome = edit.state === 'accepted' ? 'Accepted' : edit.state === 'rejected' ? 'Rejected' : edit.kind
             return <button key={edit.path} className="edit-row" title={edit.node}
-              aria-label={edit.kind + ' ' + edit.name} onClick={() => onVisit(f, edit.node, preview)}>
-              <Icon size={14} /><span><small>{edit.kind}</small><strong>{edit.name}</strong>{edit.detail && <span className="edit-detail">{edit.detail}</span>}</span><ChevronRight size={14} />
+            aria-label={outcome + ' ' + edit.name} onClick={() => onVisit(edit.node)}>
+            <span><small>{outcome}</small><strong>{edit.name}</strong>
+              {edit.detail && <span className="edit-detail">{edit.detail}</span>}</span><ChevronRight size={14} />
             </button>
           })}
-        </div>}
-        {!!review.conflicts.length && <div className="review-group"><h4>Conflicts <span>{review.conflicts.length}</span></h4>
-          {review.conflicts.map((c, i) => <ConflictRow key={i} conflict={c} name={names.get(c.node) ?? c.node}
-            locked={!editable || busy} onVisit={() => onVisit(f, c.node, false)} onAnswer={answer => onAnswer(f, i, answer)} />)}
-        </div>}
-        {editable ? <div className="review-actions">
-          <button className="action" disabled={busy || !!unresolved(review)}
+        </details>}
+        {updating ? <p className="review-updating" role="status"><Loader size={13} className="spin" />
+          {review.conflicts.length ? 'Updating the proposal with your answers…' : 'Updating the proposal…'}</p>
+        : !!review.conflicts.length && (editable
+          ? <div className="review-group"><h4>Conflicts <span>{review.conflicts.length}</span></h4>
+            {review.conflicts.map((c, i) => <ConflictRow key={i} conflict={c} name={names.get(c.node) ?? c.node}
+              locked={busy} onVisit={() => onVisit(c.node)} onAnswer={answer => onAnswer(f, i, answer)} />)}
+          </div>
+          : <details className="breakdown"><summary>Conflicts {review.conflicts.length}</summary>
+            {review.conflicts.map((c, i) => <ConflictRow key={i} conflict={c} name={names.get(c.node) ?? c.node}
+              locked onVisit={() => onVisit(c.node)} onAnswer={() => undefined} />)}
+          </details>)}
+        {editable ? !updating && <div className="review-actions">
+          {(review.conflicts.length > 0 || review.status === 'stale' || pending.length > 0) && <button className="action" disabled={busy || !!unresolved(review)}
             onClick={() => onAction(f, review.conflicts.length || review.status === 'stale' ? 'revise' : 'apply')}>
-            {review.status === 'stale' ? 'Refresh proposal' : review.conflicts.length ? 'Update proposal' : 'Apply changes'}
-          </button>
-          <button className="discard" disabled={busy} onClick={() => onAction(f, 'discard')}>Discard</button>
+            {review.status === 'stale' ? 'Refresh proposal' : review.conflicts.length ? 'Update proposal' : 'Accept all'}
+          </button>}
+          <button className="discard" disabled={busy} onClick={() => onAction(f, 'discard')}>{pending.length ? 'Reject all' : 'Discard'}</button>
           {!!unresolved(review) && <small>{unresolved(review)} unresolved</small>}
         </div> : <p className="review-state">{review.status === 'applied' && <Check size={13} />}{review.status === 'applied' ? 'Applied' : review.status === 'discarded' ? 'Discarded' : 'Revised'}</p>}
       </>}

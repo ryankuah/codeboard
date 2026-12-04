@@ -97,6 +97,8 @@ export type FeedItem = {
   inheritedFrom?: string
   revises?: string
   applies?: string
+  /** The files of `applies` to accept. All of its open edits when absent. */
+  accepts?: string[]
   snap?: string
   turn?: import('./lead.ts').Turn
   create?: { under?: string }
@@ -132,7 +134,7 @@ export function newProject(name: string): Project {
 export function ask(
   project: Project,
   text: string,
-  at: Pick<FeedItem, 'here' | 'create' | 'revises' | 'applies'> = {},
+  at: Pick<FeedItem, 'here' | 'create' | 'revises' | 'applies' | 'accepts'> = {},
   now = Date.now(),
   id = uid(),
 ): { p: Project; id: string } {
@@ -149,6 +151,7 @@ export function ask(
   }
   if (at.revises) item.revises = at.revises
   if (at.applies) item.applies = at.applies
+  if (at.accepts) item.accepts = [...at.accepts]
   if (at.create) item.create = { ...at.create }
   feed.push(item)
   return { p: { ...project, feed }, id }

@@ -376,7 +376,7 @@ test('a proposal goes stale only when something it edits or depends on changed',
     const base = await plan.snapshot('p', 'base')
     await plan.write('p', changed.path, { text: changed.text })
     const depends = dependencyPaths(LIFE, await plan.read('p'), review)
-    const result = await plan.applyReview('p', base, review.edits, depends)
+    const { status: result } = await plan.applyReview('p', base, review.edits, depends)
     assert.equal(plan.files('p').get(changed.path), changed.text, 'the other edit is kept')
     return result
   }

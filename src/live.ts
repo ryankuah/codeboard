@@ -5,6 +5,7 @@ import type { Connection, FeedItem, Project, ProviderKind, Workspace } from './m
 import { loadPlan, parseReply, turnPrompt } from './lead.ts'
 import { assetName, embedInFile, readmeOf } from './planfs.ts'
 import { buildReview, dependencyPaths, readAnnotations, unchangedDraft, unresolved } from './review.ts'
+import { decide, pendingEdits } from './suggest.ts'
 import type { PlanFile, PlanStore } from './planfs.ts'
 
 // ─── Agent bridge ────────────────────────────────────────────────────────────
@@ -258,17 +259,22 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
       run: async (b) => {
         if (next.applies) {
           const review = p.feed.find(x => x.id === next.applies)?.turn?.review
-          const allowed = review && review.status === 'ready' && !review.conflicts.length && review.edits.length
-          const status = allowed ? await b.plan.applyReview(p.id, review.base, review.edits.map(({ path, text }) => ({ path, text })),
-            dependencyPaths(await b.plan.readAt(p.id, review.base), await b.plan.read(p.id), review)) : undefined
+          const pending = review ? pendingEdits(review) : []
+          const chosen = next.accepts ? pending.filter(e => next.accepts!.includes(e.path)) : pending
+          const allowed = review && review.status === 'ready' && !review.conflicts.length && chosen.length
+          const result = allowed ? await b.plan.applyReview(p.id, review.base, chosen.map(({ path, text }) => ({ path, text })),
+            dependencyPaths(await b.plan.readAt(p.id, review.base), await b.plan.read(p.id), { ...review, edits: pending })) : undefined
           const files = await b.plan.read(p.id)
           return project => {
             const out = loadPlan(project, files)
             const source = out.feed.find(x => x.id === next.applies)?.turn?.review
-            if (source && status) source.status = status
+            if (source && result?.status === 'applied') {
+              if (result.base) source.base = result.base
+              decide(source, chosen.map(e => e.path), 'accepted')
+            } else if (source && result) source.status = result.status
             const item = out.feed.find(x => x.id === next.id)!
             delete item.pending
-            item.text = status === 'applied' ? 'Changes applied.' : status === 'stale' ? 'The plan changed. Refresh the proposal before applying it.' : 'This proposal needs review.'
+            item.text = result?.status === 'applied' ? 'Changes applied.' : result?.status === 'stale' ? 'The plan changed. Refresh the proposal before applying it.' : 'This proposal needs review.'
             return out
           }
         }
@@ -295,7 +301,7 @@ export function jobsFor(p: Project, connection: Connection | undefined, now: num
         }
         const previousItem = lineage.filter(f => f.turn?.review).at(-1)
         const previous = previousItem?.turn?.review
-        const inherit = previous?.status === 'ready' ? previous : undefined
+        const inherit = previous?.status === 'ready' ? { base: previous.base, edits: pendingEdits(previous) } : undefined
         const round = next.continuation ? 2 : 1
         const draft = await b.plan.prepareDraft(p.id, 'Plan: ' + (next.message ?? '').slice(0, 120), next.id, inherit, round)
         const current = loadPlan(p, draft.files)

@@ -248,19 +248,21 @@ const ops = {
       if (edit.text !== null && (typeof edit.text !== 'string' || (asset && !ASSET_ID.test(edit.text)))) throw new Error('Invalid node content')
     }
     const current = indexFiles(ops.read({ project }))
-    if (edits.every(edit => (current.get(edit.path) ?? null) === edit.text)) return 'applied'
-    if ([...edits.map(edit => edit.path), ...depends].some(p => current.get(p) !== baseline.get(p))) return 'stale'
+    // The snapshot after applying is the proposal's new base, so the rest of it can be accepted later.
+    if (edits.every(edit => (current.get(edit.path) ?? null) === edit.text)) return { status: 'applied', base: ops.snapshot({ project, message: 'Apply reviewed plan' }) }
+    if ([...edits.map(edit => edit.path), ...depends].some(p => current.get(p) !== baseline.get(p))) return { status: 'stale' }
     const journal = journalOf(project)
     replaceFile(journal, JSON.stringify(edits.map(edit => ({ ...edit, before: current.get(edit.path) ?? null }))))
+    let after
     try {
       for (const edit of edits) replaceFile(inside(project, edit.path), edit.text === null ? null : contentOf(project, edit.path, edit.text))
-      ops.snapshot({ project, message: 'Apply reviewed plan' })
+      after = ops.snapshot({ project, message: 'Apply reviewed plan' })
       fs.unlinkSync(journal)
     } catch (error) {
       recoverReview(project)
       throw error
     }
-    return 'applied'
+    return { status: 'applied', base: after }
   },
 }
 

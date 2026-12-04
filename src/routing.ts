@@ -17,10 +17,13 @@ export function workContext(p: Project, item: FeedItem): string {
       'This message continues the following work, oldest first:',
       ...prior.map(f => JSON.stringify({
         request: f.message, node: f.here, create: f.create, reply: f.turn?.reply,
-        proposal: f.turn?.review?.status, edits: f.turn?.review?.edits.map(e => [e.node, e.detail]),
+        proposal: f.turn?.review?.status,
+        edits: f.turn?.review?.edits.filter(e => !e.state).map(e => [e.node, e.detail]),
+        saved: f.turn?.review?.edits.filter(e => e.state === 'accepted').map(e => [e.node, e.detail]),
+        rejected: f.turn?.review?.edits.filter(e => e.state === 'rejected').map(e => [e.node, e.detail]),
         conflicts: f.turn?.review?.conflicts,
       })),
-      'Honor the latest correction. For a planning change, produce one complete revised proposal against the saved plan, preserving all still-requested work and unresolved decisions. Previously applied work is already saved. Respect discarded proposals. For a question only, answer from the prior results without modifying the draft, and end with a separate @answer line.',
+      'Honor the latest correction. For a planning change, produce one complete revised proposal against the saved plan, preserving all still-requested work and unresolved decisions. Previously applied work, and edits listed as saved, are already in the plan. Leave out edits the user rejected and respect discarded proposals. For a question only, answer from the prior results without modifying the draft, and end with a separate @answer line.',
     ].join('\n')
   }
   const candidates = p.feed.filter(f => item.candidates?.includes(f.id))

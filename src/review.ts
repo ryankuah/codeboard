@@ -1,10 +1,13 @@
-import type { Area } from './model.ts'
 import { isAsset, planChanges, readNodes, withoutStrayFiles } from './planfs.ts'
 import type { DraftSeed, PlanFile } from './planfs.ts'
 import { dependenciesOf } from './graph.ts'
 
 export type Decision = { node: string; question: string; options: string[]; answer?: string }
-export type NodeEdit = { path: string; text: string | null; removedText?: string; node: string; name: string; detail: string; kind: 'Add' | 'Change' | 'Remove' }
+export type NodeEdit = {
+  path: string; text: string | null; removedText?: string; node: string; name: string; detail: string; kind: 'Add' | 'Change' | 'Remove'
+  /** Decided on the board. Accepted edits are saved; rejected ones are dropped. */
+  state?: 'accepted' | 'rejected'
+}
 export type Review = {
   base: string
   steps: string[]
@@ -117,29 +120,3 @@ export function dependencyPaths(before: PlanFile[], current: PlanFile[], review:
   }
   return [...new Set([...before, ...current].map(f => f.path))].filter(path => needed.has(path.replace(/\/?README\.md$/i, '') || '.'))
 }
-
-/** Overlay only while inspecting a review. Include removed nodes so their rows have a destination. */
-export function previewAreas(saved: Area[], review: Review): Area[] {
-  const draft = review.edits.flatMap(edit => {
-    const text = edit.text ?? edit.removedText
-    return text === undefined || isAsset(edit.path) ? [] : [{ path: edit.path, text }]
-  })
-  const edited = new Set(review.edits.filter(e => !isAsset(e.path) && (e.text !== null || e.removedText !== undefined)).map(e => e.node))
-  const unchanged = saved.filter(a => !edited.has(a.id))
-  const refs = unchanged.map(a => ({ path: a.id === '.' ? 'README.md' : a.id + '/README.md', text: '# ' + a.name }))
-  return [...unchanged, ...readNodes([...refs, ...draft]).filter(a => edited.has(a.id))]
-}
-
-/** The images and visuals a review would leave, plus any it removes so their cards still show them. */
-export function previewAssets(saved: Record<string, string> = {}, review: Review): Record<string, string> {
-  const out = { ...saved }
-  for (const edit of review.edits) {
-    const id = edit.text ?? edit.removedText
-    if (isAsset(edit.path) && id !== undefined) out[edit.path] = id
-  }
-  return out
-}
-
-/** How each card in a preview is marked. A changed file is a change to its node. */
-export const previewMarks = (review: Review): Map<string, NodeEdit['kind']> =>
-  new Map([...review.edits].sort((a, b) => Number(isAsset(b.path)) - Number(isAsset(a.path))).map(e => [e.node, isAsset(e.path) ? 'Change' : e.kind]))

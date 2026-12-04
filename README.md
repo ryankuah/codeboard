@@ -23,7 +23,7 @@ Each relationship is a category, never a verb. Inventory is a node too, so you c
 - **Nothing is inherited.** A node that uses something links to it. The planner follows links in both directions when checking what a change would affect.
 - **Zoom out.** Below half size, cards shrink to their titles and section names, which still open.
 - **Show it.** Drop, paste or choose an image for a card, or ask the planner for a chart, flow or mockup. Visuals are small HTML pages that run on the card without network access. Select the card to use one, or enlarge it.
-- **Review suggestions and conflicts.** Questions and answers appear in **Chat**. A separate panel shows working requests and groups proposed edits by request. Click an edit to visit its node. If it conflicts with an earlier decision, follow the link to that node and choose a resolution or write your own. **Apply changes** saves the edits you reviewed. Other proposals stay ready unless something they rely on changed.
+- **Review suggestions on the board.** The planner's suggestions appear on the board where they would go: new nodes in green, changes in blue, removals in red, each with **Accept** and **Reject**. Edits that only work together, such as a new node and the link to it, are accepted or rejected together. Questions and answers appear in **Chat**. Conflicts with earlier decisions appear in the planner panel: choose a resolution or write your own, then **Update proposal**. Other proposals stay ready unless something they rely on changed.
 
 ## Install on macOS
 

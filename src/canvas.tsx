@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight, GitBranch, MessageSquare, Pencil, Plus, Shapes } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, GitBranch, MessageSquare, Pencil, Plus, Shapes, X } from 'lucide-react'
 import type { Area, Project } from './model'
 import { NodePage, NodeText } from './text'
 import { CanvasZoom } from './canvas-zoom'
@@ -7,6 +7,8 @@ import type { ZoomHandle } from './canvas-zoom'
 import { categoryKey, childPath, orderOf, rootsOf, sectionKey, sectionsOf } from './graph'
 import type { Section } from './graph'
 import type { Editing } from './editor'
+import { linkId, relationId, suggestionsBelow } from './suggest'
+import type { Mark, Overlay, Suggestion } from './suggest'
 
 function NodeBody({ area, project, assets, areas, onNavigate }: { area: Area; project: string; assets?: Record<string, string>; areas: Area[]; onNavigate: (id: string) => void }) {
   const plan = { project, nodeDir: area.id, areas, assets, onNavigate }
@@ -35,13 +37,18 @@ type Props = {
   onEdit?: (editing: Editing) => void
   chat: React.ReactNode
   onToggleChat: () => void
-  preview?: ReadonlyMap<string, string>
+  /** Open proposals, drawn where they would go. */
+  suggestions: Overlay
+  onDecide: (suggestion: Suggestion, choice: 'accept' | 'reject') => void
   /** Changes when the selection should be brought into view. */
   reveal: number
-  onExitPreview: () => void
+  /** Changes when these cards should be fitted on screen. */
+  showing?: { ids: string[]; n: number }
 }
 
-export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAttach, onEdit, chat, onToggleChat, preview, onExitPreview, reveal }: Props) {
+const LABEL = { add: 'Suggested node', change: 'Suggested change', remove: 'Suggested removal' }
+
+export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAttach, onEdit, chat, onToggleChat, suggestions, onDecide, reveal, showing }: Props) {
   const viewport = useRef<HTMLDivElement>(null)
   const layout = useRef<HTMLDivElement>(null)
   const zoom = useRef<ZoomHandle>(null)
@@ -50,6 +57,8 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
   const byId = useMemo(() => new Map(p.areas.map(a => [a.id, a])), [p.areas])
   const order = useMemo(() => orderOf(p.areas), [p.areas])
   const roots = useMemo(() => rootsOf(p.areas), [p.areas])
+  const below = useMemo(() => suggestionsBelow(suggestions), [suggestions])
+  const saved = (id: string) => suggestions.nodes.get(id)?.kind !== 'add'
   const filled = p.areas.length > 0
   // The canvas has room to scroll past its edges, so it opens centred on the selection or on everything.
   useEffect(() => {
@@ -62,6 +71,9 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
     const selected = reveal && here && viewport.current?.querySelector('article[data-node="' + CSS.escape(here) + '"]')
     if (selected) zoom.current?.show(selected)
   }, [reveal])
+  useEffect(() => {
+    if (showing?.ids.length) zoom.current?.fit(showing.ids)
+  }, [showing?.n])
   useEffect(() => {
     function key(event: KeyboardEvent) {
       if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return
@@ -91,51 +103,72 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
     const open = opened.has(key)
     const category = section.type && section.type !== card.id ? byId.get(section.type) : undefined
     const categoryOpen = opened.has(categoryKey(path, section.key))
-    return <section key={section.key} className={'relation' + (open ? ' open' : '')} aria-label={section.name}
+    const source = section.source ?? card.id
+    const mark = suggestions.sections.get(relationId(source, section.relation))
+    const holds = !open && section.links.some(l => below.has(l.node) || suggestions.links.has(linkId(source, section.relation, l.node)))
+    return <section key={section.key} className={'relation' + (open ? ' open' : '') + (mark ? ' suggest-' + mark : '')} aria-label={section.name}
       onClick={e => { e.stopPropagation(); toggle(path, key) }}>
       <div className="relation-head">
         <button className="relation-title" aria-expanded={open} aria-label={(open ? 'Close ' : 'Open ') + section.name + ' on ' + card.name}
           onClick={e => { e.stopPropagation(); toggle(path, key) }}>
           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<span>{section.name}</span>
           <small>{section.links.length}</small>
+          {holds && <i className="suggest-dot" title="Holds suggestions" />}
         </button>
         {category && <button className={'iconbtn relation-category' + (categoryOpen ? ' on' : '')} aria-pressed={categoryOpen}
           aria-label={'Show the ' + category.name + ' node'} title={'Show the ' + category.name + ' node'}
           onClick={e => { e.stopPropagation(); if (!open) onToggle(key); toggle(path, categoryKey(path, section.key)) }}><Shapes size={12} /></button>}
-        {onEdit && <button className="iconbtn relation-add" aria-label={'Add to ' + section.name + ' on ' + card.name} title={'Add a node to ' + section.name}
-          onClick={e => { e.stopPropagation(); onEdit({ kind: 'link', from: section.source ?? card.id, relation: section.relation, open: [key] }) }}><Plus size={13} /></button>}
+        {onEdit && saved(source) && mark !== 'remove' && <button className="iconbtn relation-add" aria-label={'Add to ' + section.name + ' on ' + card.name} title={'Add a node to ' + section.name}
+          onClick={e => { e.stopPropagation(); onEdit({ kind: 'link', from: source, relation: section.relation, open: [key] }) }}><Plus size={13} /></button>}
       </div>
       {section.line && <p>{section.line}</p>}
     </section>
   }
 
-  function card(id: string, path: string, note?: string, category = false): React.ReactNode {
+  function suggestionBox(area: Area, s: Suggestion) {
+    return <div className="suggestion" role="group" aria-label={LABEL[s.kind] + ' on ' + area.name} onClick={e => e.stopPropagation()}>
+      <div className="suggest-label">{LABEL[s.kind]}</div>
+      {s.detail && <p>{s.detail}</p>}
+      {!!s.together.length && <small>Goes with {s.together.join(', ')}</small>}
+      <div className="suggest-actions">
+        <button className="accept" disabled={!!s.locked} title={s.locked} aria-label={'Accept the suggestion on ' + area.name} onClick={() => onDecide(s, 'accept')}><Check size={12} />Accept</button>
+        <button className="reject" disabled={s.busy} aria-label={'Reject the suggestion on ' + area.name} onClick={() => onDecide(s, 'reject')}><X size={12} />Reject</button>
+      </div>
+      {s.locked && <small>{s.locked}</small>}
+    </div>
+  }
+
+  function card(id: string, path: string, note?: string, category = false, link?: Mark): React.ReactNode {
     const area = byId.get(id)
     if (!area) return null
     const { own, flipped } = sectionsOf(p.areas, id, order)
     const root = !note && !category && path === id
     const lanes = [...own, ...flipped].filter(s => opened.has(sectionKey(path, s.key)))
+    const suggestion = suggestions.nodes.get(id)
+    const attach = saved(id) ? onAttach : undefined
     return <li key={path}>
-      <article className={'treecard' + (root ? ' root' : '') + (category ? ' category' : '') + (here === id ? ' selected' : '') + (dropping === path ? ' dropping' : '')}
+      <article className={'treecard' + (root ? ' root' : '') + (category ? ' category' : '') + (link ? ' link-' + link : '') + (suggestion ? ' suggest-' + suggestion.kind : '') +
+        (here === id ? ' selected' : '') + (dropping === path ? ' dropping' : '')}
         aria-label={area.name} data-node={id} data-path={path} onClick={() => onSelect(id)}
-        onDragOver={e => { if (onAttach && e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDropping(path) } }}
+        onDragOver={e => { if (attach && e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDropping(path) } }}
         onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(undefined) }}
-        onDrop={e => { e.preventDefault(); setDropping(undefined); onAttach?.(id, [...e.dataTransfer.files]) }}>
+        onDrop={e => { e.preventDefault(); setDropping(undefined); attach?.(id, [...e.dataTransfer.files]) }}>
+        {link && suggestion?.kind !== (link === 'add' ? 'add' : 'remove') && <div className="suggest-tag">{link === 'add' ? 'Suggested link' : 'Link removed'}</div>}
         {note && <div className="link-note" title={note}>{note}</div>}
         <div className="cardhead">
           {root && <GitBranch size={14} />}
           {category && <Shapes size={13} />}
           <button className="node-name" aria-pressed={here === id} onClick={e => { e.stopPropagation(); onSelect(id) }}>{area.name}</button>
         </div>
-        {preview?.has(id) && <small className="preview-tag">Preview · {preview.get(id)}</small>}
         <div className="card-detail">
+          {suggestion && suggestionBox(area, suggestion)}
           <NodeBody area={area} project={p.id} assets={p.assets} areas={p.areas} onNavigate={onNavigate} />
           {own.map(s => sectionRow(path, area, s))}
           {flipped.length > 0 && <div className="flipped" aria-label={'Nodes using ' + area.name}>
             <div className="flipped-caption">{area.name} on other nodes</div>
             {flipped.map(s => sectionRow(path, area, s))}
           </div>}
-          {onEdit && here === id && <div className="card-actions">
+          {onEdit && here === id && saved(id) && <div className="card-actions">
             <button aria-label={'Edit ' + area.name} onClick={e => { e.stopPropagation(); onEdit({ kind: 'text', id }) }}><Pencil size={12} />Edit</button>
             <button aria-label={'Add a relationship to ' + area.name} onClick={e => {
               e.stopPropagation()
@@ -150,7 +183,7 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
           <div className="lane-label">{s.name}</div>
           <ul className="branches">
             {showCategory && card(s.type!, childPath(path, s.key + ':category', s.type!), undefined, true)}
-            {s.links.map(l => card(l.node, childPath(path, s.key, l.node), l.note))}
+            {s.links.map(l => card(l.node, childPath(path, s.key, l.node), l.note, false, suggestions.links.get(linkId(s.source ?? id, s.relation, l.node))))}
           </ul>
         </li>
       })}</ul>}
@@ -161,8 +194,7 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
     <section className="tree-canvas" aria-label="Project canvas">
       <div className="tree-heading"><h1>{p.name}</h1><CanvasZoom ref={zoom} viewport={viewport} layout={layout} />
         {onEdit && <button className="new-node" onClick={() => onEdit({ kind: 'new' })}><Plus size={14} />New node</button>}
-        <button className="planner-toggle" aria-controls="planner-sidebar" aria-expanded={!!chat} aria-label={chat ? 'Hide planner' : 'Open planner'} onClick={onToggleChat}><MessageSquare size={14} />Planner</button>
-        {preview && <button className="exit-preview" onClick={onExitPreview}>Exit preview</button>}</div>
+        <button className="planner-toggle" aria-controls="planner-sidebar" aria-expanded={!!chat} aria-label={chat ? 'Hide planner' : 'Open planner'} onClick={onToggleChat}><MessageSquare size={14} />Planner</button></div>
       <div className="tree-workspace">
       <div className="tree-viewport" ref={viewport}
         onPointerDown={e => {

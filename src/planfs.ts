@@ -314,8 +314,8 @@ export interface PlanStore {
   readAt(project: string, commit: string): Promise<PlanFile[]>
   prepareDraft(project: string, message: string, work?: string, inherit?: DraftSeed, round?: number): Promise<{ base: string; dir: string; files: PlanFile[]; inherited: boolean }>
   readDraft(project: string, work?: string): Promise<PlanFile[]>
-  /** Stale when an edited file, or one it depends on, has changed since `base`. */
-  applyReview(project: string, base: string, edits: { path: string; text: string | null }[], depends: string[]): Promise<'applied' | 'stale'>
+  /** Stale when an edited file, or one it depends on, has changed since `base`. Applied returns the snapshot after it. */
+  applyReview(project: string, base: string, edits: { path: string; text: string | null }[], depends: string[]): Promise<{ status: 'applied' | 'stale'; base?: string }>
   watch?(project: string): Promise<void>
   /** Write or remove node files by hand, unless one no longer reads `before` (null: does not exist). */
   edit(project: string, changes: PlanEdit[], message: string): Promise<unknown>
@@ -370,13 +370,14 @@ export function memoryPlan() {
     async applyReview(project, base, edits, depends) {
       const current = of(project)
       const original = new Map(snaps.get(base)?.map(f => [f.path, f.text]))
-      if (edits.every(e => (current.get(e.path) ?? null) === e.text)) return 'applied'
-      if ([...edits.map(e => e.path), ...depends].some(path => current.get(path) !== original.get(path))) return 'stale'
-      for (const e of edits) {
-        if (e.text === null) current.delete(e.path)
-        else current.set(e.path, e.text)
+      if (!edits.every(e => (current.get(e.path) ?? null) === e.text)) {
+        if ([...edits.map(e => e.path), ...depends].some(path => current.get(path) !== original.get(path))) return { status: 'stale' }
+        for (const e of edits) {
+          if (e.text === null) current.delete(e.path)
+          else current.set(e.path, e.text)
+        }
       }
-      return 'applied'
+      return { status: 'applied', base: await store.snapshot(project, 'Apply reviewed plan') }
     },
     async edit(project, changes) {
       const m = of(project)

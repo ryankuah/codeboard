@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { assetName, assetsOf, embedInFile, resolveAsset, withoutStrayFiles, parseNode, plainText, planChanges, resolveNodeLink, resolvePlanPath, tagRefs, readNodes } from './planfs.ts'
 import { categoryKey, childPath, dependenciesOf, orderOf, revealKeys, rootsOf, sectionKey, sectionsOf } from './graph.ts'
-import { buildReview, previewAreas, previewAssets, previewMarks, readAnnotations } from './review.ts'
+import { buildReview, readAnnotations } from './review.ts'
+import type { Review } from './review.ts'
+import { overlay } from './suggest.ts'
+import type { FeedItem } from './model.ts'
 import type { PlanFile } from './planfs.ts'
 
 const T = Date.UTC(2026, 10, 27, 9)
@@ -168,11 +171,13 @@ test('a proposal lists embedded files, ignores stray ones, and previews them', (
     ['Add', 'trees/a/b/img/flow.html', 'trees/a/b'], ['Change', 'trees/a/README.md', 'trees/a'],
     ['Change', 'trees/a/b/README.md', 'trees/a/b'], ['Remove', 'trees/a/old.png', 'trees/a'],
   ])
-  assert.deepEqual([...previewMarks(review)].sort(), [['trees/a', 'Change'], ['trees/a/b', 'Change']])
-  assert.deepEqual(previewAssets(assetsOf(before), review), { 'trees/a/old.png': 'o1', 'trees/a/b/img/flow.html': 'f1' })
+  const feed = (r: Review): FeedItem[] => [{ id: 'f', role: 'lead', text: '', at: 0, turn: { reply: '', review: r } }]
+  const view = overlay(readNodes(before), assetsOf(before), feed(review))
+  assert.deepEqual([...view.nodes].map(([id, s]) => [id, s.kind]).sort(), [['trees/a', 'change'], ['trees/a/b', 'change']])
+  assert.deepEqual(view.assets, { 'trees/a/old.png': 'o1', 'trees/a/b/img/flow.html': 'f1' })
   // Replacing only the file leaves its node on the canvas.
   const swap = buildReview('base', before, before.map(f => f.text === 'o1' ? { ...f, text: 'o2' } : f), readAnnotations('@review ready'))
   const saved = readNodes(before)
   assert.deepEqual(swap.edits.map(e => [e.kind, e.name, e.detail]), [['Change', 'old.png', 'Image on A']])
-  assert.deepEqual(previewAreas(saved, swap).map(a => a.id), saved.map(a => a.id))
+  assert.deepEqual(overlay(saved, assetsOf(before), feed(swap)).areas.map(a => a.id), saved.map(a => a.id))
 })

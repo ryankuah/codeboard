@@ -649,7 +649,7 @@ form textarea {
 .action.danger { background: #8a3a2e; border-color: #a4473a; color: #ffe1da; }
 
 /* Zoomed out, a card is its title and the names of its sections, which still open. */
-.overview .card-detail > :not(.relation):not(.flipped), .overview .relation > p, .overview .relation-add, .overview .relation-category,
+.overview .card-detail > :not(.relation):not(.flipped):not(.suggestion), .overview .relation > p, .overview .relation-add, .overview .relation-category,
 .overview .flipped-caption, .overview .link-note, .overview .card-actions { display: none; }
 .overview .relation-title { font-size: 19px; line-height: 1.25; }
 .overview .relation-title small { font-size: 15px; }
@@ -657,7 +657,6 @@ form textarea {
 .overview .treecard { width: 270px; }
 .overview .node-name { font-size: 25px; line-height: 1.2; }
 .overview .lane > .lane-label { font-size: 19px; max-width: 260px; padding: 4px 12px; }
-.overview .preview-tag { font-size: 19px; }
 .relation-category.on, .relation-category:hover { color: #edc3a4; }
 .relation p { margin: 3px 0 0 17px; font-size: 12px; color: #a9abb2; }
 .flipped { margin-top: 12px; }
@@ -749,7 +748,47 @@ form textarea {
 .review-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .review-actions small, .discard { color: var(--muted); font-size: 11px; }
 .review-state, .custom-answer { display: flex; align-items: center; gap: 4px; color: #aac8aa; font-size: 12px; }
-.preview-tag, .exit-preview { color: #f0b381; font-size: 11px; }
+/* The planner's suggestions, drawn where they would go: green adds, blue changes, red removes. */
+.treecard.link-add { border-color: #4f8f6f; }
+.treecard.link-remove { border-style: dashed; border-color: #9a5555; }
+.treecard.suggest-add { border-color: #4f8f6f; background: #18241e; }
+.treecard.suggest-change { border-color: #5b7fb5; background: #1a2029; }
+.treecard.suggest-remove { border-color: #9a5555; border-style: dashed; background: #241a1a; }
+.treecard:is(.suggest-add, .suggest-change, .suggest-remove, .link-add, .link-remove).selected { box-shadow: 0 0 0 2px #b98459; }
+.treecard.suggest-remove .node-name { text-decoration: line-through; color: #dba8a8; }
+.treecard.suggest-remove .card-detail > :not(.suggestion), .treecard.link-remove:not(.suggest-remove) .card-detail { opacity: .6; }
+.suggest-tag { margin: -2px 0 5px; font-size: 11px; font-weight: 600; }
+.link-add .suggest-tag { color: #8fd0ad; }
+.link-remove .suggest-tag { color: #e09b9b; }
+.suggestion { display: grid; gap: 4px; margin-top: 8px; padding: 8px 10px; border-radius: 7px; background: #ffffff0a; cursor: default; }
+.suggest-label { font-size: 10.5px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
+.suggest-add .suggest-label { color: #8fd0ad; }
+.suggest-change .suggest-label { color: #9fbde8; }
+.suggest-remove .suggest-label { color: #e09b9b; }
+.treecard .suggestion p { margin: 0; font-size: 12px; color: #c9cbd1; }
+.suggestion small { color: var(--muted); font-size: 11px; }
+.suggest-actions { display: flex; gap: 6px; margin-top: 4px; }
+.suggest-actions button { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border: 1px solid #3c3d42; border-radius: 5px; font-size: 12px; }
+.suggest-actions .accept { background: #2c5442; border-color: #4f8f6f; color: #e1f5ea; }
+.suggest-actions .accept:hover:not(:disabled) { background: #336150; }
+.suggest-actions .reject { color: #dba8a8; }
+.suggest-actions .reject:hover:not(:disabled) { border-color: #9a5555; }
+.suggest-actions button:disabled { opacity: .45; }
+.relation.suggest-add { box-shadow: inset 2px 0 #4f8f6f; }
+.relation.suggest-add .relation-title { color: #8fd0ad; }
+.relation.suggest-remove .relation-title > span { text-decoration: line-through; color: #dba8a8; }
+.suggest-dot { flex: none; width: 7px; height: 7px; margin-left: 6px; border-radius: 50%; background: #7fa9e0; }
+.overview .suggestion > :not(.suggest-label), .overview .suggest-tag { display: none; }
+.overview .suggestion { padding: 4px 8px; }
+.overview .suggest-label { font-size: 17px; }
+.overview .suggest-dot { width: 14px; height: 14px; }
+/* The review panel points at the board. */
+.board-link { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid #3d4a5e; border-radius: 7px; background: #1c222b; color: #b9cdea; font-size: 12.5px; text-align: left; }
+.board-link > span { flex: 1; }
+.board-link:hover { background: #222a35; }
+.review-updating { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.review-updating > svg { color: var(--orange); }
+.breakdown .decision-row { margin-top: 6px; }
 .planner-toggle[aria-expanded=true] { background: #302822; color: #f0c29f; }
 @media (max-width: 950px) {
   .planner-panels { width: 280px; margin: 8px 8px 8px 0; }
