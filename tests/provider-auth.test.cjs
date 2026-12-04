@@ -27,18 +27,24 @@ if (args.join(' ') === 'login status') {
 } else {
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const req = JSON.parse(line)
-    if (req.type === 'control_request') return reply({ type: 'control_response', response: { request_id: 'init-1', response: { models: [{ value: 'sonnet' }] } } })
+    if (req.type === 'control_request') return reply({
+      type: 'control_response',
+      response: {
+        request_id: 'init-1',
+        response: {
+          models: [
+            { value: 'default', resolvedModel: 'claude-opus-5-5', displayName: 'Default' },
+            { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5' },
+            { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' },
+          ],
+        },
+      },
+    })
     log(req.method)
     if (req.method === 'initialized') return
     let result = {}
-    if (req.method === 'initialize') result = { authMethods: [{ id: 'oauth-personal' }] }
+    if (req.method === 'initialize') result = {}
     if (req.method === 'model/list') result = { data: [{ model: 'local-test-model' }] }
-    if (req.method === 'session/new') {
-      if (fs.existsSync(path.join(dir, 'broken'))) return reply({ id: req.id, error: { code: -32603, message: 'Setup failure' } })
-      if (!fs.existsSync(session)) return reply({ id: req.id, error: { code: -32000, message: 'Authentication required' } })
-      result = { sessionId: 'ready', configOptions: [{ id: 'model', type: 'select', currentValue: 'sample', options: [{ value: 'sample' }] }] }
-    }
-    if (req.method === 'authenticate') fs.writeFileSync(session, '')
     reply({ id: req.id, result })
   })
 }`
@@ -53,7 +59,7 @@ test('provider detection stays passive and only explicit setup can initiate logi
   for (const key of credentialKeys) delete process.env[key]
   const priorPath = process.env.PATH
   process.env.PATH = dir + path.delimiter + priorPath
-  for (const name of ['codex', 'claude', 'agy', 'gemini']) providerStub(path.join(dir, name))
+  for (const name of ['codex', 'claude']) providerStub(path.join(dir, name))
   const agent = createAgentBridge()
   t.after(() => {
     agent.close()
@@ -68,25 +74,28 @@ test('provider detection stays passive and only explicit setup can initiate logi
   const calls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []
   const detect = () => agent.handle('detect', { refresh: true })
   const connect = (provider, command) => agent.handle('connect', { connection: { provider, command } })
-  assert.ok((await detect()).value.providers.every(p => p.installed))
+  const detected = await detect()
+  assert.deepEqual(detected.value.providers.map(p => p.id), ['codex', 'claude'])
+  assert.ok(detected.value.providers.every(p => p.installed))
   assert.deepEqual(calls(), [])
   assert.equal((await agent.handle('start', { message: 'no connection', planDir: dir })).ok, false)
   assert.deepEqual(calls(), [])
 
-  for (const provider of ['codex', 'claude', 'antigravity', 'gemini']) {
-    const id = provider === 'gemini' ? 'antigravity' : provider
-    const name = provider === 'antigravity' ? 'agy' : provider
-    const command = path.join(dir, name)
-    const login = { codex: 'login', claude: 'auth login', agy: 'authenticate', gemini: 'authenticate' }[name]
+  for (const provider of ['codex', 'claude']) {
+    const command = path.join(dir, provider)
+    const login = { codex: 'login', claude: 'auth login' }[provider]
     const before = calls().length
-    const setup = await connect(id, command)
+    const setup = await connect(provider, command)
     assert.equal(setup.ok, true, setup.error)
     assert.ok(setup.value.models.length)
-    assert.equal((await connect(id, command)).ok, true)
+    if (provider === 'claude') {
+      assert.equal(setup.value.defaultModel, 'opus')
+      assert.deepEqual(setup.value.models, ['opus', 'sonnet'])
+    }
+    assert.equal((await connect(provider, command)).ok, true)
     const entries = calls().slice(before)
-    assert.ok(entries.every(entry => entry.startsWith(name + ' ')), 'only the selected provider runs')
-    assert.equal(entries.filter(entry => entry === name + ' ' + login).length, 1, 'signed-in connections skip login')
-    assert.ok(!entries.includes(name + ' session/prompt'), 'setup never sends a planner prompt')
+    assert.ok(entries.every(entry => entry.startsWith(provider + ' ')), 'only the selected provider runs')
+    assert.equal(entries.filter(entry => entry === provider + ' ' + login).length, 1, 'signed-in connections skip login')
     await detect()
     assert.equal(calls().length, before + entries.length, 'reopening with credentials remains passive')
   }
@@ -97,24 +106,4 @@ test('provider detection stays passive and only explicit setup can initiate logi
   assert.ok((await connect('codex')).ok)
   assert.ok((await connect('claude')).ok)
   assert.ok(!calls().slice(configured).some(entry => / (?:auth|login) /.test(entry)))
-
-  fs.writeFileSync(path.join(dir, 'broken'), '')
-  const before = calls().length
-  assert.equal((await connect('antigravity')).ok, false)
-  assert.ok(!calls().slice(before).includes('agy authenticate'), 'ordinary provider errors do not trigger OAuth')
-  fs.unlinkSync(path.join(dir, 'broken'))
-  fs.unlinkSync(path.join(dir, 'agy.signed-in'))
-  const started = await agent.handle('start', { message: 'Plan', planDir: dir, connection: { provider: 'antigravity' } })
-  assert.equal(started.ok, true)
-  const deadline = Date.now() + 5000
-  while (Date.now() < deadline) {
-    const show = await agent.handle('show', { thread: started.value.threadId })
-    if (show.value.thread.status === 'failed') {
-      assert.match(show.value.messages.at(-1).text, /Reconnect/)
-      assert.ok(!calls().slice(before).includes('agy authenticate'))
-      return
-    }
-    await new Promise(r => setTimeout(r, 20))
-  }
-  assert.fail('Expired planning session did not settle')
 })

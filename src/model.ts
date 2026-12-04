@@ -1,6 +1,6 @@
 // Projects, their nodes and relationships, and planner conversations.
 
-export type ProviderKind = 'codex' | 'claude' | 'antigravity'
+export type ProviderKind = 'codex' | 'claude'
 
 export type Connection = {
   id: string
@@ -13,13 +13,14 @@ export type Connection = {
 
 export const PROVIDER_DEFAULTS: Record<ProviderKind, { label: string; defaultModel: string; models: string[] }> = {
   codex: { label: 'Codex', defaultModel: '', models: [] },
-  claude: { label: 'Claude Code', defaultModel: 'sonnet', models: ['sonnet', 'opus', 'haiku'] },
-  antigravity: { label: 'Google Antigravity', defaultModel: '', models: [] },
+  claude: { label: 'Claude Code', defaultModel: 'opus', models: ['opus', 'sonnet', 'haiku'] },
 }
 
-/** Version 0.1.0 (the last release) populated these three preset IDs without a user adding them. */
+/** Filters out legacy un-added presets and removed providers. */
 export function savedConnections(connections?: Connection[]): Connection[] {
-  return Array.isArray(connections) ? connections.filter(c => c.id !== c.provider + '-default') : []
+  return Array.isArray(connections)
+    ? connections.filter(c => Boolean(c) && c.provider in PROVIDER_DEFAULTS && c.id !== c.provider + '-default')
+    : []
 }
 
 export function activeConnectionOf(ws: Pick<Workspace, 'connections' | 'activeConnection'>): Connection | undefined {

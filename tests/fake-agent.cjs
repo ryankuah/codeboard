@@ -9,18 +9,13 @@ const FAKE_MODELS = {
     { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' },
   ],
   claude: [
-    { id: 'sonnet', name: 'Sonnet 5.5', isDefault: true },
-    { id: 'opus', name: 'Opus 5.5' },
+    { id: 'opus', name: 'Opus 5.5', isDefault: true },
+    { id: 'sonnet', name: 'Sonnet 5.5' },
     { id: 'haiku', name: 'Haiku 5.5' },
-  ],
-  antigravity: [
-    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', isDefault: true },
-    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-    { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
   ],
 }
 
-const labels = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Google Antigravity' }
+const labels = { codex: 'Codex', claude: 'Claude Code' }
 const providers = Object.entries(FAKE_MODELS).map(([id, modelOptions]) => ({
   id, label: labels[id], command: id, installed: true, live: true,
   defaultModel: modelOptions[0].id, models: modelOptions.map(model => model.id), modelOptions,
@@ -52,6 +47,22 @@ function createFakeRunner() {
   }
   // Scripted test fixture. Live providers receive the same plan context through runCli.
   const planTurn = (message) => {
+    if (message.startsWith('MODE: CANVAS_QUESTION')) {
+      const q = /User question:\n([\s\S]*)$/.exec(message)?.[1]?.trim() || ''
+      const highlight = /Highlighted text: "([^"]+)"/.exec(message)?.[1] || ''
+      const tags = /Derived tags: ([^\n]+)/.exec(message)?.[1] || ''
+      const reply = [
+        highlight ? `About **${highlight}**: ${q}` : `Answer: ${q}`,
+        tags ? `Context tags: \`${tags}\`.` : 'Checked the board and linked codebase.',
+      ].join('\n\n')
+      return { reply }
+    }
+    if (message.startsWith('MODE: CANVAS_EDIT')) {
+      const current = /Current element Markdown:\n```markdown\n([\s\S]*?)\n```/.exec(message)?.[1] || ''
+      const instruction = /Edit request:\n([\s\S]*?)\n\nReturn ONLY/.exec(message)?.[1]?.trim() || ''
+      const updated = (current.trimEnd() ? current.trimEnd() + '\n\n' : '') + `- AI edit: ${instruction}`
+      return { reply: `<<<UPDATED_ELEMENT>>>\n${updated}\n<<<END_ELEMENT>>>` }
+    }
     const said = /New message from the user:\n“([\s\S]*?)”\n/.exec(message)?.[1] || ''
     const dir = /The plan is the folder (.+)/.exec(message)?.[1]
     const node = /^Selected node: (.+)$/m.exec(message)?.[1]

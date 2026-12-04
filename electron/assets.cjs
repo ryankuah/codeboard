@@ -2,8 +2,10 @@
 // in an isolated frame with no network, no access to the app, and no other files.
 const { protocol } = require('electron')
 const { blob, isAsset } = require('./plan.cjs')
+const { readBoardAsset, isBoardAsset } = require('./board.cjs')
 
 const SCHEME = 'plan-asset'
+const BOARD_SCHEME = 'board-asset'
 const TYPES = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
   avif: 'image/avif', svg: 'image/svg+xml', html: 'text/html; charset=utf-8',
@@ -44,7 +46,31 @@ img, svg, canvas, video { max-width: 100%; }
 
 /** Call before the app is ready. */
 function registerAssets() {
-  protocol.registerSchemesAsPrivileged([{ scheme: SCHEME, privileges: { standard: true, secure: true } }])
+  protocol.registerSchemesAsPrivileged([
+    { scheme: SCHEME, privileges: { standard: true, secure: true } },
+    { scheme: BOARD_SCHEME, privileges: { standard: true, secure: true } },
+  ])
+}
+
+function boardAssetResponse(url) {
+  try {
+    const parsed = new URL(url)
+    const boardId = decodeURIComponent(parsed.hostname || '')
+    const parts = parsed.pathname.split('/').filter(Boolean).map(decodeURIComponent)
+    const name = parts.length === 1 ? parts[0] : ''
+    const type = TYPES[name?.split('.').pop().toLowerCase()]
+    if (!boardId || !type || !isBoardAsset(name)) return new Response(null, { status: 404 })
+    const html = type.startsWith('text/html')
+    const content = readBoardAsset(boardId, name)
+    return new Response(html ? Buffer.concat([Buffer.from(BASE), content]) : content, {
+      headers: {
+        'content-type': type, 'content-security-policy': CSP[html ? 'html' : 'image'],
+        'x-content-type-options': 'nosniff', 'x-dns-prefetch-control': 'off', 'cache-control': 'no-store',
+      },
+    })
+  } catch {
+    return new Response(null, { status: 404 })
+  }
 }
 
 function assetResponse(url) {
@@ -67,6 +93,7 @@ function assetResponse(url) {
 
 function serveAssets() {
   protocol.handle(SCHEME, (request) => assetResponse(request.url))
+  protocol.handle(BOARD_SCHEME, (request) => boardAssetResponse(request.url))
 }
 
-module.exports = { registerAssets, serveAssets, assetResponse, SCHEME }
+module.exports = { registerAssets, serveAssets, assetResponse, boardAssetResponse, SCHEME, BOARD_SCHEME }

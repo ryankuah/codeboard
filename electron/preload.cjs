@@ -1,4 +1,4 @@
-// Exposes narrow IPC bridges to the renderer: local agent CLI runner, file links, and plan folder store.
+// Exposes narrow IPC bridges to the renderer: local agent CLI runner, file links, board store, and plan store.
 const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('agent', {
@@ -7,6 +7,10 @@ contextBridge.exposeInMainWorld('agent', {
 
 contextBridge.exposeInMainWorld('files', {
   call: (op, args) => ipcRenderer.invoke('files', String(op), args ?? {}),
+})
+
+contextBridge.exposeInMainWorld('board', {
+  call: (op, args) => ipcRenderer.invoke('board', String(op), args ?? {}),
 })
 
 contextBridge.exposeInMainWorld('plan', {

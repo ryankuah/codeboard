@@ -34,7 +34,7 @@ The app uses Git and a local agent CLI. Install Git and a supported agent CLI. C
 
 ## Run from source
 
-From a checkout of this repository, install Node.js 24 or later, Git, and one supported agent CLI (Codex, Claude Code, or Google Antigravity). Start the app with these commands.
+From a checkout of this repository, install Node.js 24 or later, Git, and one supported agent CLI (Codex or Claude Code). Start the app with these commands.
 
 ```sh
 npm install

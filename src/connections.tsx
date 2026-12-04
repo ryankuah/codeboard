@@ -4,7 +4,8 @@ import { PROVIDER_DEFAULTS } from './model'
 import type { Connection, ProviderKind } from './model'
 import type { ProviderModel, ProviderStatus } from './live'
 
-const PROVIDERS: ProviderKind[] = ['codex', 'claude', 'antigravity']
+const PROVIDERS: ProviderKind[] = ['codex', 'claude']
+const CUSTOM_MODEL = '__custom__'
 
 function optionsForProvider(provider: ProviderKind, providers: ProviderStatus[]): ProviderModel[] {
   const status = providers.find((p) => p.id === provider)
@@ -66,6 +67,8 @@ export function ConnectionPanel({
       ? `${PROVIDER_DEFAULTS[active.provider].label} CLI not found on PATH`
       : `${active.name} · ${modelLabel(active, providers)}`)
 
+  const selectedModel = active.model || models.find((m) => m.isDefault)?.id || models[0]?.id || ''
+
   return (
     <div className="connpanel" aria-label="Agent connection">
       <div className="connhead">
@@ -86,7 +89,7 @@ export function ConnectionPanel({
           </option>
         ))}
       </select>
-      <select aria-label="Model" value={active.model} onChange={(e) => onModelChange(active.id, e.target.value)}>
+      <select aria-label="Model" value={selectedModel} onChange={(e) => onModelChange(active.id, e.target.value)}>
         {!models.length && (
           <option value="">Default model</option>
         )}
@@ -105,7 +108,7 @@ export function ConnectionPanel({
   )
 }
 
-/** Modal to inspect, switch, remove, or add Codex / Claude Code / Google Antigravity connections. */
+/** Modal to inspect, switch, remove, or add Codex / Claude Code connections. */
 export function ConnectionsModal({
   connections,
   activeId,
@@ -129,6 +132,7 @@ export function ConnectionsModal({
   const [name, setName] = useState('')
   const [model, setModel] = useState(() => defaultModelFor('codex', providers))
   const [modelDirty, setModelDirty] = useState(false)
+  const [customModel, setCustomModel] = useState(false)
   const [command, setCommand] = useState('')
 
   useEffect(() => {
@@ -138,6 +142,7 @@ export function ConnectionsModal({
   function pickProvider(next: ProviderKind) {
     setProvider(next)
     setModelDirty(false)
+    setCustomModel(false)
     setModel(defaultModelFor(next, providers))
   }
 
@@ -157,6 +162,7 @@ export function ConnectionsModal({
 
   if (connecting) return <p className="connection-progress" role="status">Connecting to {connecting}… Complete sign-in if prompted.</p>
   const presetModels = optionsForProvider(provider, providers)
+  const useSelect = presetModels.length > 0 && !customModel
 
   return (
     <div className="connmodal">
@@ -206,26 +212,45 @@ export function ConnectionsModal({
           </div>
           <div>
             <label htmlFor="conn-model">Model</label>
-            <input
-              id="conn-model"
-              list="conn-models"
-              value={model}
-              placeholder={defaultModelFor(provider, providers) || 'Default'}
-              onChange={(e) => {
-                setModelDirty(true)
-                setModel(e.target.value)
-              }}
-            />
-            <datalist id="conn-models">
-              {presetModels.map((m) => (
-                <option key={m.id} value={m.id} label={m.name !== m.id ? m.name : undefined} />
-              ))}
-            </datalist>
+            {useSelect ? (
+              <select
+                id="conn-model"
+                value={presetModels.some((m) => m.id === model) ? model : presetModels[0].id}
+                onChange={(e) => {
+                  if (e.target.value === CUSTOM_MODEL) {
+                    setCustomModel(true)
+                    setModelDirty(true)
+                    setModel('')
+                  } else {
+                    setModelDirty(true)
+                    setModel(e.target.value)
+                  }
+                }}
+              >
+                {presetModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+                <option value={CUSTOM_MODEL}>Custom model…</option>
+              </select>
+            ) : (
+              <input
+                id="conn-model"
+                value={model}
+                placeholder={defaultModelFor(provider, providers) || 'Default'}
+                autoFocus={customModel}
+                onChange={(e) => {
+                  setModelDirty(true)
+                  setModel(e.target.value)
+                }}
+              />
+            )}
           </div>
         </div>
         <div>
           <label htmlFor="conn-cmd">CLI command (optional)</label>
-          <input id="conn-cmd" className="mono" value={command} placeholder={provider === 'antigravity' ? 'antigravity or gemini' : provider} onChange={(e) => setCommand(e.target.value)} />
+          <input id="conn-cmd" className="mono" value={command} placeholder={provider} onChange={(e) => setCommand(e.target.value)} />
         </div>
         {error && <p className="connerr" role="alert">{error}</p>}
         <p className="connection-hint">{PROVIDER_DEFAULTS[provider].label} may open its sign-in page when you add this connection.</p>

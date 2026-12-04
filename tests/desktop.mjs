@@ -8,7 +8,7 @@ const data = await mkdtemp(join(tmpdir(), 'codeboard-desktop-'))
 const shots = process.env.CODEBOARD_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 
-// In-memory fake agent runner stands in for codex / claude / antigravity so the E2E never spawns external CLIs.
+// In-memory fake agent runner stands in for codex / claude so the E2E never spawns external CLIs.
 const env = { ...process.env, CODEBOARD_DATA_DIR: data, CODEBOARD_AGENT: 'fake', CODEBOARD_AGENT_RUN_MS: '600' }
 delete env.ELECTRON_RUN_AS_NODE
 const errors = []
@@ -82,24 +82,30 @@ try {
   const connDialog = () => page.getByRole('dialog', { name: 'Connections' })
   assert.equal(await connSelect.count(), 0)
   await button('Add connection').click()
-  await connDialog().getByRole('button', { name: 'Google Antigravity', exact: true }).click()
+  assert.equal(await connDialog().getByRole('button', { name: 'Google Antigravity', exact: true }).count(), 0)
+  await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
   assert.deepEqual((await page.evaluate(() => window.agent.call('detect'))).value.setups, [])
   await connDialog().getByRole('button', { name: 'Codex', exact: true }).click()
   await connDialog().getByRole('button', { name: 'Add connection' }).click()
   await connSelect.waitFor()
   await button('Manage connections').click()
   await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
+  await connDialog().getByLabel('Model').selectOption('sonnet')
+  await connDialog().getByLabel('Model').selectOption('opus')
   await connDialog().getByRole('button', { name: 'Add connection' }).click()
   await connDialog().waitFor({ state: 'hidden' })
+  assert.equal(await modelSelect.inputValue(), 'opus')
+  await modelSelect.selectOption('sonnet')
   await modelSelect.selectOption('opus')
   await button('Manage connections').click()
-  await connDialog().getByRole('button', { name: 'Google Antigravity', exact: true }).click()
-  await connDialog().getByLabel('Label').fill('Antigravity Pro')
-  await connDialog().getByLabel('Model').fill('gemini-3-pro')
+  await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
+  await connDialog().getByLabel('Label').fill('Claude Custom')
+  await connDialog().getByLabel('Model').selectOption('__custom__')
+  await connDialog().getByLabel('Model').fill('claude-opus-5')
   await connDialog().getByRole('button', { name: 'Add connection' }).click()
   await connDialog().waitFor({ state: 'hidden' })
-  assert.deepEqual((await page.evaluate(() => window.agent.call('detect'))).value.setups, ['codex', 'claude', 'antigravity'])
-  assert.equal(await modelSelect.inputValue(), 'gemini-3-pro')
+  assert.deepEqual((await page.evaluate(() => window.agent.call('detect'))).value.setups, ['codex', 'claude', 'claude'])
+  assert.equal(await modelSelect.inputValue(), 'claude-opus-5')
   await connSelect.selectOption({ label: 'Codex' })
 
   await page.waitForFunction(() => JSON.parse(localStorage.getItem('codeboard.workspace.v1')).projects[0].live.planDir)
@@ -531,13 +537,13 @@ try {
   const calls = join(data, 'provider-calls')
   await mkdir(bin)
   await writeFile(calls, '')
-  for (const name of ['codex', 'claude', 'antigravity', 'agy', 'gemini']) {
+  for (const name of ['codex', 'claude']) {
     await writeFile(join(bin, name), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(calls)}, '${name}\\n')\n`, { mode: 0o755 })
   }
   page = await launch({ ...env, CODEBOARD_AGENT: 'live', PATH: bin + delimiter + env.PATH })
   await button('Resume planning').waitFor()
   await button('Manage connections').click()
-  await connDialog().getByRole('button', { name: 'Google Antigravity', exact: true }).click()
+  await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
   await page.waitForTimeout(2200) // Include two planner scheduler ticks.
   assert.equal(await readFile(calls, 'utf8'), '', 'startup and opening Connections must never launch a provider')
   assert.deepEqual(errors, [])

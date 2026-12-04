@@ -143,20 +143,26 @@ test('reconcileConnections migrates empty or stale models to live discovered def
     { id: 'c1', provider: 'codex', name: 'Codex', model: 'gpt-5.2' },
     { id: 'c2', provider: 'codex', name: 'Codex Custom', model: 'my-local-model', command: '/usr/local/bin/my-codex' },
     { id: 'c3', provider: 'claude', name: 'Claude Code', model: 'opus' },
-    { id: 'c4', provider: 'antigravity', name: 'Google Antigravity', model: '' },
+    { id: 'c4', provider: 'claude', name: 'Claude Default', model: '' },
   ]
   const next = reconcileConnections(saved, [
     { id: 'codex', defaultModel: 'gpt-6.2-sol', models: ['gpt-6.2-sol', 'gpt-6.2-astra'], live: true },
-    { id: 'claude', defaultModel: 'sonnet', models: ['sonnet', 'opus', 'haiku'], live: true },
-    { id: 'antigravity', defaultModel: 'gemini-4-neon', models: ['gemini-4-neon', 'gemini-4-carbon'], live: true },
+    { id: 'claude', defaultModel: 'opus', models: ['opus', 'sonnet', 'haiku'], live: true },
   ])
   assert.equal(next[0].model, 'gpt-6.2-sol', 'stale codex model upgrades to live default')
   assert.equal(next[1].model, 'my-local-model', 'custom CLI override is left untouched')
   assert.equal(next[2].model, 'opus', 'valid live selection is preserved')
-  assert.equal(next[3].model, 'gemini-4-neon', 'empty model fills with discovered default')
+  assert.equal(next[3].model, 'opus', 'empty model fills with discovered default')
+
+  const filtered = savedConnections([
+    ...saved,
+    { id: 'legacy', provider: 'antigravity' as Connection['provider'], name: 'Removed', model: '' },
+    { id: 'claude-default', provider: 'claude', name: 'Preset', model: 'sonnet' },
+  ])
+  assert.deepEqual(filtered.map(c => c.id), ['c1', 'c2', 'c3', 'c4'], 'removed providers and legacy presets are dropped')
 })
 
-test('agent model discovery and Codex output parsers handle live payloads and turn failures', () => {
+test('agent model discovery and output parsers handle live payloads and turn failures', () => {
   const req = createRequire(import.meta.url)
   const agent = req('../electron/agent.cjs')
 
@@ -184,33 +190,28 @@ test('agent model discovery and Codex output parsers handle live payloads and tu
     { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
   ])
 
-  const claudeModels = agent.parseClaudeInitModels([
+  const claudeResolvedModels = agent.parseClaudeInitModels([
+    { value: 'default', resolvedModel: 'claude-opus-5-5', displayName: 'Default (recommended)' },
+    { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5' },
+    { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' },
+  ])
+  assert.deepEqual(claudeResolvedModels, [
+    { id: 'opus', name: 'Opus 5.5', isDefault: true },
+    { id: 'sonnet', name: 'Sonnet 5.5' },
+  ])
+
+  const claudeFallbackDefault = agent.parseClaudeInitModels([
     { value: 'default', displayName: 'Default' },
     { value: 'opus', displayName: 'Opus 5.5' },
     { value: 'sonnet', displayName: 'Sonnet 5.5' },
   ])
-  assert.deepEqual(claudeModels, [
+  assert.deepEqual(claudeFallbackDefault, [
     { id: 'opus', name: 'Opus 5.5' },
     { id: 'sonnet', name: 'Sonnet 5.5', isDefault: true },
   ])
 
-  const agyModels = agent.parseAntigravitySessionModels({
-    configOptions: [
-      {
-        id: 'model',
-        type: 'select',
-        currentValue: 'gemini-4-neon',
-        options: [
-          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
-          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-        ],
-      },
-    ],
-  })
-  assert.deepEqual(agyModels, [
-    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', isDefault: true },
-    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-  ])
+  const claudeOut = agent.parseClaudeOutput('warning line\n{"session_id":"s-1","result":"Hello","is_error":false}\n')
+  assert.deepEqual(claudeOut, { sessionId: 's-1', text: 'Hello', error: '' })
 
   const failed = agent.parseCodexOutput(
     [

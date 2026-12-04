@@ -1,0 +1,802 @@
+// Floating popovers anchored next to highlighted text or cursor:
+// 1. Context menu (Link to element, Ask AI, Edit with AI, etc.)
+// 2. Link picker (choose existing element or create new + optional relationship)
+// 3. Peek & Q&A popover (live copy of linked element + Jump button + AI Q&A thread)
+// 4. Inline AI agent prompt box (Ask question vs Edit element)
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Check,
+  Copy,
+  Link2,
+  Loader2,
+  MessageCircleQuestion,
+  Pencil,
+  Plus,
+  Send,
+  Sparkles,
+  Tag,
+  Trash2,
+  Unlink,
+  Wand2,
+  X,
+} from 'lucide-react'
+import type { CanvasElement, ElementGraphInfo, QuestionThread } from './canvas-model'
+import { RichBody } from './rich-body'
+import type { LinkActivation } from './rich-body'
+
+function clampPosition(
+  anchor: { x: number; y: number; width?: number; height?: number },
+  boxWidth: number,
+  boxHeight: number,
+  preferSide: 'beside' | 'below' = 'beside',
+): { left: number; top: number } {
+  const pad = 14
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const aw = anchor.width ?? 0
+  const ah = anchor.height ?? 0
+
+  let left: number
+  let top: number
+  if (preferSide === 'beside') {
+    const rightSpace = vw - (anchor.x + aw) - pad
+    const leftSpace = anchor.x - pad
+    if (rightSpace >= boxWidth) {
+      left = anchor.x + aw + 12
+      top = anchor.y - 12
+    } else if (leftSpace >= boxWidth) {
+      left = anchor.x - boxWidth - 12
+      top = anchor.y - 12
+    } else {
+      left = anchor.x
+      top = anchor.y + ah + 10
+    }
+  } else {
+    left = anchor.x
+    top = anchor.y + ah + 6
+  }
+
+  left = Math.max(pad, Math.min(vw - boxWidth - pad, left))
+  top = Math.max(pad, Math.min(vh - boxHeight - pad, top))
+  return { left, top }
+}
+
+function useAnchoredStyle(
+  anchor: { x: number; y: number; width?: number; height?: number },
+  preferSide: 'beside' | 'below',
+  ref: React.RefObject<HTMLDivElement | null>,
+) {
+  const [pos, setPos] = useState<{ left: number; top: number }>(() =>
+    clampPosition(anchor, 360, 260, preferSide),
+  )
+
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    setPos(clampPosition(anchor, r.width || 360, r.height || 260, preferSide))
+  }, [anchor.x, anchor.y, anchor.width, anchor.height, preferSide, ref])
+
+  return pos
+}
+
+// ─── 1. Context Menu ────────────────────────────────────────────────────────
+
+export type ContextMenuItem = {
+  id: string
+  label: string
+  hint?: string
+  icon?: React.ReactNode
+  danger?: boolean
+  dividerBefore?: boolean
+  onSelect: () => void
+}
+
+export function ContextMenu({
+  x,
+  y,
+  quote,
+  items,
+  onClose,
+}: {
+  x: number
+  y: number
+  quote?: string
+  items: ContextMenuItem[]
+  onClose: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  const pos = useAnchoredStyle({ x, y }, 'below', ref)
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) onClose()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  return (
+    <div
+      ref={ref}
+      className="ctx-menu"
+      role="menu"
+      aria-label="Canvas actions"
+      style={{ left: pos.left, top: pos.top }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {quote && (
+        <div className="ctx-quote" title={quote}>
+          “{quote.length > 48 ? quote.slice(0, 48) + '…' : quote}”
+        </div>
+      )}
+      {items.map((item) => (
+        <React.Fragment key={item.id}>
+          {item.dividerBefore && <div className="ctx-sep" role="separator" />}
+          <button
+            type="button"
+            role="menuitem"
+            className={`ctx-item${item.danger ? ' danger' : ''}`}
+            onClick={() => {
+              onClose()
+              item.onSelect()
+            }}
+          >
+            <span className="ctx-item-icon">{item.icon}</span>
+            <span className="ctx-item-label">{item.label}</span>
+            {item.hint && <small className="ctx-item-hint">{item.hint}</small>}
+          </button>
+        </React.Fragment>
+      ))}
+    </div>
+  )
+}
+
+// ─── 2. Link Picker Popover ─────────────────────────────────────────────────
+
+export function LinkPickerPopover({
+  anchor,
+  selectedText,
+  sourceElementId,
+  initialTargetId,
+  initialRelationship,
+  elements,
+  graph,
+  relationships,
+  onConfirm,
+  onCreateAndLink,
+  onClose,
+}: {
+  anchor: { x: number; y: number; width?: number; height?: number }
+  selectedText: string
+  sourceElementId: string
+  initialTargetId?: string
+  initialRelationship?: string
+  elements: CanvasElement[]
+  graph: Map<string, ElementGraphInfo>
+  relationships: string[]
+  onConfirm: (targetId: string, relationship: string) => void
+  onCreateAndLink: (title: string, relationship: string) => void
+  onClose: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  const pos = useAnchoredStyle(anchor, 'beside', ref)
+  const [query, setQuery] = useState('')
+  const [relationship, setRelationship] = useState(initialRelationship ?? '')
+  const [pickedId, setPickedId] = useState(initialTargetId ?? '')
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) onClose()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  const candidates = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return elements
+      .filter((e) => e.id !== sourceElementId)
+      .filter((e) => {
+        if (!q) return true
+        const tags = (graph.get(e.id)?.derivedTags ?? []).join(' ').toLowerCase()
+        return e.title.toLowerCase().includes(q) || e.id.toLowerCase().includes(q) || tags.includes(q)
+      })
+  }, [elements, sourceElementId, query, graph])
+
+  const createTitle = query.trim() || selectedText.trim() || 'New element'
+
+  return (
+    <div
+      ref={ref}
+      className="popover link-picker"
+      role="dialog"
+      aria-label="Link to element"
+      style={{ left: pos.left, top: pos.top }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <div className="popover-head">
+        <span className="popover-title">
+          <Link2 size={14} className="accent-blue" />
+          Link “{selectedText.length > 34 ? selectedText.slice(0, 34) + '…' : selectedText}”
+        </span>
+        <button type="button" className="iconbtn" aria-label="Close link picker" onClick={onClose}>
+          <X size={15} />
+        </button>
+      </div>
+
+      <div className="picker-section">
+        <label className="picker-label" htmlFor="rel-input">
+          Relationship <small>(optional — tags the target element)</small>
+        </label>
+        <input
+          id="rel-input"
+          className="picker-input"
+          placeholder="e.g. part of, is a, leads to…"
+          value={relationship}
+          onChange={(e) => setRelationship(e.target.value)}
+        />
+        <div className="picker-chips">
+          {relationships.slice(0, 8).map((rel) => (
+            <button
+              key={rel}
+              type="button"
+              className={`chip${relationship.trim().toLowerCase() === rel.toLowerCase() ? ' on' : ''}`}
+              onClick={() => setRelationship(relationship.trim().toLowerCase() === rel.toLowerCase() ? '' : rel)}
+            >
+              {rel}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="picker-section">
+        <label className="picker-label" htmlFor="target-search">
+          Target element
+        </label>
+        <input
+          id="target-search"
+          autoFocus
+          className="picker-input"
+          placeholder="Search elements or type new name…"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              if (pickedId) onConfirm(pickedId, relationship)
+              else if (candidates.length === 1) onConfirm(candidates[0].id, relationship)
+              else if (createTitle) onCreateAndLink(createTitle, relationship)
+            }
+          }}
+        />
+        <div className="picker-list" role="listbox" aria-label="Board elements">
+          {candidates.map((el) => {
+            const tags = graph.get(el.id)?.derivedTags ?? []
+            const active = pickedId === el.id
+            return (
+              <button
+                key={el.id}
+                type="button"
+                role="option"
+                aria-selected={active}
+                className={`picker-row${active ? ' on' : ''}`}
+                onClick={() => {
+                  setPickedId(el.id)
+                  onConfirm(el.id, relationship)
+                }}
+              >
+                <span className="picker-row-title">{el.title}</span>
+                {tags.length > 0 && <span className="picker-row-tag">{tags[0]}</span>}
+              </button>
+            )
+          })}
+          {!candidates.length && <p className="picker-empty">No matching element yet.</p>}
+        </div>
+      </div>
+
+      <div className="picker-foot">
+        <button
+          type="button"
+          className="action secondary"
+          onClick={() => onCreateAndLink(createTitle, relationship)}
+        >
+          <Plus size={13} />
+          Create “{createTitle.length > 26 ? createTitle.slice(0, 26) + '…' : createTitle}” &amp; link
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// ─── 3. Peek & Q&A Popover ──────────────────────────────────────────────────
+
+export type PeekState = {
+  sourceElementId: string
+  anchorIndex?: number
+  label: string
+  targetId?: string
+  relationship?: string
+  qaIds: string[]
+  rect: DOMRect
+  history?: Array<{ targetId?: string; relationship?: string; label: string; qaIds: string[] }>
+}
+
+export function PeekPopover({
+  boardId,
+  peek,
+  elementsById,
+  graph,
+  questions,
+  hasConnection,
+  onClose,
+  onJump,
+  onUpdateElement,
+  onNestedActivate,
+  onBack,
+  onAskFollowUp,
+  onAttachQuestion,
+  onEditLink,
+  onUnlink,
+  onRemoveQuestion,
+  onInsertAnswer,
+  onOpenExternal,
+  onManageConnections,
+}: {
+  boardId: string
+  peek: PeekState
+  elementsById: Map<string, CanvasElement>
+  graph: Map<string, ElementGraphInfo>
+  questions: Record<string, QuestionThread>
+  hasConnection: boolean
+  onClose: () => void
+  onJump: (targetId: string) => void
+  onUpdateElement: (id: string, patch: Partial<Pick<CanvasElement, 'title' | 'body'>>) => void
+  onNestedActivate: (act: LinkActivation) => void
+  onBack: () => void
+  onAskFollowUp: (qaId: string, text: string) => void
+  onAttachQuestion: () => void
+  onEditLink: () => void
+  onUnlink: () => void
+  onRemoveQuestion: (qaId: string) => void
+  onInsertAnswer: (sourceElementId: string, answerText: string) => void
+  onOpenExternal: (url: string) => void
+  onManageConnections: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  const pos = useAnchoredStyle(
+    { x: peek.rect.left, y: peek.rect.top, width: peek.rect.width, height: peek.rect.height },
+    'beside',
+    ref,
+  )
+  const [editingCopy, setEditingCopy] = useState(false)
+  const [followUp, setFollowUp] = useState('')
+  const [copiedId, setCopiedId] = useState('')
+
+  useEffect(() => {
+    setEditingCopy(false)
+  }, [peek.targetId])
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) onClose()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  const targetEl = peek.targetId ? elementsById.get(peek.targetId) : undefined
+  const targetGraph = targetEl ? graph.get(targetEl.id) : undefined
+  const qaThreads = peek.qaIds.map((id) => questions[id]).filter(Boolean)
+  const activeQa = qaThreads[qaThreads.length - 1]
+
+  return (
+    <div
+      ref={ref}
+      className={`popover peek-popover${targetEl && qaThreads.length ? ' has-both' : qaThreads.length ? ' qa-only' : ''}`}
+      role="dialog"
+      aria-label={targetEl ? `Preview of ${targetEl.title}` : `AI Q&A for ${peek.label}`}
+      style={{ left: pos.left, top: pos.top }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
+    >
+      {targetEl && (
+        <div className="peek-element-pane">
+          <div className="popover-head peek-head">
+            <div className="peek-title-wrap">
+              {(peek.history?.length ?? 0) > 0 && (
+                <button type="button" className="iconbtn" aria-label="Back" title="Back" onClick={onBack}>
+                  <ArrowLeft size={14} />
+                </button>
+              )}
+              <strong className="peek-title">{targetEl.title}</strong>
+              {peek.relationship && <span className="peek-rel-badge">{peek.relationship}</span>}
+            </div>
+            <div className="peek-head-actions">
+              <button
+                type="button"
+                className="jump-btn"
+                title={`Jump viewport to ${targetEl.title}`}
+                onClick={() => onJump(targetEl.id)}
+              >
+                <ArrowUpRight size={13} />
+                Jump
+              </button>
+              <button
+                type="button"
+                className={`iconbtn${editingCopy ? ' active' : ''}`}
+                title={editingCopy ? 'Done editing' : 'Edit element in preview'}
+                aria-label={editingCopy ? 'Done editing preview' : `Edit ${targetEl.title} in preview`}
+                onClick={() => setEditingCopy((v) => !v)}
+              >
+                {editingCopy ? <Check size={14} /> : <Pencil size={13} />}
+              </button>
+              <button type="button" className="iconbtn" aria-label="Close preview" onClick={onClose}>
+                <X size={15} />
+              </button>
+            </div>
+          </div>
+
+          {(targetGraph?.derivedTags.length ?? 0) > 0 && (
+            <div className="peek-tags">
+              {targetGraph!.derivedTags.map((tag) => (
+                <span key={tag} className="derived-tag">
+                  <Tag size={10} />
+                  {tag}
+                </span>
+              ))}
+              {targetGraph!.incoming.map((inc, i) => (
+                <span key={i} className="rel-chip static">
+                  {inc.relationship ? <em>{inc.relationship}</em> : <em>from</em>}
+                  <span>{inc.fromTitle}</span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="peek-scroll">
+            {editingCopy ? (
+              <textarea
+                autoFocus
+                className="ccard-textarea peek-textarea"
+                aria-label={`Edit ${targetEl.title}`}
+                value={targetEl.body}
+                rows={Math.min(16, Math.max(6, targetEl.body.split('\n').length + 1))}
+                onChange={(e) => onUpdateElement(targetEl.id, { body: e.target.value })}
+              />
+            ) : (
+              <RichBody
+                boardId={boardId}
+                elementId={targetEl.id}
+                body={targetEl.body}
+                elementsById={elementsById}
+                questions={questions}
+                onActivateLink={onNestedActivate}
+                onOpenExternal={onOpenExternal}
+              />
+            )}
+          </div>
+
+          {peek.anchorIndex !== undefined && (
+            <div className="peek-link-bar">
+              <button type="button" className="linkish" onClick={onEditLink}>
+                <Link2 size={12} /> Edit link
+              </button>
+              <button type="button" className="linkish" onClick={onAttachQuestion}>
+                <MessageCircleQuestion size={12} /> Ask AI
+              </button>
+              <button type="button" className="linkish danger-text" onClick={onUnlink}>
+                <Unlink size={12} /> Unlink
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!targetEl && peek.targetId && (
+        <div className="peek-missing">
+          <div className="popover-head">
+            <span className="popover-title">Linked element removed ({peek.targetId})</span>
+            <button type="button" className="iconbtn" aria-label="Close" onClick={onClose}>
+              <X size={15} />
+            </button>
+          </div>
+          {peek.anchorIndex !== undefined && (
+            <div className="peek-link-bar">
+              <button type="button" className="linkish" onClick={onEditLink}>
+                <Link2 size={12} /> Relink
+              </button>
+              <button type="button" className="linkish danger-text" onClick={onUnlink}>
+                <Unlink size={12} /> Remove broken link
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {qaThreads.length > 0 && (
+        <div className="peek-qa-pane">
+          <div className="popover-head qa-head">
+            <span className="popover-title">
+              <MessageCircleQuestion size={14} className="accent-violet" />
+              AI Q&amp;A · “{peek.label.length > 36 ? peek.label.slice(0, 36) + '…' : peek.label}”
+            </span>
+            {!targetEl && (
+              <button type="button" className="iconbtn" aria-label="Close Q&A" onClick={onClose}>
+                <X size={15} />
+              </button>
+            )}
+          </div>
+
+          <div className="peek-qa-scroll">
+            {qaThreads.map((thread) => (
+              <div key={thread.id} className="qa-thread">
+                {thread.messages.map((msg, idx) => (
+                  <div key={idx} className={`qa-msg qa-${msg.role}`}>
+                    <div className="qa-msg-role">{msg.role === 'user' ? 'Question' : 'Answer'}</div>
+                    {msg.role === 'assistant' ? (
+                      <RichBody
+                        boardId={boardId}
+                        elementId={thread.elementId}
+                        body={msg.text}
+                        elementsById={elementsById}
+                        questions={questions}
+                        onActivateLink={onNestedActivate}
+                        onOpenExternal={onOpenExternal}
+                      />
+                    ) : (
+                      <p>{msg.text}</p>
+                    )}
+                    {msg.role === 'assistant' && (
+                      <div className="qa-msg-actions">
+                        <button
+                          type="button"
+                          className="linkish"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(msg.text)
+                            setCopiedId(`${thread.id}-${idx}`)
+                            setTimeout(() => setCopiedId(''), 1500)
+                          }}
+                        >
+                          <Copy size={11} /> {copiedId === `${thread.id}-${idx}` ? 'Copied' : 'Copy'}
+                        </button>
+                        <button
+                          type="button"
+                          className="linkish"
+                          onClick={() => onInsertAnswer(thread.elementId, msg.text)}
+                        >
+                          <Plus size={11} /> Append to note
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {thread.status === 'pending' && (
+                  <div className="qa-pending" role="status">
+                    <Loader2 size={13} className="spin" />
+                    Thinking with codebase &amp; canvas context…
+                  </div>
+                )}
+                {thread.status === 'error' && (
+                  <p className="qa-error" role="alert">
+                    {thread.error || 'Could not get an answer.'}
+                  </p>
+                )}
+                <div className="qa-thread-foot">
+                  <button
+                    type="button"
+                    className="linkish danger-text"
+                    onClick={() => onRemoveQuestion(thread.id)}
+                  >
+                    <Trash2 size={11} /> Remove Q&amp;A highlight
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {activeQa && (
+            <form
+              className="qa-followup"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const text = followUp.trim()
+                if (!text) return
+                if (!hasConnection) {
+                  onManageConnections()
+                  return
+                }
+                setFollowUp('')
+                onAskFollowUp(activeQa.id, text)
+              }}
+            >
+              <input
+                value={followUp}
+                disabled={activeQa.status === 'pending'}
+                placeholder="Ask a follow-up question…"
+                onChange={(e) => setFollowUp(e.target.value)}
+              />
+              <button type="submit" className="send" disabled={!followUp.trim() || activeQa.status === 'pending'} aria-label="Send follow-up">
+                <Send size={13} />
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── 4. Inline AI Agent Prompt Box ──────────────────────────────────────────
+
+export function AiPromptPopover({
+  anchor,
+  elementTitle,
+  derivedTags,
+  selectedText,
+  codebaseName,
+  initialMode,
+  hasConnection,
+  onSubmit,
+  onManageConnections,
+  onClose,
+}: {
+  anchor: { x: number; y: number; width?: number; height?: number }
+  elementTitle: string
+  derivedTags: string[]
+  selectedText?: string
+  codebaseName?: string
+  initialMode: 'question' | 'edit'
+  hasConnection: boolean
+  onSubmit: (mode: 'question' | 'edit', prompt: string) => void
+  onManageConnections: () => void
+  onClose: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  const pos = useAnchoredStyle(anchor, 'beside', ref)
+  const [mode, setMode] = useState<'question' | 'edit'>(initialMode)
+  const [text, setText] = useState('')
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) onClose()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  const send = () => {
+    const clean = text.trim()
+    if (!clean) return
+    if (!hasConnection) {
+      onManageConnections()
+      return
+    }
+    onSubmit(mode, clean)
+  }
+
+  return (
+    <div
+      ref={ref}
+      className={`popover ai-prompt-popover mode-${mode}`}
+      role="dialog"
+      aria-label={mode === 'question' ? `Ask AI about ${elementTitle}` : `Edit ${elementTitle} with AI`}
+      style={{ left: pos.left, top: pos.top }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <div className="popover-head">
+        <span className="popover-title">
+          <Sparkles size={14} className={mode === 'question' ? 'accent-violet' : 'accent-orange'} />
+          <span>{elementTitle}</span>
+          {derivedTags.length > 0 && <span className="mini-tag">{derivedTags[0]}</span>}
+        </span>
+        <button type="button" className="iconbtn" aria-label="Close AI prompt" onClick={onClose}>
+          <X size={15} />
+        </button>
+      </div>
+
+      <div className="ai-mode-row">
+        <div className="seg" role="group" aria-label="AI action">
+          <button
+            type="button"
+            aria-pressed={mode === 'question'}
+            onClick={() => setMode('question')}
+          >
+            <MessageCircleQuestion size={12} /> Ask question
+          </button>
+          <button
+            type="button"
+            aria-pressed={mode === 'edit'}
+            onClick={() => setMode('edit')}
+          >
+            <Wand2 size={12} /> Edit element
+          </button>
+        </div>
+        {codebaseName && (
+          <span className="codebase-pill" title={`AI can inspect ${codebaseName} (read-only)`}>
+            repo: {codebaseName}
+          </span>
+        )}
+      </div>
+
+      {selectedText && (
+        <div className="ai-quote">
+          “{selectedText.length > 96 ? selectedText.slice(0, 96) + '…' : selectedText}”
+        </div>
+      )}
+
+      {!hasConnection && (
+        <div className="ai-no-conn">
+          <span>Connect Codex or Claude Code to run AI prompts.</span>
+          <button type="button" className="linkish" onClick={onManageConnections}>
+            Add connection
+          </button>
+        </div>
+      )}
+
+      <div className="composer ai-composer">
+        <textarea
+          autoFocus
+          rows={2}
+          aria-label={mode === 'question' ? 'Ask a question' : 'Describe your edit'}
+          placeholder={
+            mode === 'question'
+              ? selectedText
+                ? 'Ask about this highlighted text… (pins a purple Q&A highlight)'
+                : 'Ask a question about this element or the codebase…'
+              : selectedText
+                ? 'Tell the AI how to update this section, table, or chart…'
+                : 'Tell the AI how to edit this element…'
+          }
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault()
+              send()
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="send"
+          disabled={!text.trim()}
+          aria-label={mode === 'question' ? 'Ask AI' : 'Apply AI edit'}
+          onClick={send}
+        >
+          <Send size={14} />
+        </button>
+      </div>
+    </div>
+  )
+}

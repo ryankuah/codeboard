@@ -1,4 +1,4 @@
-// Direct agent runner for Codex, Claude Code, and Google Antigravity.
+// Direct agent runner for Codex and Claude Code.
 // Replaces the T3 Code bridge: spawns the selected local agent CLI per turn,
 // applying the globally active connection & model to all planner chats.
 const { spawn, execFile } = require('node:child_process')
@@ -26,20 +26,14 @@ const PROVIDERS = [
     label: 'Claude Code',
     binaries: ['claude'],
     fallbackModels: [
-      { id: 'sonnet', name: 'Sonnet', isDefault: true },
-      { id: 'opus', name: 'Opus' },
+      { id: 'opus', name: 'Opus', isDefault: true },
+      { id: 'sonnet', name: 'Sonnet' },
       { id: 'haiku', name: 'Haiku' },
     ],
   },
-  {
-    id: 'antigravity',
-    label: 'Google Antigravity',
-    binaries: ['antigravity', 'agy', 'gemini'],
-    fallbackModels: [],
-  },
 ]
 
-const PROBE_TIMEOUT_MS = 8_000
+const PROBE_TIMEOUT_MS = 10_000
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000
 
 function buildEnv() {
@@ -71,78 +65,7 @@ function findBinary(names) {
   return ''
 }
 
-function isExecutable(filePath) {
-  try {
-    fs.accessSync(filePath, fs.constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-function findManagedAntigravity() {
-  const home = os.homedir()
-  const platformArch = `${process.platform}-${process.arch}`
-  const base = path.join(home, '.t3', 'tools', 'antigravity-acp', platformArch)
-  const activeFile = path.join(base, 'active.json')
-  try {
-    const active = JSON.parse(fs.readFileSync(activeFile, 'utf8'))
-    if (!active || typeof active.releaseId !== 'string' || !active.releaseId.trim()) return null
-    const dir = path.join(base, 'versions', active.releaseId.trim())
-    const binName = process.platform === 'win32' ? 'agy_acp_server.exe' : 'agy_acp_server.par'
-    const harnessName = process.platform === 'win32' ? 'localharness_external.exe' : 'localharness_external'
-    const bin = path.join(dir, binName)
-    const harness = path.join(dir, harnessName)
-    if (!isExecutable(bin) || !isExecutable(harness)) return null
-    let profileDir = ''
-    const profilesRoot = path.join(home, '.t3', 'userdata', 'providers', 'antigravity')
-    if (fs.existsSync(profilesRoot)) {
-      const entries = fs.readdirSync(profilesRoot).filter((d) => !d.startsWith('.'))
-      if (entries[0]) profileDir = path.join(profilesRoot, entries[0])
-    }
-    return { bin, harness, profileDir, acp: true }
-  } catch {
-    return null
-  }
-}
-
-function isAcpAntigravityBin(bin) {
-  const base = path.basename(bin).toLowerCase()
-  return (
-    base === 'antigravity' ||
-    base === 'agy' ||
-    base === 'agy.exe' ||
-    base === 'antigravity.exe' ||
-    base === 'agy_acp_server.par' ||
-    base === 'agy_acp_server.exe'
-  )
-}
-
-function resolveAntigravityRuntime(custom) {
-  if (custom && custom.trim()) {
-    const bin = findBinary([custom.trim()]) || custom.trim()
-    const base = path.basename(bin).toLowerCase()
-    if (base === 'agy_acp_server.par' || base === 'agy_acp_server.exe') {
-      const harness = path.join(path.dirname(bin), process.platform === 'win32' ? 'localharness_external.exe' : 'localharness_external')
-      return { bin, harness: isExecutable(harness) ? harness : '', profileDir: '', acp: true }
-    }
-    return { bin, harness: '', profileDir: '', acp: isAcpAntigravityBin(bin) }
-  }
-  const cli = findBinary(['antigravity', 'agy'])
-  if (cli) return { bin: cli, harness: '', profileDir: '', acp: true }
-  const managed = findManagedAntigravity()
-  if (managed) return managed
-  const gemini = findBinary(['gemini'])
-  if (gemini) return { bin: gemini, harness: '', profileDir: '', acp: false }
-  return null
-}
-
 function resolveCommand(providerId, custom) {
-  if (providerId === 'antigravity') {
-    const rt = resolveAntigravityRuntime(custom)
-    if (!rt) throw new Error('Google Antigravity CLI (antigravity, agy, or gemini) was not found. Install it or set a custom command in Connections.')
-    return rt.bin
-  }
   if (custom && custom.trim()) {
     const hit = findBinary([custom.trim()])
     return hit || custom.trim()
@@ -214,37 +137,34 @@ function readCodexModelsCache(env) {
 
 function parseClaudeInitModels(list) {
   if (!Array.isArray(list)) return []
-  const filtered = list
-    .filter((m) => m && typeof m.value === 'string' && m.value.trim() && m.value.trim().toLowerCase() !== 'default')
-    .map((m) => ({
-      id: m.value.trim(),
-      name: (typeof m.displayName === 'string' && m.displayName.trim()) || m.value.trim(),
-      isDefault: m.value.trim() === 'sonnet',
-    }))
-  return normalizeModelOptions(filtered)
-}
-
-function parseAntigravitySessionModels(result) {
-  if (!result || typeof result !== 'object') return []
-  const config = Array.isArray(result.configOptions)
-    ? result.configOptions.find((o) => o && (o.id === 'model' || o.category === 'model'))
-    : undefined
-  const currentId = config?.type === 'select' ? config.currentValue : result.models?.currentModelId
-  let entries = []
-  if (config?.type === 'select' && Array.isArray(config.options)) {
-    entries = config.options.flatMap((entry) => (entry && 'value' in entry ? [entry] : Array.isArray(entry?.options) ? entry.options : []))
-  } else if (Array.isArray(result.models?.availableModels)) {
-    entries = result.models.availableModels.map((m) => ({ value: m.modelId, name: m.name }))
-  }
-  return normalizeModelOptions(
-    entries
-      .filter((e) => e && typeof e.value === 'string' && e.value.trim())
-      .map((e) => ({
-        id: e.value.trim(),
-        name: (typeof e.name === 'string' && e.name.trim()) || e.value.trim(),
-        isDefault: Boolean(currentId && e.value.trim() === currentId),
-      })),
+  const defaultEntry = list.find((m) => m && typeof m.value === 'string' && m.value.trim().toLowerCase() === 'default')
+  const defaultResolved = typeof defaultEntry?.resolvedModel === 'string' ? defaultEntry.resolvedModel.trim() : ''
+  const entries = list.filter(
+    (m) => m && typeof m.value === 'string' && m.value.trim() && m.value.trim().toLowerCase() !== 'default',
   )
+  const hasResolvedMatch = Boolean(
+    defaultResolved &&
+      entries.some(
+        (m) =>
+          (typeof m.resolvedModel === 'string' && m.resolvedModel.trim() === defaultResolved) ||
+          m.value.trim() === defaultResolved,
+      ),
+  )
+  let pickedDefault = false
+  const filtered = entries.map((m) => {
+    const id = m.value.trim()
+    const resolved = typeof m.resolvedModel === 'string' ? m.resolvedModel.trim() : ''
+    const isDefault = hasResolvedMatch
+      ? !pickedDefault && (resolved === defaultResolved || id === defaultResolved)
+      : id === 'sonnet'
+    if (isDefault) pickedDefault = true
+    return {
+      id,
+      name: (typeof m.displayName === 'string' && m.displayName.trim()) || id,
+      isDefault,
+    }
+  })
+  return normalizeModelOptions(filtered)
 }
 
 function killQuietly(child) {
@@ -355,7 +275,19 @@ function discoverClaudeModels(bin, env, signal) {
     try {
       child = spawn(
         bin,
-        ['--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose', '--permission-mode', 'default', '--setting-sources', 'user'],
+        [
+          '--output-format',
+          'stream-json',
+          '--input-format',
+          'stream-json',
+          '--verbose',
+          '--permission-mode',
+          'default',
+          '--setting-sources',
+          'user',
+          '--strict-mcp-config',
+          '--no-session-persistence',
+        ],
         { env, signal, cwd: os.tmpdir(), stdio: ['pipe', 'pipe', 'pipe'] },
       )
     } catch {
@@ -396,16 +328,6 @@ function discoverClaudeModels(bin, env, signal) {
   })
 }
 
-function antigravitySpawnConfig(rt, env) {
-  const args = rt.harness ? (process.platform === 'linux' ? ['--uid='] : []) : rt.acp ? ['acp'] : ['--acp']
-  const spawnEnv = {
-    ...env,
-    ...(rt.harness ? { ANTIGRAVITY_HARNESS_PATH: rt.harness } : {}),
-    ...(rt.profileDir && !env.GEMINI_CLI_HOME ? { GEMINI_CLI_HOME: rt.profileDir } : {}),
-  }
-  return { args, env: spawnEnv }
-}
-
 function providerStatus(p, bin, catalog) {
   const modelOptions = catalog.length ? catalog : p.fallbackModels
   const preferred = modelOptions.find(model => model.isDefault) ?? modelOptions[0]
@@ -419,7 +341,7 @@ function providerStatus(p, bin, catalog) {
 // Safe to call on every launch. Only inspect executable paths and the local model cache.
 function detectProviders() {
   return PROVIDERS.map(p => {
-    const bin = p.id === 'antigravity' ? resolveAntigravityRuntime('')?.bin : findBinary(p.binaries)
+    const bin = findBinary(p.binaries)
     return providerStatus(p, bin, p.id === 'codex' ? readCodexModelsCache(buildEnv()) : [])
   })
 }
@@ -462,15 +384,9 @@ async function connectProvider(connection, signal) {
   if (!p) throw new Error('Choose a provider to connect.')
   const env = buildEnv()
   const bin = resolveCommand(p.id, connection.command)
-  let models
-  if (p.id === 'antigravity') {
-    const rt = resolveAntigravityRuntime(connection.command)
-    models = await runAntigravityAcp({ rt, cwd: os.tmpdir(), env, setupOnly: true, signal })
-  } else {
-    await ensureCliLogin(p.id, bin, env, signal)
-    signal.throwIfAborted()
-    models = p.id === 'codex' ? await discoverCodexModels(bin, env, signal) : await discoverClaudeModels(bin, env, signal)
-  }
+  await ensureCliLogin(p.id, bin, env, signal)
+  signal.throwIfAborted()
+  const models = p.id === 'codex' ? await discoverCodexModels(bin, env, signal) : await discoverClaudeModels(bin, env, signal)
   signal.throwIfAborted()
   return providerStatus(p, bin, models)
 }
@@ -508,190 +424,31 @@ function parseCodexOutput(stdout) {
 
 function parseClaudeOutput(stdout) {
   const trimmed = stdout.trim()
-  try {
-    const data = JSON.parse(trimmed)
-    return {
-      sessionId: typeof data.session_id === 'string' ? data.session_id : '',
-      text: typeof data.result === 'string' ? data.result.trim() : trimmed,
-      error: data.is_error ? String(data.result || 'Claude Code returned an error') : '',
+  const candidates = [trimmed, ...trimmed.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('{')).reverse()]
+  for (const raw of candidates) {
+    if (!raw) continue
+    try {
+      const data = JSON.parse(raw)
+      if (data && typeof data === 'object' && ('result' in data || 'session_id' in data || 'is_error' in data)) {
+        return {
+          sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+          text: typeof data.result === 'string' ? data.result.trim() : trimmed,
+          error: data.is_error ? String(data.result || 'Claude Code returned an error') : '',
+        }
+      }
+    } catch {
+      /* keep looking */
     }
-  } catch {
-    return { sessionId: '', text: trimmed, error: '' }
   }
+  return { sessionId: '', text: trimmed, error: '' }
 }
 
-function parseGenericOutput(stdout) {
-  const trimmed = stdout.trim()
-  try {
-    const data = JSON.parse(trimmed)
-    const text = data.result ?? data.response ?? data.text ?? data.message
-    const sessionId = data.session_id ?? data.sessionId ?? data.thread_id ?? ''
-    if (typeof text === 'string') return { sessionId: String(sessionId), text: text.trim() }
-  } catch {
-    /* plain text response */
-  }
-  return { sessionId: '', text: trimmed }
-}
-
-function runAntigravityAcp({ rt, model, message, cwd, sessionId, children, env, setupOnly = false, signal }) {
-  return new Promise((resolve, reject) => {
-    const cfg = antigravitySpawnConfig(rt, env)
-    const child = spawn(rt.bin, cfg.args, { cwd, env: cfg.env, stdio: ['pipe', 'pipe', 'pipe'] })
-    children?.add(child)
-
-    let settled = false
-    let buf = ''
-    let stderr = ''
-    let activeSessionId = sessionId || ''
-    let reply = ''
-    let nextId = 2
-    const inflight = new Map()
-
-    const finish = (err, value) => {
-      if (settled) return
-      settled = true
-      signal?.removeEventListener('abort', abort)
-      children?.delete(child)
-      killQuietly(child)
-      if (err) reject(err)
-      else resolve(value)
-    }
-
-    const abort = () => finish(new Error('Connection setup cancelled.'))
-    signal?.addEventListener('abort', abort, { once: true })
-    child.stdin.on('error', error => finish(error))
-
-    const send = (obj) => {
-      try {
-        child.stdin.write(JSON.stringify(obj) + '\n')
-      } catch (e) {
-        finish(e)
-      }
-    }
-
-    const request = (method, params) =>
-      new Promise((res, rej) => {
-        const id = nextId++
-        inflight.set(id, { res, rej })
-        send({ jsonrpc: '2.0', id, method, params })
-      })
-
-    child.stderr.on('data', (chunk) => {
-      stderr += String(chunk)
-    })
-
-    child.stdout.on('data', (chunk) => {
-      buf += String(chunk)
-      let nl
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        const line = buf.slice(0, nl).trim()
-        buf = buf.slice(nl + 1)
-        if (!line.startsWith('{')) continue
-        let msg
-        try {
-          msg = JSON.parse(line)
-        } catch {
-          continue
-        }
-        if (msg.method === 'session/update') {
-          const u = msg.params?.update
-          if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
-            reply += u.content.text
-          }
-          continue
-        }
-        if (msg.method === 'session/request_permission' && msg.id !== undefined) {
-          const opts = Array.isArray(msg.params?.options) ? msg.params.options : []
-          const pick = opts.find((o) => o.kind === 'allow_always') || opts.find((o) => o.kind === 'allow_once') || opts[0]
-          send({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: !setupOnly && pick ? { outcome: { outcome: 'selected', optionId: pick.optionId } } : { outcome: { outcome: 'cancelled' } },
-          })
-          continue
-        }
-        if (msg.id !== undefined && inflight.has(msg.id)) {
-          const { res, rej } = inflight.get(msg.id)
-          inflight.delete(msg.id)
-          if (msg.error) rej(Object.assign(new Error(msg.error.message || 'Agent request failed'), { code: msg.error.code }))
-          else res(msg.result)
-        }
-      }
-    })
-
-    child.on('error', (err) => finish(err))
-    child.on('close', (code) => {
-      if (!settled) {
-        const detail = stderr.trim().split('\n').slice(-4).join(' ')
-        finish(new Error(detail || `Google Antigravity exited with status ${code}`))
-      }
-    })
-
-    ;(async () => {
-      try {
-        const init = await request('initialize', { protocolVersion: 1, clientInfo: { name: 'zed', version: '0.0.0' }, clientCapabilities: {} })
-        let setup
-        const sessionMeta = { antigravity: { disabledTools: ['run_workflow'] } }
-        if (activeSessionId) {
-          try {
-            setup = await request('session/resume', { sessionId: activeSessionId, cwd, mcpServers: [], _meta: sessionMeta })
-          } catch {
-            activeSessionId = ''
-          }
-        }
-        if (!activeSessionId) {
-          const newSession = () => request('session/new', { cwd, mcpServers: [], _meta: sessionMeta })
-          try {
-            setup = await newSession()
-          } catch (error) {
-            if (error.code !== -32000) throw error
-            if (!setupOnly) throw new Error('Google Antigravity needs sign-in. Choose Reconnect in Connections.')
-            const methods = init?.authMethods ?? []
-            const method = methods.find(m => m.id === 'oauth-personal') ?? methods.find(m => !m.type || m.type === 'agent')
-            if (!method) throw new Error('Sign in with the Google CLI in your terminal, then reconnect.')
-            await request('authenticate', { methodId: method.id })
-            setup = await newSession()
-          }
-          activeSessionId = String(setup?.sessionId || '')
-        }
-        if (setupOnly) {
-          finish(null, parseAntigravitySessionModels(setup))
-          return
-        }
-        const wantedModel = model && model !== 'default' ? model : ''
-        if (wantedModel && activeSessionId) {
-          const hasConfigModel = Array.isArray(setup?.configOptions) && setup.configOptions.some((o) => o.id === 'model')
-          if (hasConfigModel) {
-            await request('session/set_config_option', { sessionId: activeSessionId, configId: 'model', value: wantedModel })
-          } else {
-            await request('session/set_model', { sessionId: activeSessionId, modelId: wantedModel })
-          }
-        }
-        await request('session/prompt', { sessionId: activeSessionId, prompt: [{ type: 'text', text: message }] })
-        finish(null, { sessionId: activeSessionId, text: reply.trim() })
-      } catch (err) {
-        finish(err)
-      }
-    })()
-  })
-}
-
-function runCli({ provider, model, command, message, planDir, sessionId, children }) {
-  if (!planDir || !fs.existsSync(planDir)) return Promise.reject(new Error('Planner folder is unavailable'))
+function runCli({ provider, model, command, message, planDir, sessionId, children, readOnly = false, extraDirs = [] }) {
+  const workDir = planDir && fs.existsSync(planDir) ? planDir : os.tmpdir()
+  if (!readOnly && (!planDir || !fs.existsSync(planDir))) return Promise.reject(new Error('Planner folder is unavailable'))
   const env = buildEnv()
   const cleanModel = model && model.trim() && model.trim() !== 'default' ? model.trim() : ''
-
-  if (provider === 'antigravity') {
-    const rt = resolveAntigravityRuntime(command)
-    if (!rt) {
-      return Promise.reject(
-        new Error('Google Antigravity CLI (antigravity, agy, or gemini) was not found. Install it or set a custom command in Connections.'),
-      )
-    }
-    if (rt.acp) {
-      return runAntigravityAcp({ rt, model: cleanModel, message, cwd: planDir, sessionId, children, env })
-    }
-  }
+  const dirs = [...new Set([planDir, ...(Array.isArray(extraDirs) ? extraDirs : [])].filter((d) => typeof d === 'string' && d && fs.existsSync(d)))]
 
   return new Promise((resolve, reject) => {
     let bin
@@ -702,9 +459,9 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
       return
     }
     let args = []
-    let useStdin = true
 
     if (provider === 'codex') {
+      const sandbox = readOnly ? 'read-only' : 'workspace-write'
       if (sessionId) {
         args = [
           'exec',
@@ -712,8 +469,8 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
           '--json',
           '--skip-git-repo-check',
           '-c',
-          'sandbox_mode="workspace-write"',
-          ...(planDir ? ['-c', `sandbox_workspace_write.writable_roots=${JSON.stringify([planDir])}`] : []),
+          `sandbox_mode="${sandbox}"`,
+          ...(!readOnly && planDir ? ['-c', `sandbox_workspace_write.writable_roots=${JSON.stringify([planDir])}`] : []),
           ...(cleanModel ? ['-m', cleanModel] : []),
           sessionId,
           '-',
@@ -724,8 +481,8 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
           '--json',
           '--skip-git-repo-check',
           '--sandbox',
-          'workspace-write',
-          ...(planDir ? ['--add-dir', planDir] : []),
+          sandbox,
+          ...dirs.flatMap((d) => ['--add-dir', d]),
           ...(cleanModel ? ['-m', cleanModel] : []),
           '-',
         ]
@@ -736,18 +493,18 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
         '--output-format',
         'json',
         '--permission-mode',
-        'acceptEdits',
-        ...(planDir ? ['--add-dir', planDir] : []),
+        readOnly ? 'dontAsk' : 'acceptEdits',
+        ...(readOnly ? ['--allowedTools', 'Read,Glob,Grep', '--disallowedTools', 'Edit,Write,Bash,NotebookEdit'] : []),
+        ...dirs.flatMap((d) => ['--add-dir', d]),
         ...(cleanModel ? ['--model', cleanModel] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
       ]
     } else {
-      // Plain Gemini / custom CLI fallback
-      args = [...(cleanModel ? ['-m', cleanModel] : []), '-p', message]
-      useStdin = false
+      reject(new Error('Unknown provider: ' + provider))
+      return
     }
 
-    const child = spawn(bin, args, { cwd: planDir, env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(bin, args, { cwd: workDir, env, stdio: ['pipe', 'pipe', 'pipe'] })
     children.add(child)
     let stdout = ''
     let stderr = ''
@@ -781,29 +538,19 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
         resolve(out)
         return
       }
-      if (provider === 'claude') {
-        const out = parseClaudeOutput(stdout)
-        if (out.error) {
-          reject(new Error(out.error))
-          return
-        }
-        if (code !== 0) {
-          const detail = (stderr || stdout).trim().split('\n').slice(-4).join(' ')
-          reject(new Error(detail || `claude exited with status ${code}`))
-          return
-        }
-        resolve(out)
+      const out = parseClaudeOutput(stdout)
+      if (out.error) {
+        reject(new Error(out.error))
         return
       }
       if (code !== 0) {
         const detail = (stderr || stdout).trim().split('\n').slice(-4).join(' ')
-        reject(new Error(detail || `${provider} exited with status ${code}`))
+        reject(new Error(detail || `claude exited with status ${code}`))
         return
       }
-      resolve(parseGenericOutput(stdout))
+      resolve(out)
     })
-    if (useStdin) child.stdin.end(message)
-    else child.stdin.end()
+    child.stdin.end(message)
   })
 }
 
@@ -811,7 +558,7 @@ function createAgentBridge() {
   const threads = new Map()
   let setup
 
-  const startTurn = (th, message, connection, planDir) => {
+  const startTurn = (th, message, connection, planDir, opts = {}) => {
     if (!PROVIDERS.some(p => p.id === connection?.provider)) throw new Error('Add an agent connection first.')
     const conn = connection
     // Switching provider mid-planner starts a fresh CLI session on the new provider.
@@ -819,6 +566,8 @@ function createAgentBridge() {
     th.provider = conn.provider
     if (planDir !== undefined && planDir !== th.planDir) th.sessionId = ''
     if (planDir !== undefined) th.planDir = planDir
+    if (opts.readOnly !== undefined) th.readOnly = Boolean(opts.readOnly)
+    if (opts.extraDirs !== undefined) th.extraDirs = Array.isArray(opts.extraDirs) ? opts.extraDirs : []
 
     const ordinal = ++th.runs
     const runId = `run:thread:${th.id}:ordinal:${ordinal}`
@@ -836,6 +585,8 @@ function createAgentBridge() {
       planDir: th.planDir,
       sessionId: th.sessionId,
       children: th.children,
+      readOnly: Boolean(th.readOnly),
+      extraDirs: th.extraDirs || [],
     })
       .then((res) => {
         if (res.sessionId) th.sessionId = res.sessionId
@@ -877,6 +628,8 @@ function createAgentBridge() {
           const th = {
             id,
             planDir: String(args.planDir || ''),
+            readOnly: Boolean(args.readOnly),
+            extraDirs: Array.isArray(args.extraDirs) ? args.extraDirs : [],
             provider: '',
             sessionId: '',
             runs: 0,
@@ -886,7 +639,7 @@ function createAgentBridge() {
             latestRunId: null,
           }
           threads.set(id, th)
-          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, th.planDir) }
+          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, th.planDir, { readOnly: th.readOnly, extraDirs: th.extraDirs }) }
         }
         if (op === 'send') {
           let th = threads.get(String(args.thread))
@@ -896,6 +649,8 @@ function createAgentBridge() {
             th = {
               id,
               planDir: String(args.planDir || ''),
+              readOnly: Boolean(args.readOnly),
+              extraDirs: Array.isArray(args.extraDirs) ? args.extraDirs : [],
               provider: '',
               sessionId: '',
               runs: Number(args.runs || 0),
@@ -906,7 +661,7 @@ function createAgentBridge() {
             }
             threads.set(id, th)
           }
-          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, args.planDir) }
+          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, args.planDir, { readOnly: args.readOnly, extraDirs: args.extraDirs }) }
         }
         if (op === 'cancel') {
           for (const child of threads.get(String(args.thread))?.children ?? []) child.kill('SIGTERM')
@@ -962,5 +717,5 @@ module.exports = {
   parseCodexModelList,
   parseCodexModelsCache,
   parseClaudeInitModels,
-  parseAntigravitySessionModels,
+  parseClaudeOutput,
 }

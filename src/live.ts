@@ -1,4 +1,4 @@
-// Runs planner turns against the globally active agent connection (Codex, Claude Code, or Google Antigravity).
+// Runs planner turns against the globally active agent connection (Codex or Claude Code).
 import { activeConnectionOf, newProject } from './model.ts'
 import { currentTarget, readRoute, requestChain, waitingForContext, workContext } from './routing.ts'
 import type { Connection, FeedItem, Project, ProviderKind, Workspace } from './model.ts'

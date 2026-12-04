@@ -1,21 +1,26 @@
 const { app, BrowserWindow, Menu, ipcMain, dialog } = require('electron')
 const path = require('node:path')
 const { createAgentBridge } = require('./agent.cjs')
+const { serveBoard } = require('./board.cjs')
 const { serveFiles } = require('./files.cjs')
 const { servePlan } = require('./plan.cjs')
-const { registerAssets, serveAssets, SCHEME } = require('./assets.cjs')
+const { registerAssets, serveAssets, SCHEME, BOARD_SCHEME } = require('./assets.cjs')
 
 registerAssets()
 
-if (process.env.CODEBOARD_DATA_DIR)
+app.setName('Codeboard Canvas')
+if (process.env.CODEBOARD_DATA_DIR) {
   app.setPath('userData', process.env.CODEBOARD_DATA_DIR)
-app.setName('Codeboard')
+} else {
+  // Keep this test branch in a completely separate data folder from existing Codeboard boards.
+  app.setPath('userData', path.join(app.getPath('appData'), 'Codeboard-Canvas-Test'))
+}
 
 function openWindow() {
   const window = new BrowserWindow({
-    title: 'Codeboard',
-    width: 1320,
-    height: 910,
+    title: 'Codeboard Canvas',
+    width: 1400,
+    height: 920,
     minWidth: 820,
     minHeight: 620,
     backgroundColor: '#141517',
@@ -32,9 +37,11 @@ function openWindow() {
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
-  // A visual can only ever show plan files.
+  // A visual can only ever show plan or board files.
   window.webContents.on('will-frame-navigate', (event) => {
-    if (!event.isMainFrame && !event.url.startsWith(SCHEME + ':')) event.preventDefault()
+    if (!event.isMainFrame && !event.url.startsWith(SCHEME + ':') && !event.url.startsWith(BOARD_SCHEME + ':')) {
+      event.preventDefault()
+    }
   })
   window.loadFile(path.join(__dirname, '../dist/index.html'))
 }
@@ -64,6 +71,7 @@ app.on('before-quit', () => agent.close())
 
 app.whenReady().then(() => {
   serveFiles()
+  serveBoard()
   servePlan()
   serveAssets()
   const canUpdate = app.isPackaged && process.platform === 'darwin'
