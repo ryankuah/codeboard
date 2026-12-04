@@ -8,7 +8,7 @@ import { memoryPlan, readNodes } from './planfs.ts'
 import type { PlanFile } from './planfs.ts'
 import { buildReview, readAnnotations } from './review.ts'
 import type { Review } from './review.ts'
-import { decide, linkId, overlay, relationId, suggestionsBelow } from './suggest.ts'
+import { changedBy, decide, linkId, overlay, relationId, suggestionsBelow } from './suggest.ts'
 
 const at = (id: string, text: string) => ({ path: id + '/README.md', text })
 const SAVED: PlanFile[] = [
@@ -99,4 +99,15 @@ test('accepting one suggestion saves only its files and leaves the rest ready to
   assert.equal(after.status, 'applied')
   assert.equal(plan.files('p').get('spoken-stories/README.md'), undefined)
   assert.match(plan.files('p').get('toddler/README.md')!, /\[\[Library\]\]/)
+})
+
+test('a request marks the nodes it changed, leaving out rejected edits, or else the node it was about', () => {
+  const review = buildReview('base', SAVED, DRAFT, readAnnotations('@review ready'))
+  const item: FeedItem = { id: 'f', role: 'lead', text: '', at: 0, here: 'toddler', turn: { kind: 'work', reply: '', review } }
+  const all = changedBy(item)
+  assert.deepEqual([...all].sort(), [...new Set(review.edits.map(e => e.node))].sort())
+  decide(review, review.edits.filter(e => e.node === 'bedtime').map(e => e.path), 'rejected')
+  assert.deepEqual(changedBy(item), all.filter(n => n !== 'bedtime'))
+  assert.deepEqual(changedBy({ id: 'a', role: 'lead', text: '', at: 0, here: 'toddler', turn: { kind: 'answer', node: 'library', reply: 'Yes' } }), ['library'])
+  assert.deepEqual(changedBy({ id: 'w', role: 'lead', text: 'Working…', at: 0, pending: 0 }), [])
 })

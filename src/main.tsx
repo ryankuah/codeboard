@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ArrowUp, Folder, GitBranch, ImagePlus, Plus, Terminal, X } from 'lucide-react'
+import { Folder, GitBranch, Plus, Terminal, X } from 'lucide-react'
 import '@fontsource-variable/geist'
 import '@fontsource/ibm-plex-mono/latin-400.css'
 import { ask, conflictsOf, savedConnections, reconcileConnections, readingOf } from './model'
@@ -9,13 +9,16 @@ import { Canvas } from './canvas'
 import { Runner, attachFiles, beginPlanner, bridge, onPlanChanged } from './live'
 import type { ProviderStatus } from './live'
 import { loadPlan } from './lead'
-import { isAsset, slug } from './planfs'
+import { buildStates, isAsset, slug } from './planfs'
+import type { Implementation } from './planfs'
 import { revealKeys } from './graph'
 import { unresolved } from './review'
-import { decide, overlay, pendingEdits } from './suggest'
+import { changedBy, decide, overlay, pendingEdits } from './suggest'
 import type { Suggestion } from './suggest'
 import { reviewBusy } from './routing'
-import { PlannerChat } from './nodechat'
+import { Activity } from './activity'
+import { Prompt } from './prompt'
+import type { PromptAt } from './prompt'
 import { ConnectionPanel, ConnectionsModal } from './connections'
 import { NodeEditor } from './editor'
 import type { Editing } from './editor'
@@ -58,12 +61,16 @@ function App() {
   pausedRef.current = paused
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [hereMap, setHereMap] = useState<Record<string, string>>({})
-  const [chatOpen, setChatOpen] = useState(() => localStorage.getItem('codeboard.planner.collapsed') !== 'true')
+  const [activityOpen, setActivityOpen] = useState(() => { try { return localStorage.getItem('codeboard.activity.expanded') === 'true' } catch { return false } })
   const [reveal, setReveal] = useState(0)
   const [showing, setShowing] = useState<{ ids: string[]; n: number }>()
-  function toggleChat(open: boolean) {
-    setChatOpen(open)
-    localStorage.setItem('codeboard.planner.collapsed', String(!open))
+  const [prompt, setPrompt] = useState<PromptAt>()
+  /** The request whose changes are marked on the board. */
+  const [highlight, setHighlight] = useState<string>()
+  const [builds, setBuilds] = useState<Record<string, Implementation>>({})
+  function expandActivity(open: boolean) {
+    setActivityOpen(open)
+    try { localStorage.setItem('codeboard.activity.expanded', String(open)) } catch { /* Kept for this visit only. */ }
   }
   const [creating, setCreating] = useState<string>()
   const [nodeName, setNodeName] = useState('')
@@ -78,7 +85,6 @@ function App() {
   const [liveError, setLiveError] = useState<Record<string, string>>({})
   const wsRef = useRef(ws)
   wsRef.current = ws
-  const input = useRef<HTMLTextAreaElement>(null)
   const modal = useRef<HTMLDialogElement>(null)
 
   const p = ws.projects.find((project) => project.id === ws.active) ?? ws.projects[0]
@@ -129,10 +135,11 @@ function App() {
       const revision = (revisions.get(id) ?? 0) + 1
       revisions.set(id, revision)
       try {
-        const files = await agent.plan.read(id)
+        const [files, built] = await Promise.all([agent.plan.read(id), agent.plan.implementation?.(id)])
+        if (revisions.get(id) !== revision) return
         setWs((old) => ({ ...old, projects: old.projects.map((project) =>
-          project.id === id && revisions.get(id) === revision
-            ? loadPlan(project, files, Date.now()) : project) }))
+          project.id === id ? loadPlan(project, files, Date.now()) : project) }))
+        if (built) setBuilds(old => ({ ...old, [id]: built }))
       } catch (e) {
         setLiveError((old) => ({ ...old, [id]: String(e) }))
       }
@@ -191,8 +198,10 @@ function App() {
   const here = places.has(hereMap[p.id]) ? hereMap[p.id] : undefined
   // A suggested node cannot be written to until it is accepted.
   const target = p.areas.some(x => x.id === here) ? here : undefined
-  const hereTitle = target ? places.get(target)! : p.name
-  const draftKey = JSON.stringify([p.id, creation])
+  // A message from a right-click is about that node, or the whole board.
+  const asked = prompt?.node && p.areas.some(x => x.id === prompt.node) ? prompt.node : undefined
+  const promptTitle = asked ? places.get(asked)! : p.name
+  const draftKey = JSON.stringify([p.id, asked ?? '', creation])
   const draft = drafts[draftKey] ?? ''
   const setDraft = (text: string) => setDrafts(old => ({ ...old, [draftKey]: text }))
   const openedHere = useMemo(() => new Set(opened[p.id] ?? []), [opened, p.id])
@@ -200,8 +209,7 @@ function App() {
     const list = old[p.id] ?? []
     return { ...old, [p.id]: list.includes(key) ? list.filter(k => k !== key) : [...list, key] }
   })
-  const focus = (id: string, addChild = false, revealNode = false) => {
-    setCreation(addChild ? { under: id } : undefined)
+  const focus = (id: string, revealNode = false) => {
     setHereMap((old) => ({ ...old, [p.id]: id }))
     if (!revealNode) return
     const keys = revealKeys(areas, id)
@@ -229,13 +237,45 @@ function App() {
     if (!text) return
     if (!ws.activeConnection) { manage(); return }
     resumePlanning()
-    update((project) => ask(project, text, { ...(target ? { here: target } : {}), create: creation }).p)
+    update((project) => ask(project, text, { ...(asked ? { here: asked } : {}), create: asked ? creation : undefined }).p)
     setDraft('')
+    closePrompt()
+  }
+  function openPrompt(at: PromptAt) {
     setCreation(undefined)
-    input.current?.focus()
+    setPrompt(at)
+  }
+  function closePrompt() {
+    setPrompt(undefined)
+    setCreation(undefined)
+  }
+  // "/" asks about the selected card, or the whole board.
+  useEffect(() => {
+    function key(event: KeyboardEvent) {
+      if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey || prompt || document.querySelector('dialog[open]')) return
+      if (event.target instanceof HTMLElement && event.target.closest('input, textarea, select, [contenteditable]')) return
+      event.preventDefault()
+      const card = target && document.querySelector('article[data-node="' + CSS.escape(target) + '"]')
+      const box = (card || document.querySelector('.tree-viewport'))?.getBoundingClientRect()
+      if (!box) return
+      openPrompt(card ? { node: target, path: card.getAttribute('data-path') ?? undefined, x: box.left + 24, y: box.top + 34 }
+        : { x: box.left + box.width / 2 - 170, y: box.top + box.height / 3 })
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  })
+
+  const built = useMemo(() => buildStates(builds[p.id]), [builds, p.id])
+  async function markBuilt(nodes: string[], done: boolean) {
+    const project = p.id
+    try {
+      const next = await agent!.plan.markImplemented!(project, nodes, done)
+      setBuilds(old => ({ ...old, [project]: next }))
+    } catch (e) {
+      setLiveError(old => ({ ...old, [project]: e instanceof Error ? e.message : String(e) }))
+    }
   }
 
-  const fileInput = useRef<HTMLInputElement>(null)
   async function attach(id: string, files: File[]) {
     const project = p.id
     const usable = files.filter(f => isAsset(f.name))
@@ -254,8 +294,9 @@ function App() {
   async function saveEdits(changes: Parameters<NonNullable<typeof agent>['plan']['edit']>[1], message: string) {
     const project = p.id
     await agent!.plan.edit(project, changes, message)
-    const files = await agent!.plan.read(project)
+    const [files, done] = await Promise.all([agent!.plan.read(project), agent!.plan.implementation?.(project)])
     setWs(old => ({ ...old, projects: old.projects.map(x => x.id === project ? loadPlan(x, files, Date.now()) : x) }))
+    if (done) setBuilds(old => ({ ...old, [project]: done }))
   }
   const attachTo = canAttach && target && p.areas.some(a => a.id === target) ? target : undefined
   useEffect(() => {
@@ -271,21 +312,35 @@ function App() {
   }, [attachTo, p.id])
 
   function resetChatView() {
-    setCreation(undefined)
+    closePrompt()
+    setHighlight(undefined)
   }
   function visit(id: string) {
-    if (areas.some(a => a.id === id)) focus(id, false, true)
+    if (areas.some(a => a.id === id)) focus(id, true)
   }
   const suggested = (item: string) => [...view.nodes].filter(([, s]) => s.item === item).map(([id]) => id)
   const openTo = (ids: string[]) => {
     const keys = ids.flatMap(id => revealKeys(areas, id))
     if (keys.length) setOpened(old => ({ ...old, [p.id]: [...new Set([...(old[p.id] ?? []), ...keys])] }))
   }
-  function showSuggestions(item: FeedItem) {
-    const ids = suggested(item.id)
+  // Marking a request's changes opens the way to them and fits them on screen. The marks follow the request as it changes.
+  const highlighted = p.feed.find(f => f.id === highlight)
+  const marked = useMemo(() => highlighted ? new Set(changedBy(highlighted).filter(id => places.has(id))) : undefined, [highlighted, areas])
+  function highlightRequest(item?: FeedItem) {
+    setHighlight(item?.id)
+    if (!item) return
+    const ids = changedBy(item).filter(id => places.has(id))
     openTo(ids)
-    setShowing({ ids, n: Date.now() })
+    if (ids.length) setShowing({ ids, n: Date.now() })
   }
+  useEffect(() => {
+    if (!highlight) return
+    function key(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open]')) setHighlight(undefined)
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [highlight])
   // A proposal that arrives opens the sections its suggestions sit in. After a restart every section starts closed,
   // and closed sections holding suggestions are marked.
   const opening = useRef<Set<string>>(undefined)
@@ -394,48 +449,24 @@ function App() {
         {areas.length || p.seeds?.length || p.feed.length ?
           <div className="body">
             <Canvas key={p.id} p={{ ...p, areas, assets: view.assets }} here={here} opened={openedHere} onToggle={toggleSection}
-              onSelect={id => { if (id) focus(id); else { setCreation(undefined); setHereMap(old => ({ ...old, [p.id]: '' })) } }}
+              onSelect={id => { if (id) focus(id); else setHereMap(old => ({ ...old, [p.id]: '' })) }}
               reveal={reveal} suggestions={view} onDecide={decideSuggestion} showing={showing}
               onAttach={canAttach ? attach : undefined}
               onEdit={canEdit ? setEditing : undefined}
-              onToggleChat={() => toggleChat(!chatOpen)}
-              chat={chatOpen && <PlannerChat key={p.id} project={p.name} turns={turns} areas={areas}
-                isBusy={id => reviewBusy(p, id)} onClose={() => toggleChat(false)} onVisit={visit} onShow={showSuggestions} onAction={reviewAction} onAnswer={answer}
+              onPrompt={openPrompt} built={built} folder={builds[p.id]?.folder} highlight={marked}
+              onMark={canEdit && builds[p.id]?.folder ? markBuilt : undefined}
+              activity={<Activity key={p.id} project={p.name} turns={turns} areas={areas}
+                isBusy={id => reviewBusy(p, id)} expanded={activityOpen} onExpand={expandActivity}
+                highlighted={highlight} onHighlight={highlightRequest}
+                onVisit={visit} onAction={reviewAction} onAnswer={answer}
                 onResume={paused.has(p.id) && turns.some(f => f.pending !== undefined && !f.applies && f.leadRun === undefined) ? () => {
                   if (!ws.activeConnection) { manage(); return }
                   resumePlanning()
-                } : undefined}>
-                <div className="compose-target"><span>{creation ? 'New node linked from ' + hereTitle : hereTitle}</span>
-                  {attachTo && !creation && <>
-                    <button className="compose-add" aria-label={'Add image to ' + hereTitle} title="Add an image or HTML file. You can also drop it on a card or paste it."
-                      onClick={() => fileInput.current?.click()}><ImagePlus size={12} />Add image</button>
-                    <input ref={fileInput} type="file" hidden multiple accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml,.html"
-                      onChange={e => { void attach(attachTo, [...e.target.files ?? []]); e.target.value = '' }} /></>}
-                  {target && !creation && <button className="compose-add" aria-label={'Add a node linked from ' + hereTitle}
-                    onClick={() => { focus(target, true); input.current?.focus() }}><Plus size={12} />Add node</button>}
-                  {creation && <button className="iconbtn" aria-label="Cancel new node" onClick={() => setCreation(undefined)}><X size={13} /></button>}
-                </div>
-                <div className="composer">
-                  <textarea
-                    aria-label={'Message ' + hereTitle}
-                    ref={input}
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    placeholder={creation ? 'Describe the new node…' : 'Ask a question or suggest a change…'}
-                    rows={1}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                        e.preventDefault()
-                        send(draft)
-                      }
-                    }}
-                  />
-                  <button className="send" title="Send" aria-label="Send" disabled={!draft.trim()} onClick={() => send(draft)}>
-                    <ArrowUp size={17} />
-                  </button>
-                </div>
-              </PlannerChat>}
-              onNavigate={id => focus(id, false, true)} />
+                } : undefined} />}
+              onNavigate={id => focus(id, true)} />
+            {prompt && <Prompt at={prompt} title={promptTitle} canCreate={!!asked} create={!!creation}
+              onCreate={on => setCreation(on && asked ? { under: asked } : undefined)}
+              draft={draft} onDraft={setDraft} onSend={() => send(draft)} onClose={closePrompt} />}
           </div> : <section className="blank-project">
           <GitBranch size={28} /><h1>{p.name}</h1>
           <button className="action" onClick={() => newNode(p.id)}><Plus size={15} />Create first node</button>

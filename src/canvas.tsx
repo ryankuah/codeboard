@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, GitBranch, MessageSquare, Pencil, Plus, Shapes, X } from 'lucide-react'
+import { Check, CheckCheck, ChevronDown, ChevronRight, FolderGit2, GitBranch, ImagePlus, Pencil, Plus, Shapes, Undo2, X } from 'lucide-react'
 import type { Area, Project } from './model'
 import { NodePage, NodeText } from './text'
 import { CanvasZoom } from './canvas-zoom'
@@ -9,6 +9,9 @@ import type { Section } from './graph'
 import type { Editing } from './editor'
 import { linkId, relationId, suggestionsBelow } from './suggest'
 import type { Mark, Overlay, Suggestion } from './suggest'
+import { BUILD_LABEL } from './planfs'
+import type { BuildState } from './planfs'
+import type { PromptAt } from './prompt'
 
 function NodeBody({ area, project, assets, areas, onNavigate }: { area: Area; project: string; assets?: Record<string, string>; areas: Area[]; onNavigate: (id: string) => void }) {
   const plan = { project, nodeDir: area.id, areas, assets, onNavigate }
@@ -35,8 +38,17 @@ type Props = {
   onAttach?: (id: string, files: File[]) => void
   /** Absent while nodes cannot be edited by hand. */
   onEdit?: (editing: Editing) => void
-  chat: React.ReactNode
-  onToggleChat: () => void
+  /** The planner's activity, floating over the board. */
+  activity: React.ReactNode
+  /** Right-click: ask about a node, or about the whole board. */
+  onPrompt: (at: PromptAt) => void
+  /** Whether each node has been built, for a plan linked to a project folder. */
+  built: ReadonlyMap<string, BuildState>
+  /** The linked project folder. */
+  folder?: string
+  onMark?: (nodes: string[], built: boolean) => void
+  /** Nodes a request changed, marked on the board. */
+  highlight?: ReadonlySet<string>
   /** Open proposals, drawn where they would go. */
   suggestions: Overlay
   onDecide: (suggestion: Suggestion, choice: 'accept' | 'reject') => void
@@ -48,7 +60,8 @@ type Props = {
 
 const LABEL = { add: 'Suggested node', change: 'Suggested change', remove: 'Suggested removal' }
 
-export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAttach, onEdit, chat, onToggleChat, suggestions, onDecide, reveal, showing }: Props) {
+export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAttach, onEdit, activity, onPrompt, built, folder, onMark, highlight, suggestions, onDecide, reveal, showing }: Props) {
+  const fileInput = useRef<HTMLInputElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const layout = useRef<HTMLDivElement>(null)
   const zoom = useRef<ZoomHandle>(null)
@@ -146,10 +159,12 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
     const lanes = [...own, ...flipped].filter(s => opened.has(sectionKey(path, s.key)))
     const suggestion = suggestions.nodes.get(id)
     const attach = saved(id) ? onAttach : undefined
+    const state = built.get(id)
     return <li key={path}>
       <article className={'treecard' + (root ? ' root' : '') + (category ? ' category' : '') + (link ? ' link-' + link : '') + (suggestion ? ' suggest-' + suggestion.kind : '') +
-        (here === id ? ' selected' : '') + (dropping === path ? ' dropping' : '')}
+        (state ? ' built-' + state : '') + (highlight?.has(id) ? ' highlighted' : '') + (here === id ? ' selected' : '') + (dropping === path ? ' dropping' : '')}
         aria-label={area.name} data-node={id} data-path={path} onClick={() => onSelect(id)}
+        onContextMenu={e => { e.preventDefault(); e.stopPropagation(); onSelect(id); onPrompt({ node: id, path, x: e.clientX, y: e.clientY }) }}
         onDragOver={e => { if (attach && e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDropping(path) } }}
         onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(undefined) }}
         onDrop={e => { e.preventDefault(); setDropping(undefined); attach?.(id, [...e.dataTransfer.files]) }}>
@@ -159,6 +174,7 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
           {root && <GitBranch size={14} />}
           {category && <Shapes size={13} />}
           <button className="node-name" aria-pressed={here === id} onClick={e => { e.stopPropagation(); onSelect(id) }}>{area.name}</button>
+          {state && <span className="build-dot" role="img" aria-label={BUILD_LABEL[state]} title={BUILD_LABEL[state]} />}
         </div>
         <div className="card-detail">
           {suggestion && suggestionBox(area, suggestion)}
@@ -174,6 +190,11 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
               e.stopPropagation()
               onEdit({ kind: 'relation', from: id, open: name => [sectionKey(path, 'r:' + (own.find(s => s.name.toLowerCase() === name.toLowerCase())?.name ?? name))] })
             }}><Plus size={12} />Relationship</button>
+            {attach && <button aria-label={'Add an image to ' + area.name} title="Add an image or HTML file. You can also drop or paste one on the card."
+              onClick={e => { e.stopPropagation(); fileInput.current?.click() }}><ImagePlus size={12} />Image</button>}
+            {state && onMark && (state === 'implemented'
+              ? <button aria-label={'Mark ' + area.name + ' not implemented'} onClick={e => { e.stopPropagation(); onMark([id], false) }}><Undo2 size={12} />Not implemented</button>
+              : <button aria-label={'Mark ' + area.name + ' implemented'} onClick={e => { e.stopPropagation(); onMark([id], true) }}><Check size={12} />Implemented</button>)}
           </div>}
         </div>
       </article>
@@ -192,11 +213,26 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
 
   return (
     <section className="tree-canvas" aria-label="Project canvas">
-      <div className="tree-heading"><h1>{p.name}</h1><CanvasZoom ref={zoom} viewport={viewport} layout={layout} />
-        {onEdit && <button className="new-node" onClick={() => onEdit({ kind: 'new' })}><Plus size={14} />New node</button>}
-        <button className="planner-toggle" aria-controls="planner-sidebar" aria-expanded={!!chat} aria-label={chat ? 'Hide planner' : 'Open planner'} onClick={onToggleChat}><MessageSquare size={14} />Planner</button></div>
+      <div className="tree-heading"><h1>{p.name}</h1>
+        {folder && <span className="linked-folder" title={'Plan saved in ' + folder + '/.codeboard'}><FolderGit2 size={13} />{folder.split(/[\\/]/).filter(Boolean).pop()}</span>}
+        <CanvasZoom ref={zoom} viewport={viewport} layout={layout} />
+        {built.size > 0 && <div className="build-legend" aria-label="Implementation">
+          {(['implemented', 'changed', 'new'] as const).map(s => {
+            const n = [...built.values()].filter(x => x === s).length
+            return <span key={s} className={'built-' + s} title={BUILD_LABEL[s]}><i className="build-dot" />{n} {s === 'new' ? 'not implemented' : s}</span>
+          })}
+          {onMark && [...built.values()].some(s => s !== 'implemented') && <button title="Record every node as implemented as it reads now"
+            onClick={() => { if (confirm('Mark every node as implemented as it reads now?')) onMark([...built.keys()], true) }}><CheckCheck size={13} />Mark all implemented</button>}
+        </div>}
+        {onEdit && <button className="new-node" onClick={() => onEdit({ kind: 'new' })}><Plus size={14} />New node</button>}</div>
       <div className="tree-workspace">
       <div className="tree-viewport" ref={viewport}
+        onContextMenu={e => {
+          if ((e.target as Element).closest('.treecard')) return
+          e.preventDefault()
+          onSelect()
+          onPrompt({ x: e.clientX, y: e.clientY })
+        }}
         onPointerDown={e => {
           if (e.button || (e.target as Element).closest('.treecard')) return
           e.currentTarget.setPointerCapture(e.pointerId)
@@ -217,7 +253,9 @@ export function Canvas({ p, here, opened, onToggle, onSelect, onNavigate, onAtta
           {roots.map(root => <ul key={root.id} className="branches tree-root" aria-label={root.name}>{card(root.id, root.id)}</ul>)}
         </div>
       </div>
-      {chat}
+      {activity}
+      {onAttach && <input ref={fileInput} type="file" hidden multiple accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml,.html"
+        onChange={e => { if (here) onAttach(here, [...e.target.files ?? []]); e.target.value = '' }} />}
       </div>
     </section>
   )

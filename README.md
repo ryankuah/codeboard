@@ -19,11 +19,12 @@ Each relationship is a category, never a verb. Inventory is a node too, so you c
 - **Build the view as you look.** The canvas starts with the nodes nothing links to, with every section closed. Click a section to bring out the nodes it links to. The same node can show up in several places, and selecting one marks every copy. The tree is rebuilt fresh each time you open the project.
 - **A free canvas.** Scroll or swipe with two fingers to pan in any direction, drag the empty background, and pinch or hold ⌘/Ctrl while scrolling to zoom at the pointer. There are no edges.
 - **Edit by hand.** **New node** adds a node on its own. Select a card to **Edit** its Markdown or add a **Relationship**, and use **+** on a section to add a node to it. Typing an existing title links that node instead of making a new one. Renaming a node updates every link to it, and deleting one removes its links.
-- **Think out loud.** Add something you forgot, change your mind, or ask what you might be missing. You can keep talking while the planner works. Corrections steer the relevant request, dependent questions wait for its answer, and separate ideas run in parallel.
+- **Think out loud.** Right-click a card to ask about that node, or right-click the empty board to ask about the whole plan. Press **/** to ask about the selected card. Turn on **New node** in that box to describe a node linked from the card. Add something you forgot, change your mind, or ask what you might be missing. You can keep talking while the planner works. Corrections steer the relevant request, dependent questions wait for its answer, and separate ideas run in parallel.
+- **Planner activity.** A see-through panel at the top left of the board shows the requests being worked on. Expand it to see every request with its answer, suggestions and conflicts. Select a request to mark every node it changed on the board. Press Escape to clear the marks.
 - **Nothing is inherited.** A node that uses something links to it. The planner follows links in both directions when checking what a change would affect.
 - **Zoom out.** Below half size, cards shrink to their titles and section names, which still open.
 - **Show it.** Drop, paste or choose an image for a card, or ask the planner for a chart, flow or mockup. Visuals are small HTML pages that run on the card without network access. Select the card to use one, or enlarge it.
-- **Review suggestions on the board.** The planner's suggestions appear on the board where they would go: new nodes in green, changes in blue, removals in red, each with **Accept** and **Reject**. Edits that only work together, such as a new node and the link to it, are accepted or rejected together. Questions and answers appear in **Chat**. Conflicts with earlier decisions appear in the planner panel: choose a resolution or write your own, then **Update proposal**. Other proposals stay ready unless something they rely on changed.
+- **Review suggestions on the board.** The planner's suggestions appear on the board where they would go: new nodes in green, changes in blue, removals in red, each with **Accept** and **Reject**. Edits that only work together, such as a new node and the link to it, are accepted or rejected together. Answers and conflicts appear in the planner activity. For a conflict with an earlier decision, choose a resolution or write your own, then **Update proposal**. Other proposals stay ready unless something they rely on changed.
 
 ## Install on macOS
 
@@ -43,6 +44,18 @@ npm start
 Choose **Create first node**, give it a name, and use **Add connection** to choose your provider and model. Open **Planner** and describe what you have in mind.
 
 Codeboard stores your plan locally as Markdown. Each node is a folder with a `README.md`, and every `##` heading other than Notes is a relationship listing the nodes it links to. Images and HTML visuals sit beside the README, and Git snapshots preserve the plan’s history.
+
+### Plans inside a project
+
+A plan can live in the `.codeboard` folder of the code it describes, so it is committed with that code. Link a project by adding its folder to `projects.json` in the app’s data folder (`~/Library/Application Support/Codeboard` on macOS), keyed by the project’s id:
+
+```json
+{ "5f0e87a0-13d1-4e1c-8fec-a0deccc878ac": "/path/to/your/project" }
+```
+
+The plan’s snapshot history stays in the app’s data folder, so it never adds commits to your project.
+
+A linked plan shows whether each node has been built. A teal stripe means implemented, amber means the node changed since it was implemented, and violet means it has not been implemented. Select a card and choose **Implemented** when its code is done, or **Mark all implemented**. The record is `.codeboard/implemented.json`, which maps each node folder to the `git hash-object` id its README had when it was built. A coding agent can update that file when it finishes a node.
 
 ## Development
 

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { assetName, assetsOf, embedInFile, resolveAsset, withoutStrayFiles, parseNode, plainText, planChanges, resolveNodeLink, resolvePlanPath, tagRefs, readNodes } from './planfs.ts'
+import { assetName, assetsOf, buildStates, embedInFile, resolveAsset, withoutStrayFiles, parseNode, plainText, planChanges, resolveNodeLink, resolvePlanPath, tagRefs, readNodes } from './planfs.ts'
 import { categoryKey, childPath, dependenciesOf, orderOf, revealKeys, rootsOf, sectionKey, sectionsOf } from './graph.ts'
 import { buildReview, readAnnotations } from './review.ts'
 import type { Review } from './review.ts'
@@ -180,4 +180,11 @@ test('a proposal lists embedded files, ignores stray ones, and previews them', (
   const saved = readNodes(before)
   assert.deepEqual(swap.edits.map(e => [e.kind, e.name, e.detail]), [['Change', 'old.png', 'Image on A']])
   assert.deepEqual(overlay(saved, assetsOf(before), feed(swap)).areas.map(a => a.id), saved.map(a => a.id))
+})
+
+test('a linked plan says which nodes are implemented, changed since, or not implemented', () => {
+  assert.equal(buildStates(undefined).size, 0)
+  assert.equal(buildStates({ built: {}, current: { a: '1' } }).size, 0, 'an unlinked plan has no states')
+  const states = buildStates({ folder: '/repo', built: { a: '1', b: '2', gone: '3' }, current: { a: '1', b: '9', c: '4' } })
+  assert.deepEqual([...states], [['a', 'implemented'], ['b', 'changed'], ['c', 'new']])
 })

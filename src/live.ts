@@ -103,6 +103,8 @@ export function planStore(): PlanStore | undefined {
     applyReview: (project, base, edits, depends) => call('applyReview', { project, base, edits, depends }),
     watch: (project) => call('watch', { project }),
     edit: (project, changes, message) => call('edit', { project, changes, message }),
+    implementation: (project) => call('implementation', { project }),
+    markImplemented: (project, nodes, built) => call('markImplemented', { project, nodes, built }),
   }
 }
 

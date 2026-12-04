@@ -300,6 +300,27 @@ export function planChanges(before: Area[], after: Area[]): string[] {
   return out.slice(0, 30)
 }
 
+// ─── What has been built ────────────────────────────────────────────────────
+
+/**
+ * A plan linked to a project folder records which nodes have been built: the git content id each node's README
+ * had when it was built (`built`), next to what each README is now (`current`). Unlinked plans have no folder.
+ */
+export type Implementation = { folder?: string; built: Record<string, string>; current: Record<string, string> }
+export type BuildState = 'implemented' | 'changed' | 'new'
+export const BUILD_LABEL: Record<BuildState, string> = { implemented: 'Implemented', changed: 'Changed since implemented', new: 'Not implemented' }
+
+/** Whether each node was built as it reads now, has changed since, or was never built. Empty for unlinked plans. */
+export function buildStates(impl?: Implementation): Map<string, BuildState> {
+  const out = new Map<string, BuildState>()
+  if (!impl?.folder) return out
+  for (const [node, id] of Object.entries(impl.current)) {
+    const built = Object.hasOwn(impl.built, node) ? impl.built[node] : undefined
+    out.set(node, built === undefined ? 'new' : built === id ? 'implemented' : 'changed')
+  }
+  return out
+}
+
 // ─── Where the folder lives ─────────────────────────────────────────────────
 
 /** Read, write and snapshot a project's plan folder (electron/plan.cjs in the app; in memory for tests). */
@@ -319,6 +340,9 @@ export interface PlanStore {
   watch?(project: string): Promise<void>
   /** Write or remove node files by hand, unless one no longer reads `before` (null: does not exist). */
   edit(project: string, changes: PlanEdit[], message: string): Promise<unknown>
+  implementation?(project: string): Promise<Implementation>
+  /** Record nodes as built as they read now, or as not built. */
+  markImplemented?(project: string, nodes: string[], built?: boolean): Promise<Implementation>
 }
 export type PlanEdit = { path: string; before: string | null; text: string | null }
 

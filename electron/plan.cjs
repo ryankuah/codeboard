@@ -1,6 +1,8 @@
-// Each project's plan is a folder in the app's data folder (plans/<project id>), with its own git
-// history. Planner turns work in draft copies; the app reads the plan, watches it, and snapshots it
-// before each turn so a proposal can be checked against what it started from.
+// A project's plan is the .codeboard folder of the code it describes, or for a project with no linked
+// folder, plans/<project id> in the app's data folder. Its history is a git repository the app keeps in
+// plans/<project id>/.git either way, so snapshots never touch the code's own history. Planner turns work in
+// draft copies; the app reads the plan, watches it, and snapshots it before each turn so a proposal can be
+// checked against what it started from.
 const { app, BrowserWindow, ipcMain } = require('electron')
 const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
@@ -8,9 +10,23 @@ const path = require('node:path')
 
 const plansDir = () => path.join(app.getPath('userData'), 'plans')
 const SAFE_ID = /^[\w-]{1,80}$/
-function dirOf(project) {
+/** Project folders linked to a plan, by project id, in projects.json in the app's data folder. */
+const linksFile = () => path.join(app.getPath('userData'), 'projects.json')
+function folderOf(project) {
+  let links
+  try { links = JSON.parse(fs.readFileSync(linksFile(), 'utf8')) } catch { return undefined }
+  const folder = links?.[project]
+  return typeof folder === 'string' && path.isAbsolute(folder) ? folder : undefined
+}
+/** Where the app keeps a plan's history (its .git folder). */
+function historyOf(project) {
   if (!SAFE_ID.test(String(project))) throw new Error('Bad project id')
   return path.join(plansDir(), project)
+}
+function dirOf(project) {
+  const history = historyOf(project)
+  const folder = folderOf(project)
+  return folder ? path.join(folder, '.codeboard') : history
 }
 /** A path inside one project's plan, or an error. */
 function inside(project, rel) {
@@ -22,14 +38,15 @@ function inside(project, rel) {
 }
 // The plan's history is its own repository, committed as the app (never as you).
 // Files a proposal adds exist only as loose objects until it is applied, so nothing may prune them.
-const gitArgs = (dir, args) => ['-c', 'user.name=Codeboard', '-c', 'user.email=plan@codeboard.local', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'gc.pruneExpire=never', '-C', dir, ...args]
-const gitRaw = (dir, ...args) =>
-  execFileSync('git', gitArgs(dir, args), {
+const gitArgs = (project, args) => ['-c', 'user.name=Codeboard', '-c', 'user.email=plan@codeboard.local', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'gc.pruneExpire=never',
+  '--git-dir', path.join(historyOf(project), '.git'), '--work-tree', dirOf(project), ...args]
+const gitRaw = (project, ...args) =>
+  execFileSync('git', gitArgs(project, args), {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 64 * 1024 * 1024,
   })
-const git = (dir, ...args) => gitRaw(dir, ...args).trim()
+const git = (project, ...args) => gitRaw(project, ...args).trim()
 
 // ─── Images and HTML visuals beside a node's README ─────────────────────────
 // A README travels as its text. These files travel as the id of their content in the plan's repository.
@@ -41,7 +58,7 @@ const isAsset = (name) => ASSET.test(name) && !/[\n"]/.test(name)
 const fitsAsset = (name, size) => size > 0 && size <= (/\.html$/i.test(name) ? MAX_VISUAL : MAX_IMAGE)
 const blob = (project, id) => {
   if (!ASSET_ID.test(String(id))) throw new Error('Bad file id')
-  return execFileSync('git', gitArgs(dirOf(project), ['cat-file', 'blob', id]), { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: MAX_IMAGE + 1024 })
+  return execFileSync('git', gitArgs(project, ['cat-file', 'blob', id]), { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: MAX_IMAGE + 1024 })
 }
 const contentOf = (project, rel, text) => (isAsset(rel) ? blob(project, text) : text)
 
@@ -58,7 +75,7 @@ function assetIds(project, files) {
   })
   if (fresh.length) {
     try {
-      const ids = execFileSync('git', gitArgs(dirOf(project), ['hash-object', '-w', '--no-filters', '--stdin-paths']), {
+      const ids = execFileSync('git', gitArgs(project, ['hash-object', '-w', '--no-filters', '--stdin-paths']), {
         input: fresh.join('\n') + '\n', encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
       }).trim().split('\n')
       fresh.forEach((file, i) => { known.get(file).id = ids[i] })
@@ -88,6 +105,36 @@ function readTree(root, project) {
   return out
 }
 
+// ─── What has been built ────────────────────────────────────────────────────
+// A linked plan records in implemented.json, beside its nodes, the git content id each node's README had when
+// the code for it was built. It is committed with the code, so the commit that builds a node marks it built.
+const IMPLEMENTED = 'implemented.json'
+/** The git content id of a file, as `git hash-object` gives it. */
+const contentId = (bytes) => require('node:crypto').createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
+function builtIn(dir) {
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(dir, IMPLEMENTED), 'utf8'))
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return {}
+    return Object.fromEntries(Object.entries(record).filter(([, id]) => typeof id === 'string'))
+  } catch {
+    return {}
+  }
+}
+/** Each node's README content id, by node id. */
+function readmeIds(dir) {
+  const out = {}
+  const walk = (at) => {
+    for (const e of fs.readdirSync(at, { withFileTypes: true })) {
+      if (e.name.startsWith('.')) continue
+      const full = path.join(at, e.name)
+      if (e.isDirectory()) walk(full)
+      else if (e.isFile() && e.name.toLowerCase() === 'readme.md') out[path.relative(dir, at).split(path.sep).join('/') || '.'] = contentId(fs.readFileSync(full))
+    }
+  }
+  if (fs.existsSync(dir)) walk(dir)
+  return out
+}
+
 const prepared = new Map()
 let sessionDrafts
 function draftDir(project, work) {
@@ -97,14 +144,14 @@ function draftDir(project, work) {
       sessionDrafts = fs.mkdtempSync(path.join(app.getPath('temp'), 'codeboard-workers-'))
       app.once('will-quit', () => fs.rmSync(sessionDrafts, { recursive: true, force: true }))
     }
-    return path.join(sessionDrafts, path.basename(dirOf(project)), work)
+    return path.join(sessionDrafts, path.basename(historyOf(project)), work)
   }
-  return path.join(app.getPath('userData'), 'planner-drafts', path.basename(dirOf(project)))
+  return path.join(app.getPath('userData'), 'planner-drafts', path.basename(historyOf(project)))
 }
 const indexFiles = files => new Map(files.map(f => [f.path, f.text]))
 
 // Keep the review recoverable even if the app closes between two node writes.
-const journalOf = project => path.join(dirOf(project), '.git', 'codeboard-applying.json')
+const journalOf = project => path.join(historyOf(project), '.git', 'codeboard-applying.json')
 function replaceFile(file, text) {
   if (text === null) { fs.rmSync(file, { force: true }); return }
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -130,7 +177,11 @@ const ops = {
   init({ project, files }) {
     const dir = dirOf(project)
     fs.mkdirSync(dir, { recursive: true })
-    if (!fs.existsSync(path.join(dir, '.git'))) git(dir, 'init', '-q')
+    const history = historyOf(project)
+    if (!fs.existsSync(path.join(history, '.git'))) {
+      fs.mkdirSync(history, { recursive: true })
+      execFileSync('git', ['init', '-q', history], { stdio: ['ignore', 'pipe', 'pipe'] })
+    }
     if (Array.isArray(files) && !readTree(dir, project).length) {
       for (const f of files) {
         const at = inside(project, f.path)
@@ -190,21 +241,40 @@ const ops = {
     ops.snapshot({ project, message: message || 'Edit the plan' })
     return true
   },
+  /** The linked folder, what was built (README content id by node) and what each README is now. */
+  implementation({ project }) {
+    const folder = folderOf(project)
+    if (!folder) return { built: {}, current: {} }
+    const dir = dirOf(project)
+    return { folder, built: builtIn(dir), current: readmeIds(dir) }
+  },
+  /** Record nodes as built as they read now, or with `built: false` as not built. Nodes that are gone are dropped. */
+  markImplemented({ project, nodes, built = true }) {
+    if (!folderOf(project)) throw new Error('Link this project to a folder first')
+    const dir = dirOf(project)
+    const current = readmeIds(dir)
+    const record = builtIn(dir)
+    for (const node of Array.isArray(nodes) ? nodes : []) {
+      if (built && Object.hasOwn(current, node)) record[node] = current[node]
+      else delete record[node]
+    }
+    const kept = Object.keys(record).filter(node => Object.hasOwn(current, node)).sort()
+    replaceFile(path.join(dir, IMPLEMENTED), JSON.stringify(Object.fromEntries(kept.map(node => [node, record[node]])), null, 2) + '\n')
+    return ops.implementation({ project })
+  },
   /** Commit whatever is there now. Returns the commit to come back to. */
   snapshot({ project, message }) {
-    const dir = dirOf(project)
-    git(dir, 'add', '-A')
-    git(dir, 'commit', '-q', '--allow-empty', '-m', String(message || 'Snapshot').slice(0, 200))
-    return git(dir, 'rev-parse', 'HEAD')
+    git(project, 'add', '-A')
+    git(project, 'commit', '-q', '--allow-empty', '-m', String(message || 'Snapshot').slice(0, 200))
+    return git(project, 'rev-parse', 'HEAD')
   },
   /** The node files as they were at a snapshot. */
   readAt({ project, commit }) {
-    const dir = dirOf(project)
     if (!/^[0-9a-f]{7,40}$/.test(String(commit))) throw new Error('Bad snapshot')
-    return gitRaw(dir, 'ls-tree', '-rlz', commit).split('\0').flatMap((row) => {
+    return gitRaw(project, 'ls-tree', '-rlz', commit).split('\0').flatMap((row) => {
       const [, mode, id, size, name] = /^(\d+) \w+ ([0-9a-f]+) +(\S+)\t([\s\S]+)$/.exec(row) ?? []
       if (!name || name.split('/').some((s) => s.startsWith('.'))) return []
-      if (/(^|\/)README\.md$/i.test(name)) return [{ path: name, text: gitRaw(dir, 'show', `${commit}:${name}`) }]
+      if (/(^|\/)README\.md$/i.test(name)) return [{ path: name, text: gitRaw(project, 'show', `${commit}:${name}`) }]
       return mode.startsWith('100') && isAsset(name) && fitsAsset(name, Number(size)) ? [{ path: name, text: id }] : []
     })
   },
@@ -224,7 +294,7 @@ const ops = {
       fs.mkdirSync(path.dirname(at), { recursive: true })
       fs.writeFileSync(at, contentOf(project, f.path, f.text))
     }
-    const inherited = !!inherit && /^[0-9a-f]{7,40}$/.test(inherit.base) && git(dirOf(project), 'rev-parse', base + '^{tree}') === git(dirOf(project), 'rev-parse', inherit.base + '^{tree}')
+    const inherited = !!inherit && /^[0-9a-f]{7,40}$/.test(inherit.base) && git(project, 'rev-parse', base + '^{tree}') === git(project, 'rev-parse', inherit.base + '^{tree}')
     if (inherited) {
       for (const edit of inherit.edits) {
         const target = path.join(dir, path.relative(dirOf(project), inside(project, edit.path)))
@@ -270,6 +340,8 @@ let watchers = new Map()
 function watch(project) {
   if (watchers.has(project)) return
   const dir = dirOf(project)
+  // A linked project's plan folder may not be there until its first node, but it is watched from the start.
+  if (folderOf(project) && fs.existsSync(folderOf(project))) fs.mkdirSync(dir, { recursive: true })
   if (!fs.existsSync(dir)) return
   let timer
   try {
@@ -304,4 +376,4 @@ function servePlan() {
   })
 }
 
-module.exports = { servePlan, plansDir, inside, ops, blob, isAsset }
+module.exports = { servePlan, plansDir, inside, ops, blob, isAsset, contentId }

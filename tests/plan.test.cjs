@@ -12,6 +12,7 @@ Module._load = (name, ...rest) => name === 'electron'
   : load(name, ...rest)
 const { ops } = require('../electron/plan.cjs')
 const { assetResponse } = require('../electron/assets.cjs')
+const { execFileSync } = require('node:child_process')
 Module._load = load
 test.after(() => fs.rmSync(data, { recursive: true, force: true }))
 
@@ -85,4 +86,44 @@ test('images and visuals move through drafts, reviews and snapshots by content',
   ops.read({ project })
   assert.equal(fs.readFileSync(path.join(dir, 'flow.html'), 'utf8'), '<b>Two</b>\r\n')
   assert.equal(shot.text.length, 40)
+})
+
+test('a plan linked to a project folder lives in its .codeboard folder and records what was built', () => {
+  const project = 'linked'
+  const repo = path.join(data, 'repo')
+  fs.mkdirSync(repo)
+  fs.writeFileSync(path.join(data, 'projects.json'), JSON.stringify({ [project]: repo }))
+  const plan = path.join(repo, '.codeboard')
+  ops.init({ project, files: [{ path: 'engine/README.md', text: '# Engine\n' }, { path: 'ui/README.md', text: '# UI\n' }] })
+  assert.equal(fs.readFileSync(path.join(plan, 'engine/README.md'), 'utf8'), '# Engine\n')
+  assert.equal(fs.existsSync(path.join(plan, '.git')), false, 'the history stays out of the project')
+  assert.ok(fs.existsSync(path.join(data, 'plans', project, '.git')))
+  assert.deepEqual(fs.readdirSync(path.join(data, 'plans', project)), ['.git'])
+
+  // Proposals and hand edits work the same.
+  const draft = ops.prepareDraft({ project, message: 'd', work: 'd' })
+  assert.equal(ops.applyReview({ project, base: draft.base, edits: [{ path: 'save/README.md', text: '# Save\n' }], depends: [] }).status, 'applied')
+  assert.equal(fs.readFileSync(path.join(plan, 'save/README.md'), 'utf8'), '# Save\n')
+  ops.edit({ project, changes: [{ path: 'ui/README.md', before: '# UI\n', text: '# UI\n\nMenus.\n' }], message: 'm' })
+
+  // Nothing is built until it is marked, and a node changed since it was built says so.
+  let impl = ops.implementation({ project })
+  assert.equal(impl.folder, repo)
+  assert.deepEqual(impl.built, {})
+  assert.deepEqual(Object.keys(impl.current).sort(), ['engine', 'save', 'ui'])
+  assert.equal(impl.current.engine, execFileSync('git', ['hash-object', path.join(plan, 'engine/README.md')], { encoding: 'utf8' }).trim(), 'ids match the project repository')
+  impl = ops.markImplemented({ project, nodes: ['engine', 'ui', 'missing'] })
+  assert.deepEqual(Object.keys(impl.built), ['engine', 'ui'])
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(plan, 'implemented.json'), 'utf8')), impl.built)
+  fs.writeFileSync(path.join(plan, 'ui/README.md'), '# UI\n\nMenus and maps.\n')
+  impl = ops.implementation({ project })
+  assert.equal(impl.built.engine, impl.current.engine)
+  assert.notEqual(impl.built.ui, impl.current.ui)
+  assert.deepEqual(Object.keys(ops.markImplemented({ project, nodes: ['engine'], built: false }).built), ['ui'])
+  assert.equal(ops.read({ project }).some(f => f.path.includes('implemented')), false, 'the record is not a node')
+  assert.equal(ops.prepareDraft({ project, message: 'e', work: 'e' }).files.some(f => f.path.includes('implemented')), false, 'planner drafts never see it')
+
+  // An unlinked plan has no record.
+  assert.deepEqual(ops.implementation({ project: 'p' }), { built: {}, current: {} })
+  assert.throws(() => ops.markImplemented({ project: 'p', nodes: [] }), /Link this project/)
 })

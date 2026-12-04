@@ -164,3 +164,17 @@ export function suggestionsBelow(view: Overlay): Set<string> {
   while (queue.length) for (const from of into.get(queue.shift()!) ?? []) if (!reach.has(from)) { reach.add(from); queue.push(from) }
   return reach
 }
+
+/**
+ * The nodes a request changed or suggests changing, and those its conflicts are about, so they can be marked on the
+ * board. Rejected edits are left out. A request that changed nothing marks the node it was about.
+ */
+export function changedBy(item: FeedItem): string[] {
+  const review = item.turn?.review
+  const ids = new Set<string>()
+  for (const edit of review?.edits ?? []) if (edit.state !== 'rejected') ids.add(edit.node)
+  for (const conflict of review?.conflicts ?? []) ids.add(conflict.node)
+  const about = item.turn?.node ?? item.here
+  if (!ids.size && about) ids.add(about)
+  return [...ids]
+}

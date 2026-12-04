@@ -609,7 +609,6 @@ form textarea {
 .node-notes li::marker { color: #76777c; }
 .tree-workspace { flex: 1; min-height: 0; display: flex; position: relative; }
 .tree-heading { border-bottom: 1px solid var(--line); background: var(--bg); padding-block: 18px; }
-.planner-toggle { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; margin-left: auto; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
 /* The tree is moved and scaled inside the viewport, so the board has no edges. */
 .plan-room { position: absolute; left: 0; top: 0; width: 200000px; height: 200000px; pointer-events: none; }
 .plan-layout { position: absolute; left: 100000px; top: 100000px; transform-origin: 0 0; display: flex; align-items: flex-start; gap: 150px; width: max-content; padding: 24px; }
@@ -636,7 +635,6 @@ form textarea {
 .card-actions button:hover { color: #edc3a4; }
 .new-node { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; margin-left: auto; }
 .new-node:hover { color: #f0c29f; }
-.new-node + .planner-toggle { margin-left: 0; }
 .node-editor { width: min(560px, calc(100vw - 48px)); }
 .node-editor form { display: flex; flex-direction: column; }
 .editor-fields { display: grid; gap: 12px; padding: 16px 18px 4px; }
@@ -674,53 +672,74 @@ form textarea {
 .treecard:active { cursor: default; }
 
 
-/* Reviews and conversation scroll independently beside the tree. */
-.planner-panels {
-  flex: none; width: clamp(300px, 28vw, 394px); margin: 12px 12px 14px 0;
-  min-height: 0; display: flex; flex-direction: column; gap: 10px;
+/* The planner's activity floats over the top left of the board, see-through so the board shows behind it. */
+.activity {
+  position: absolute; left: 14px; top: 14px; z-index: 20; width: 300px; max-height: calc(100% - 28px);
+  display: flex; flex-direction: column; overflow: hidden;
+  border: 1px solid #ffffff1c; border-radius: 12px; background: #1b1c1fb8;
+  backdrop-filter: blur(14px) saturate(1.2); box-shadow: 0 8px 26px #0005;
 }
-.planner-panel {
-  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
-  border: 1px solid #404044; border-radius: 12px; background: var(--panel);
-  box-shadow: 0 5px 18px #0003;
-}
-.review-panel { flex: 1; }
-.chat-panel { flex: 0 1 auto; max-height: 48%; }
-.planner-heading { flex: none; display: flex; align-items: center; gap: 9px; padding: 12px 14px; }
-.review-panel > .planner-heading { border-bottom: 1px solid var(--line); }
-.planner-heading > svg { color: var(--orange); }
-.planner-heading h2 { font-size: 14px; font-weight: 600; }
-.planner-heading span { color: var(--muted); font-size: 11px; }
-.planner-heading button { margin-left: auto; }
-.review-scroll, .chat-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
-.review-scroll { flex: 1; padding: 12px 8px 14px 14px; }
-.review-empty { color: var(--muted); font-size: 13px; padding-block: 4px; }
-.planner-activity { flex: none; max-height: 35%; overflow: auto; border-bottom: 1px solid var(--line); padding: 7px 14px; }
-.activity-row { display: flex; align-items: baseline; gap: 6px; padding: 4px 0; font-size: 12px; }
+.activity.expanded { width: clamp(300px, 30vw, 400px); max-height: min(calc(100% - 28px), max(320px, 68%)); background: #1b1c1fd0; }
+.activity-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 9px 12px; font-size: 12.5px; font-weight: 560; text-align: left; }
+.activity-head > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-head > svg { flex: none; color: var(--orange); }
+.activity-head > svg:last-child { color: var(--muted); }
+.activity-head:hover { background: #ffffff0a; }
+.activity-count { flex: none; min-width: 18px; padding: 0 5px; border-radius: 9px; font: 600 11px/18px inherit; font-style: normal; text-align: center; font-variant-numeric: tabular-nums; }
+.activity-count.amber { background: #5a4520; color: #f3cf86; }
+.activity-resume { margin: 0 12px 10px; align-self: flex-start; }
+.activity-working { padding: 2px 6px 8px; border-top: 1px solid #ffffff14; }
+.activity-working > small { display: block; padding: 2px 6px; color: var(--muted); font-size: 11px; }
+.activity-row { display: flex; width: 100%; align-items: baseline; gap: 6px; padding: 4px 6px; border-radius: 6px; font-size: 12px; text-align: left; }
+.activity-row:hover, .activity-row.on { background: #ffffff10; }
 .activity-row > svg, .activity-dot { align-self: center; flex: none; color: var(--orange); }
-.activity-dot { width: 6px; height: 6px; margin-inline: 3.5px; background: var(--muted); border-radius: 50%; }
+.activity-dot { width: 6px; height: 6px; margin-inline: 3px; background: var(--muted); border-radius: 50%; }
 .activity-row strong { flex: none; font-weight: 550; }
-.activity-row > span:last-child { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.review-request { display: grid; gap: 8px; overflow-wrap: anywhere; font-size: 13px; line-height: 1.45; }
-.review-request + .review-request, .review-history { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
-.request-title { font-size: 14px; font-weight: 600; }
-.review-summary { color: #b6b7bf; white-space: pre-wrap; }
-.review-history > summary { color: var(--muted); font-size: 12px; cursor: pointer; }
-.review-history > summary span { margin-left: 3px; font-variant-numeric: tabular-nums; }
-.review-history[open] > summary { margin-bottom: 12px; }
+.activity-row > span:last-child { min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-list { min-height: 0; overflow: auto; overscroll-behavior: contain; border-top: 1px solid #ffffff14; padding: 6px; }
+.activity-empty { padding: 8px 6px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.request { display: grid; gap: 7px; padding: 8px; border-radius: 8px; overflow-wrap: anywhere; font-size: 12.5px; line-height: 1.45; border: 1px solid transparent; }
+[role=listitem] + [role=listitem] .request { margin-top: 4px; }
+.request.on { background: #2a2a1c; border-color: #8e8a4c; }
+.request-head { display: grid; gap: 3px; padding: 0; text-align: left; }
+.request-head:hover .request-title { color: #fff; }
+.request-meta { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+.request-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #d6ac8b; }
+.request-state { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+.request-state.busy { color: #f0c29f; }
+.request-title { font-size: 13px; font-weight: 600; color: #eeeff1; }
+.request-reply { color: #c3c4cb; white-space: pre-wrap; }
 .thread-origin { font-size: 11px; color: var(--muted); }
-.chat-scroll { padding: 10px 8px 14px 14px; border-top: 1px solid var(--line); }
-.chat-input { flex: none; padding: 0 12px 12px; }
-.chat-scroll + .chat-input { border-top: 1px solid var(--line); padding-top: 8px; }
-.compose-target { display: flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 2px 6px; font-size: 12px; color: var(--muted); }
-.compose-add { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; color: var(--muted); }
-.compose-add ~ .compose-add { margin-left: 8px; }
-.compose-add:hover, .discard:hover { color: var(--orange); }
-.exchange { display: grid; gap: 10px; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
-.exchange + .exchange { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
-.exchange p { white-space: pre-wrap; }
-.ncyou { justify-self: end; border-radius: 10px 10px 3px 10px; background: #303035; padding: 8px 11px; }
-.nclead { color: #d0d1d5; }
+/* A message box opened by right-clicking a card or the board. */
+.prompt { position: fixed; left: 0; top: 0; z-index: 40; width: 340px; display: grid; gap: 6px; padding: 8px;
+  border: 1px solid #4a4b52; border-radius: 12px; background: #1b1c1ff2; backdrop-filter: blur(12px); box-shadow: 0 10px 32px #0007; }
+.prompt-target { display: flex; align-items: center; gap: 6px; min-height: 22px; padding: 0 2px; font-size: 12px; color: var(--muted); }
+.prompt-target > svg { flex: none; color: var(--orange); }
+.prompt-target > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prompt-mode { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border: 1px solid transparent; border-radius: 5px; color: var(--muted); font-size: 11.5px; }
+.prompt-mode:hover { color: #f0c29f; }
+.prompt-mode[aria-pressed=true] { border-color: #6a5646; background: #302822; color: #f0c29f; }
+/* A request's changes, marked on the board. */
+.treecard.highlighted { outline: 2px solid #d9cf6a; outline-offset: 3px; box-shadow: 0 0 0 7px #d9cf6a24; }
+/* Whether a node has been built, for a plan in a project folder: teal implemented, amber changed since, violet not yet. */
+.treecard:is(.built-implemented, .built-changed, .built-new)::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px; border-radius: 9px 0 0 9px; background: var(--built); pointer-events: none; }
+.built-implemented { --built: #4fb3a9; }
+.built-changed { --built: #e0a948; }
+.built-new { --built: #9c86e0; }
+.cardhead .build-dot { margin-left: auto; }
+.build-dot { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.built-implemented .build-dot, .build-legend .built-implemented, .built-changed .build-dot, .build-legend .built-changed, .built-new .build-dot, .build-legend .built-new { color: var(--built); }
+.build-legend { display: flex; align-items: center; gap: 12px; margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
+.build-legend > span { display: inline-flex; align-items: center; gap: 5px; }
+.build-legend > span .build-dot { width: 7px; height: 7px; }
+.build-legend button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); }
+.build-legend button:hover { color: #f0c29f; }
+.build-legend + .new-node { margin-left: 0; }
+.linked-folder { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 11.5px; }
+.linked-folder > svg { color: var(--muted) !important; }
+.overview .cardhead .build-dot { width: 16px; height: 16px; }
+.overview .treecard::before { width: 8px !important; }
+.discard:hover { color: var(--orange); }
 .breakdown { font-size: 12px; color: #b3b4ba; }
 .breakdown summary { cursor: pointer; }
 .breakdown[open] summary { margin-bottom: 5px; }
@@ -782,16 +801,10 @@ form textarea {
 .overview .suggestion { padding: 4px 8px; }
 .overview .suggest-label { font-size: 17px; }
 .overview .suggest-dot { width: 14px; height: 14px; }
-/* The review panel points at the board. */
-.board-link { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid #3d4a5e; border-radius: 7px; background: #1c222b; color: #b9cdea; font-size: 12.5px; text-align: left; }
-.board-link > span { flex: 1; }
-.board-link:hover { background: #222a35; }
 .review-updating { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .review-updating > svg { color: var(--orange); }
 .breakdown .decision-row { margin-top: 6px; }
-.planner-toggle[aria-expanded=true] { background: #302822; color: #f0c29f; }
 @media (max-width: 950px) {
-  .planner-panels { width: 280px; margin: 8px 8px 8px 0; }
   .tree-heading { gap: 6px; padding-inline: 12px; }
 }
 
