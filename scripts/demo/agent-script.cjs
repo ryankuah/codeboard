@@ -7,9 +7,10 @@ const action = (payload) => ({ reply: `<<<BOARD_ACTION>>>\n${JSON.stringify(payl
 const viz = (kind, raw) => `<div data-type="canvas-viz" data-kind="${kind}" data-raw="${raw.replace(/\n/g, '&#10;')}"></div>`
 const esc = (html) => html.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
+// The long first answer: reads like an agent's reply in a chat thread.
 const CLAIM_FLOW = [
   '<h3>Tapping “I’ll take it”</h3>',
-  '<p>It <strong>asks</strong>, it doesn’t grab. The tap sends a request to the owner and holds the item for 24 hours so nobody else can claim it in the meantime.</p>',
+  '<p>It <strong>asks</strong>, it doesn’t grab. The tap sends a request to the owner and places a 24-hour hold, so nobody else can claim the item in the meantime.</p>',
   '<ol>',
   `<li><p>Claimer taps <strong>I’ll take it</strong>. The item shows <em>On hold</em>.</p></li>`,
   `<li><p>The owner gets the request through ${link('owner-approval', 'uses', 'Owner approval')}.</p></li>`,
@@ -26,6 +27,17 @@ const CLAIM_FLOW = [
   '<blockquote><p>Open question: can owners choose between several requests, or is it first come, first served?</p></blockquote>',
 ].join('')
 
+// The branch: “24-hour hold” developed into its own card.
+const HOLD = [
+  '<p>A hold stops two neighbours racing for the same item, without making the owner answer instantly.</p>',
+  '<table><thead><tr><th><p>After</p></th><th><p>What happens</p></th></tr></thead><tbody>',
+  '<tr><td><p>0 h</p></td><td><p>Item shows <em>On hold</em>. Owner is asked.</p></td></tr>',
+  '<tr><td><p>12 h</p></td><td><p>One gentle reminder to the owner.</p></td></tr>',
+  '<tr><td><p>24 h</p></td><td><p>Hold expires. Next in line is offered it.</p></td></tr>',
+  '</tbody></table>',
+  `<p>Reminders go out through ${link('notifications', 'uses', 'Notifications')}.</p>`,
+].join('')
+
 const RADIUS_WIDGET = `<style>
 .w{font:13px var(--font-sans);color:var(--foreground)}.row{display:flex;justify-content:space-between;align-items:baseline}
 .big{font-size:26px;font-weight:700;color:var(--primary)}input{width:100%;accent-color:var(--primary);margin:10px 0 4px}
@@ -40,25 +52,14 @@ let d=1;setInterval(()=>{let v=+s.value+0.5*d;if(v>=4||v<=1)d=-d;s.value=v;f()},
 module.exports = function demoReply(message) {
   if (message.startsWith('MODE: CANVAS_QUESTION')) {
     const q = /User question:\n([\s\S]*)$/.exec(message)?.[1]?.trim() || ''
-    if (/never repl/i.test(q)) {
+    if (/next person/i.test(q)) {
       return {
         reply: [
-          '**The hold simply runs out.** After 24 hours with no reply:',
+          '**First come, first served.** The waitlist is ordered by tap time:',
           '',
-          '- The item goes back to *Available* and the claimer gets a gentle heads-up.',
-          '- The next person on the waitlist is offered it first.',
-          '- Owners who let three holds lapse are nudged to update the listing.',
-        ].join('\n'),
-      }
-    }
-    if (/waitlist/i.test(q)) {
-      return {
-        reply: [
-          '**So they stop waiting.** Telling the waitlist closes the loop:',
-          '',
-          '- They know the item is gone and can move on.',
-          '- It is a natural moment to suggest similar items nearby.',
-          '- Keep it in-app only. A push about something you *didn’t* get feels like spam.',
+          '- Each person gets their own 24-hour hold when it’s their turn.',
+          '- Owners can skip someone, but never reorder the list.',
+          '- Nobody sees their place in line, so there’s no pressure.',
         ].join('\n'),
       }
     }
@@ -68,21 +69,17 @@ module.exports = function demoReply(message) {
   if (!message.startsWith('MODE: CANVAS_BOARD_ACTION')) return undefined
   const instruction = /User request:\n([\s\S]*?)\n\nReturn ONLY/.exec(message)?.[1]?.trim() || ''
 
+  if (/card for "24-hour hold"/i.test(instruction)) {
+    return action({ summary: 'Planned the hold timeline', title: '24-hour hold', body: HOLD })
+  }
+
   if (/I.ll take it/i.test(instruction)) {
-    return action({ summary: 'Wrote the claim flow, its states and an open question', title: 'Claim flow', width: 460, body: CLAIM_FLOW })
+    return action({ summary: 'Wrote the claim flow, its states and an open question', title: 'Claim flow', width: 520, body: CLAIM_FLOW })
   }
 
   if (/screens|chart/i.test(instruction)) {
     return action({
       summary: 'Added 2 screens, 3 charts and a live widget',
-      body: [
-        '<p>A neighbourhood app for giving things away. Post it, someone taps <strong>I’ll take it</strong>, you hand it over.</p>',
-        '<ul>',
-        `<li><p>${link('claim-flow', 'part of', 'Claim flow')} · ${link('owner-approval', 'part of', 'Owner approval')} · ${link('notifications', 'part of', 'Notifications')}</p></li>`,
-        `<li><p>Screens: ${link('home-feed', 'part of', 'Home feed')} · ${link('claim-sheet', 'part of', 'Claim sheet')}</p></li>`,
-        `<li><p>Numbers: ${link('claims-per-week', 'part of', 'Claims per week')} · ${link('launch-timeline', 'part of', 'Launch timeline')}</p></li>`,
-        '</ul>',
-      ].join(''),
       createElements: [
         {
           id: 'home-feed',

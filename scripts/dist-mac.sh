@@ -10,4 +10,6 @@ for arch in arm64 x64; do
   xcrun notarytool submit "$dmg" --keychain-profile "$APPLE_KEYCHAIN_PROFILE" --wait
   xcrun stapler staple "$dmg"
   xcrun stapler validate "$dmg"
+  # Versionless copy so README links to releases/latest/download/Codeboard-<arch>.dmg keep working.
+  cp "$dmg" "release/Codeboard-$arch.dmg"
 done

@@ -1,75 +1,74 @@
-# Codeboard
+<p align="center">
+  <img src="build/icon.png" width="112" alt="Codeboard icon">
+</p>
 
-**Codeboard is a planning board for software ideas, so your plan isn't spread across chat threads.** Every part of a plan is a card on one open canvas. Cards link to each other by relationship. The coding agent you already use writes, edits and answers questions about any card, or any sentence in one. When you're ready to build, the plan is laid out in one place and hasn't scrolled away.
+<h1 align="center">Codeboard</h1>
 
-![Codeboard demo: prompting a card, asking about a highlighted phrase, color-coded relationships, and a board filling with screens and charts](docs/demo.gif)
+<p align="center">
+  <strong>A spatial planning board for working with AI coding agents.</strong><br>
+  Follow-ups branch sideways into linked cards instead of getting buried in a chat thread.
+</p>
 
-▶ [Watch the full-quality demo (MP4, 40 s)](docs/demo.mp4)
+<p align="center">
+  <a href="https://github.com/ryankuah/codeboard/releases/latest/download/Codeboard-arm64.dmg"><img src="https://img.shields.io/badge/Download-Apple%20Silicon-f2ab74?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Apple Silicon"></a>
+  <a href="https://github.com/ryankuah/codeboard/releases/latest/download/Codeboard-x64.dmg"><img src="https://img.shields.io/badge/Download-Intel%20Mac-3a3d45?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Intel Macs"></a>
+</p>
 
-## Why Codeboard
+<p align="center">
+  <a href="https://github.com/ryankuah/codeboard/releases/latest"><img src="https://img.shields.io/github/v/release/ryankuah/codeboard?label=latest&color=f2ab74" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/macOS-arm64%20%7C%20x64-3a3d45" alt="macOS arm64 and x64">
+  <img src="https://img.shields.io/badge/works%20with-Claude%20Code%20%7C%20Codex-3a3d45" alt="Works with Claude Code and Codex">
+</p>
 
-**The code isn't the hard part anymore. The idea is.** Language models are getting very good at writing code. A model can build a button that says “I’ll take it” in seconds, but deciding what tapping it *means* is still up to you. Does it ask the owner first, or is the item claimed on the spot? What happens if the owner never replies? Who gets told? Those decisions are the product. Codeboard is where you work them out, keep them, and see how they connect.
+![Codeboard demo: a prompt answered like a chat, a question pinned to one line, a follow-up branching into a linked card, color-coded links, and the board zooming out](docs/demo.gif)
 
-**Chat threads are the wrong shape for planning.** In a thread, decisions scroll out of view, every new idea starts over in a new conversation, and it's hard to keep track of a long AI response. Codeboard keeps each idea as a card, links it to whatever it affects, and keeps the AI's answers next to the text they're about.
+<p align="center"><a href="docs/demo.mp4">▶ Watch in full quality (MP4, 30 s)</a></p>
 
-**Ask about one part, quickly.** Highlight any sentence, table cell or list item and ask about just that. The answer is pinned right there as a purple highlight you can reopen and follow up on later. You don't need to scroll back, re-paste context, or start a new thread.
+## Plan sideways, not down
 
-**Your ideas, organized as you go.** Link cards with relationships like *part of*, *is a*, *uses* or *leads to*. Select a card and every connected card lights up, color-coded by relationship. Tags are worked out from those links. For example, a card that is *part of* Toddler Stage and *is a* Event is tagged **Toddler Event**.
+Working with an AI agent today happens in a vertical thread. Every follow-up, clarifying question and side idea goes below the last one, so the decisions that matter scroll out of view and a long answer is hard to come back to.
 
-## What you can do
+Codeboard starts the same way. You prompt a card and your agent answers. The difference is what happens next:
 
-- **Prompt any card like your coding agent.** Select a card and type in the AI bar under it. There's one prompt box, and Codeboard works out what you want: questions get answers in the card's prompt history, and requests like “add a table of states” or “give me a list of all the events” edit the board. AI-written text types itself into the card, and new cards pop in beside it.
-- **Highlight and ask.** Right-click selected text and choose **Ask AI…**. The answer is pinned where you asked, with follow-ups in the same window. **Develop into new card (AI)** turns the selected phrase into a linked card and fills it in.
-- **Link and relate.** Turn text into a blue link to another card, with a named relationship. Click it to open the card in a movable preview window, or jump to it.
-- **Cards that hold anything, editable in place.** Double-click to edit text, headings, lists and tables directly, with no Markdown to manage. Add images and videos, or ask for bar charts, timelines, flows, or live HTML/API widgets that run inside the card.
-- **A free canvas.** Pan, zoom, and double-click empty space to add a card. **New card** in the top-right does the same.
-- **Projects and boards.** Group boards under projects in the sidebar. Right-click a project to **Open folder**, **Set folder…**, **Rename** or **Delete** it.
-- **Nothing gets lost.** Every AI change keeps a **Restore** point in the card's prompt history. Archived cards can be restored from the **Archive** drawer. Empty cards are deleted rather than archived.
+- **Ask about one line.** Highlight any sentence, list item or table cell and ask about just that. The answer is pinned right there, so you never scroll back up or paste context into a new chat.
+- **Branch a follow-up into its own card.** “Go deeper on this” turns a phrase into a new linked card that your agent fills in, beside the card it came from instead of below it.
+- **See how ideas connect.** Select a card and everything linked to it lights up, color-coded by relationship (*part of*, *uses*, *leads to*, …).
+- **Zoom out to the whole plan.** Screens, charts, timelines and live widgets all sit on one canvas.
 
-## Requirements: Codex or Claude Code
+Agents are getting very good at writing code. Deciding *what* to build, and keeping track of why, is still on you. Codeboard is where that planning happens.
 
-**Codeboard runs the coding agent CLI you already have, so install one before you start.** It never calls a model API itself, and it has no account or API key of its own. It starts your local CLI and uses your existing sign-in, plan and model choices.
+## Requires Claude Code or Codex
+
+Codeboard doesn't call a model API and has no account of its own. It runs the coding agent CLI you already use, with your existing sign-in and plan. **Install one and sign in before you open Codeboard:**
 
 | Agent | Install | Then |
 | --- | --- | --- |
-| [Codex CLI](https://github.com/openai/codex) | `npm install -g @openai/codex` | Run `codex` once and sign in |
 | [Claude Code](https://docs.claude.com/en/docs/claude-code) | `npm install -g @anthropic-ai/claude-code` | Run `claude` once and sign in |
+| [Codex CLI](https://github.com/openai/codex) | `npm install -g @openai/codex` | Run `codex` once and sign in |
 
-In Codeboard, choose **Add connection** at the bottom of the sidebar, pick your agent, and choose a model. When a project is linked to a code folder, the agent can **read** that code to inform its answers. It runs read-only (Codex in its `read-only` sandbox, and Claude Code limited to read, glob and grep), so it never changes your code.
+Then choose **Add connection** at the bottom of the sidebar and pick a model. If you link a project to a code folder, the agent can read that code to ground its answers. It runs read-only, so it never changes your code.
 
-## Install on macOS
+## Your plan lives next to your code
 
-Download the DMG for your Mac from [GitHub Releases](https://github.com/ryankuah/codeboard/releases/latest). Choose **arm64** for Apple Silicon or **x64** for Intel. Open it and drag **Codeboard** into **Applications**. Codeboard checks for updates when it opens, and you can also choose **Help → Check for Updates…**.
+A project linked to a code folder keeps its boards in `<your-repo>/.codeboard/`. That folder carries its own `.gitignore`, so your plan sits beside the code without ever showing up in commits or diffs. Other projects are kept in `~/Library/Application Support/Codeboard`.
 
-## Run from source
+## Install
 
-Install Node.js 24 or later and one of the agent CLIs above, then run:
+1. Download the DMG for [Apple Silicon](https://github.com/ryankuah/codeboard/releases/latest/download/Codeboard-arm64.dmg) or [Intel](https://github.com/ryankuah/codeboard/releases/latest/download/Codeboard-x64.dmg). Every version is on the [Releases page](https://github.com/ryankuah/codeboard/releases).
+2. Open it and drag **Codeboard** into **Applications**.
+
+Codeboard is signed and notarized, and updates itself. Built with Electron, React and TipTap.
+
+<details>
+<summary>Run from source</summary>
+
+With Node.js 24+ and one of the agent CLIs installed:
 
 ```sh
 npm install
 npm start
 ```
 
-## Where your boards live
+`npm test` runs the unit tests, and `npm run demo` re-records the demo above from the real app (needs ffmpeg).
 
-Boards are saved as JSON with their images and videos next to them:
-
-- **Projects linked to a code folder** keep their boards inside that folder, at `<your-repo>/.codeboard/boards/<board>/`. The `.codeboard` folder contains its own `.gitignore` (`*`), so **Git never tracks it**. Your plan sits beside the code it describes and never shows up in commits or diffs. Set or change the folder by right-clicking the project. Boards move with it.
-- **Other projects** keep their boards in the app's data folder (`~/Library/Application Support/Codeboard/boards` on macOS).
-
-Click the folder pill at the bottom of the sidebar to open the current board's folder in Finder.
-
-## Development
-
-```sh
-npm test              # Unit tests
-npm run build         # Type-check and build the app
-npm run test:desktop  # Electron end-to-end test with a temporary profile and a scripted agent
-npm run demo          # Re-record docs/demo.mp4 and docs/demo.gif (needs ffmpeg)
-```
-
-The demo is recorded from the real app, driven by Playwright with scripted AI replies from [`scripts/demo/agent-script.cjs`](scripts/demo/agent-script.cjs).
-
-### Build a macOS release
-
-On a Mac with a Developer ID Application certificate, set `APPLE_KEYCHAIN_PROFILE` to your saved `notarytool` profile and run `npm run dist:mac`. This signs and notarizes both architectures and writes the DMGs, the updater ZIPs with their blockmaps, and `latest-mac.yml` to `release/`. Upload all of them to the GitHub release tagged `v<package version>` so installed copies can find the update.
+</details>
