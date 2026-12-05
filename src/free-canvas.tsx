@@ -1,9 +1,10 @@
 // Free-placement infinite canvas (Excalidraw-like board): smooth pan/zoom, dot grid,
 // double-click to place elements anywhere, animated jump-to-element viewport movement.
-import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { Ref } from 'react'
-import { Archive, Plus, Scan, Table2, ZoomIn, ZoomOut } from 'lucide-react'
+import { Archive, Plus, Scan, ZoomIn, ZoomOut } from 'lucide-react'
 import type { CanvasElement, ElementGraphInfo, ElementKind, QuestionThread, ViewportState } from './canvas-model'
+import { relatedHighlights } from './canvas-model'
 import { ElementCard } from './element-card'
 import type { ElementContextRequest } from './element-card'
 import type { LinkActivation } from './rich-body'
@@ -338,6 +339,7 @@ export function FreeCanvas({
   }
 
   const gridSize = Math.max(12, 24 * vp.scale)
+  const relatedMap = useMemo(() => relatedHighlights(graph, selectedId), [graph, selectedId])
 
   return (
     <div
@@ -366,6 +368,7 @@ export function FreeCanvas({
       >
         {elements.map((el) => {
           const info = graph.get(el.id)
+          const related = relatedMap.get(el.id)
           const matchesTag =
             !filterTag ||
             info?.derivedTags.some((t) => t.toLowerCase() === filterTag.toLowerCase()) ||
@@ -377,6 +380,7 @@ export function FreeCanvas({
               boardId={boardId}
               element={el}
               graphInfo={info}
+              related={related}
               elementsById={elementsById}
               questions={questions}
               scale={vp.scale}
@@ -417,24 +421,13 @@ export function FreeCanvas({
         <button
           type="button"
           className="hud-btn"
-          title="Add a note element"
+          title="Add a new card (or double-click the board)"
           onClick={() => {
             const pt = getCenterWorld()
             onCreateElementAt(pt.x, pt.y, 'note', { focusPrompt: true })
           }}
         >
-          <Plus size={14} /> Note
-        </button>
-        <button
-          type="button"
-          className="hud-btn"
-          title="Add a table / chart element"
-          onClick={() => {
-            const pt = getCenterWorld()
-            onCreateElementAt(pt.x, pt.y, 'chart', { startEditing: true })
-          }}
-        >
-          <Table2 size={14} /> Chart
+          <Plus size={14} /> New card
         </button>
         {archivedCount > 0 && (
           <button
@@ -487,17 +480,6 @@ export function FreeCanvas({
         >
           <Scan size={15} />
         </button>
-      </div>
-
-      {/* Subtle hint chip at bottom-right */}
-      <div className="canvas-legend" aria-label="Highlight legend" onPointerDown={(e) => e.stopPropagation()}>
-        <span className="legend-item">
-          <i className="swatch-blue" /> Element link
-        </span>
-        <span className="legend-item">
-          <i className="swatch-violet" /> AI question
-        </span>
-        <span className="legend-hint">Double-click text or table cell to edit · Select card for AI bar · Double-click board to ask AI</span>
       </div>
     </div>
   )

@@ -23,6 +23,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
+import { classifyPromptIntent } from './canvas-model'
 import type { CanvasElement, ElementGraphInfo, QuestionThread } from './canvas-model'
 import { RichBody } from './rich-body'
 import type { LinkActivation } from './rich-body'
@@ -781,7 +782,6 @@ export function AiPromptPopover({
   derivedTags,
   selectedText,
   codebaseName,
-  initialMode,
   hasConnection,
   onSubmit,
   onManageConnections,
@@ -792,16 +792,17 @@ export function AiPromptPopover({
   derivedTags: string[]
   selectedText?: string
   codebaseName?: string
-  initialMode: 'question' | 'edit'
   hasConnection: boolean
-  onSubmit: (mode: 'question' | 'edit', prompt: string) => void
+  onSubmit: (prompt: string) => void
   onManageConnections: () => void
   onClose: () => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const pos = useAnchoredStyle(anchor, 'beside', ref)
-  const [mode, setMode] = useState<'question' | 'edit'>(initialMode)
   const [text, setText] = useState('')
+  // Routing is inferred from the prompt itself; it is only shown as a hint once something is typed.
+  const mode = classifyPromptIntent(text)
+  const typed = Boolean(text.trim())
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -825,21 +826,21 @@ export function AiPromptPopover({
       onManageConnections()
       return
     }
-    onSubmit(mode, clean)
+    onSubmit(clean)
   }
 
   return (
     <div
       ref={ref}
-      className={`popover ai-prompt-popover mode-${mode}`}
+      className={`popover ai-prompt-popover${typed ? ` mode-${mode}` : ''}`}
       role="dialog"
-      aria-label={mode === 'question' ? `Ask AI about ${elementTitle}` : `Edit ${elementTitle} with AI`}
+      aria-label={`Ask AI about ${elementTitle}`}
       style={{ left: pos.left, top: pos.top }}
       onPointerDown={(e) => e.stopPropagation()}
     >
       <div className="popover-head">
         <span className="popover-title">
-          <Sparkles size={14} className={mode === 'question' ? 'accent-violet' : 'accent-orange'} />
+          <Sparkles size={14} className={!typed || mode === 'question' ? 'accent-violet' : 'accent-orange'} />
           <span>{elementTitle}</span>
           {derivedTags.length > 0 && <span className="mini-tag">{derivedTags[0]}</span>}
         </span>
@@ -849,22 +850,19 @@ export function AiPromptPopover({
       </div>
 
       <div className="ai-mode-row">
-        <div className="seg" role="group" aria-label="AI action">
-          <button
-            type="button"
-            aria-pressed={mode === 'question'}
-            onClick={() => setMode('question')}
-          >
-            <MessageCircleQuestion size={12} /> Ask question
-          </button>
-          <button
-            type="button"
-            aria-pressed={mode === 'edit'}
-            onClick={() => setMode('edit')}
-          >
-            <Wand2 size={12} /> Edit element
-          </button>
-        </div>
+        <span className="ai-intent-hint" aria-live="polite">
+          {!typed ? (
+            'Ask a question or describe a change'
+          ) : mode === 'question' ? (
+            <>
+              <MessageCircleQuestion size={12} className="accent-violet" /> Will answer
+            </>
+          ) : (
+            <>
+              <Wand2 size={12} className="accent-orange" /> Will edit the card
+            </>
+          )}
+        </span>
         {codebaseName && (
           <span className="codebase-pill" title={`AI can inspect ${codebaseName} (read-only)`}>
             repo: {codebaseName}
@@ -891,15 +889,11 @@ export function AiPromptPopover({
         <textarea
           autoFocus
           rows={2}
-          aria-label={mode === 'question' ? 'Ask a question' : 'Describe your edit'}
+          aria-label="AI prompt"
           placeholder={
-            mode === 'question'
-              ? selectedText
-                ? 'Ask about this highlighted text… (pins a purple Q&A highlight)'
-                : 'Ask a question about this element or the codebase…'
-              : selectedText
-                ? 'Tell the AI how to update this section, table, or chart…'
-                : 'Tell the AI how to edit this element…'
+            selectedText
+              ? 'Ask about this text, or say how to change it…'
+              : 'Ask about this card, or say how to change it…'
           }
           value={text}
           onChange={(e) => setText(e.target.value)}
@@ -914,7 +908,7 @@ export function AiPromptPopover({
           type="button"
           className="send"
           disabled={!text.trim()}
-          aria-label={mode === 'question' ? 'Ask AI' : 'Apply AI edit'}
+          aria-label={typed && mode === 'edit' ? 'Apply AI edit' : 'Ask AI'}
           onClick={send}
         >
           <Send size={14} />

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Archive,
@@ -7,20 +8,16 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Folder,
+  FolderCog,
   FolderOpen,
   LayoutGrid,
   Link2,
-  MessageCircleQuestion,
   Pencil,
   Plus,
   Sparkles,
-  Table2,
-  Tag,
   Terminal,
   Trash2,
   Unlink,
-  Wand2,
   X,
 } from 'lucide-react'
 import '@fontsource-variable/geist'
@@ -31,11 +28,13 @@ import { bridge } from './live'
 import type { ProviderStatus } from './live'
 import { ConnectionPanel, ConnectionsModal } from './connections'
 import {
+  classifyPromptIntent,
   collectBoardRelationships,
   computeBoardGraph,
   createBlankBoard,
   findInlineLinks,
   formatRelativeAge,
+  isEmptyElement,
   mutateSelectionLink,
   normalizeBoard,
   PROJECT_COLORS,
@@ -116,7 +115,6 @@ type ActiveAiPrompt = {
   selection?: SelectionTarget
   selectedText?: string
   anchor: { x: number; y: number; width?: number; height?: number }
-  initialMode: 'question' | 'edit'
 }
 
 const CHART_TEMPLATE = [
@@ -317,8 +315,9 @@ function App() {
             projectList = [p]
             loaded = createBlankBoard('Board 1', 'board-1', p.id)
           } else {
-            const hasLife = await boardStore.pathExists(LIFE_CODEBASE_DEFAULT).catch(() => false)
-            const lifeCodebase = hasLife ? LIFE_CODEBASE_DEFAULT : undefined
+            const lifePath = listed.lifeCodebase || LIFE_CODEBASE_DEFAULT
+            const hasLife = await boardStore.pathExists(lifePath).catch(() => false)
+            const lifeCodebase = hasLife ? lifePath : undefined
             const lifeProject = createLifeProject(lifeCodebase)
             projectList = [lifeProject]
             loaded = createToddlerStageBoard(lifeCodebase)
@@ -552,7 +551,109 @@ function App() {
     }
   }
 
+  const deleteProject = async (projectId: string) => {
+    const proj = projectsRef.current.find((p) => p.id === projectId)
+    if (!proj || projectsRef.current.length <= 1) return
+    const fallbackId = projectsRef.current.find((p) => p.id !== projectId)!.id
+    const doomed = boards.filter((b) => (b.projectId || projectsRef.current[0]?.id) === projectId)
+    const what = doomed.length ? ` and its ${doomed.length} ${doomed.length === 1 ? 'board' : 'boards'}` : ''
+    if (!window.confirm(`Delete project "${proj.name}"${what}? This cannot be undone.`)) return
+
+    if (boardStore.available()) {
+      for (const b of doomed) await boardStore.delete(b.id)
+    }
+    const doomedIds = new Set(doomed.map((b) => b.id))
+    let remaining = boards.filter((b) => !doomedIds.has(b.id))
+    await persistProjects(projectsRef.current.filter((p) => p.id !== projectId))
+
+    if (!board || !doomedIds.has(board.id)) {
+      setBoards(remaining)
+      return
+    }
+    // The open board went away: open another, or start a blank one so the canvas is never empty.
+    let next = remaining.length && boardStore.available() ? await boardStore.read(remaining[0].id) : null
+    if (!next) {
+      const fallback = projectsRef.current.find((p) => p.id === fallbackId)
+      next = createBlankBoard('Board 1', undefined, fallbackId, fallback?.codebasePath)
+      if (boardStore.available()) await boardStore.save(next)
+      remaining = [
+        {
+          id: next.id,
+          projectId: fallbackId,
+          name: next.name,
+          updatedAt: next.updatedAt,
+          elementCount: next.elements.length,
+          codebasePath: next.codebasePath,
+        },
+        ...remaining,
+      ]
+    }
+    setBoards(remaining)
+    setBoard(next)
+    setSelectedId(undefined)
+    setEditingId(undefined)
+    setPeekWindows([])
+    try {
+      localStorage.setItem(ACTIVE_BOARD_KEY, next.id)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const openProjectMenu = (e: ReactMouseEvent, proj: CanvasProject) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setLinkPicker(null)
+    setAiPrompt(null)
+    const items: ContextMenuItem[] = []
+    if (proj.codebasePath) {
+      items.push({
+        id: 'open-folder',
+        label: 'Open folder',
+        hint: folderBaseName(proj.codebasePath),
+        icon: <FolderOpen size={14} />,
+        onSelect: () => {
+          void boardStore.openFolder(proj.codebasePath!).catch((err: unknown) => {
+            setStatusError(err instanceof Error ? err.message : String(err))
+          })
+        },
+      })
+    }
+    items.push({
+      id: 'set-folder',
+      label: proj.codebasePath ? 'Change folder…' : 'Set folder…',
+      icon: <FolderCog size={14} />,
+      onSelect: () => void pickProjectCodebase(proj.id),
+    })
+    items.push({
+      id: 'rename-project',
+      label: 'Rename',
+      icon: <Pencil size={14} />,
+      onSelect: () => setRenamingProject(proj.id),
+    })
+    if (projectsRef.current.length > 1) {
+      items.push({
+        id: 'delete-project',
+        label: 'Delete project',
+        icon: <Trash2 size={14} />,
+        danger: true,
+        dividerBefore: true,
+        onSelect: () => void deleteProject(proj.id),
+      })
+    }
+    setContextMenu({ x: e.clientX, y: e.clientY, items })
+  }
+
   // ─── Derived graph & active codebase ─────────────────────────────────────
+
+  // Boards of a project with a code folder live in <folder>/.codeboard (ignored by Git).
+  const storageLabel = useMemo(() => {
+    const repo = projects.find((p) => p.id === board?.projectId)?.codebasePath
+    if (repo) {
+      return { short: `${folderBaseName(repo)}/.codeboard`, full: `${repo}/.codeboard (not tracked by Git)` }
+    }
+    return { short: `${folderBaseName(boardsDir.replace(/\/boards$/, ''))}/boards`, full: boardsDir }
+  }, [projects, board?.projectId, boardsDir])
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === board?.projectId) ?? projects[0],
@@ -838,8 +939,36 @@ function App() {
     [mutateBoard],
   )
 
+  const permanentlyDeleteElement = useCallback(
+    (id: string) => {
+      mutateBoard((cur) => {
+        const remainingQuestions: Record<string, QuestionThread> = {}
+        for (const [qid, q] of Object.entries(cur.questions)) {
+          if (q.elementId !== id) remainingQuestions[qid] = q
+        }
+        return {
+          ...cur,
+          elements: cur.elements
+            .filter((e) => e.id !== id)
+            .map((e) => ({ ...e, body: removeElementLinksFromBody(e.body, id) })),
+          questions: remainingQuestions,
+        }
+      }, true)
+      if (selectedId === id) setSelectedId(undefined)
+      if (editingId === id) setEditingId(undefined)
+      setPeekWindows((prev) => prev.filter((w) => w.targetId !== id && w.sourceElementId !== id))
+    },
+    [mutateBoard, selectedId, editingId],
+  )
+
   const archiveElement = useCallback(
     (id: string) => {
+      const target = boardRef.current?.elements.find((e) => e.id === id)
+      if (target && isEmptyElement(target)) {
+        permanentlyDeleteElement(id)
+        if (autoFocusPromptId === id) setAutoFocusPromptId(undefined)
+        return
+      }
       const now = Date.now()
       mutateBoard(
         (cur) => ({
@@ -854,7 +983,7 @@ function App() {
       if (editingId === id) setEditingId(undefined)
       if (autoFocusPromptId === id) setAutoFocusPromptId(undefined)
     },
-    [mutateBoard, selectedId, editingId, autoFocusPromptId],
+    [mutateBoard, selectedId, editingId, autoFocusPromptId, permanentlyDeleteElement],
   )
 
   const restoreElement = useCallback(
@@ -876,28 +1005,6 @@ function App() {
       window.setTimeout(() => canvasRef.current?.jumpTo(id), 40)
     },
     [mutateBoard],
-  )
-
-  const permanentlyDeleteElement = useCallback(
-    (id: string) => {
-      mutateBoard((cur) => {
-        const remainingQuestions: Record<string, QuestionThread> = {}
-        for (const [qid, q] of Object.entries(cur.questions)) {
-          if (q.elementId !== id) remainingQuestions[qid] = q
-        }
-        return {
-          ...cur,
-          elements: cur.elements
-            .filter((e) => e.id !== id)
-            .map((e) => ({ ...e, body: removeElementLinksFromBody(e.body, id) })),
-          questions: remainingQuestions,
-        }
-      }, true)
-      if (selectedId === id) setSelectedId(undefined)
-      if (editingId === id) setEditingId(undefined)
-      setPeekWindows((prev) => prev.filter((w) => w.targetId !== id && w.sourceElementId !== id))
-    },
-    [mutateBoard, selectedId, editingId],
   )
 
   const undoElementEdit = useCallback(
@@ -1271,6 +1378,57 @@ function App() {
     }
   }
 
+  /** A question typed in a card's AI bar: answer it in that card's prompt history, leaving the card unchanged. */
+  const submitCardQuestion = async (elementId: string, question: string) => {
+    const conn = activeConnectionOf(connStateRef.current)
+    const curBoard = boardRef.current
+    if (!conn || !curBoard) return
+    const el = curBoard.elements.find((e) => e.id === elementId)
+    if (!el) return
+
+    setAutoFocusPromptId(undefined)
+    setBusyElements((old) => new Set(old).add(elementId))
+    const promptId = 'pr-' + crypto.randomUUID().slice(0, 8)
+    const setEntry = (patch: Partial<CardPromptEntry>, add?: CardPromptEntry) =>
+      mutateBoard(
+        (b) => ({
+          ...b,
+          elements: b.elements.map((item) => {
+            if (item.id !== elementId) return item
+            const history = add ? [...(item.promptHistory ?? []), add] : item.promptHistory ?? []
+            return { ...item, promptHistory: history.map((p) => (p.id === promptId ? { ...p, ...patch } : p)) }
+          }),
+        }),
+        true,
+      )
+
+    setEntry({}, { id: promptId, prompt: question, summary: 'Thinking…', intent: 'question', status: 'pending', at: Date.now() })
+    try {
+      const latestBoard = { ...(boardRef.current ?? curBoard), codebasePath: effectiveCodebasePath }
+      const latestEl = latestBoard.elements.find((e) => e.id === elementId) ?? el
+      const answer = await runCanvasQuestion({
+        connection: conn,
+        board: latestBoard,
+        element: latestEl,
+        graph: computeBoardGraph(latestBoard.elements),
+        question,
+      })
+      const firstLine = answer.replace(/[#*_`>]/g, '').split('\n').find((l) => l.trim())?.trim() || 'Answered'
+      setEntry({ status: 'done', answer, summary: firstLine.length > 140 ? firstLine.slice(0, 140) + '…' : firstLine })
+      setStatusError('')
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setStatusError(msg)
+      setEntry({ status: 'error', error: msg, summary: 'Failed' })
+    } finally {
+      setBusyElements((old) => {
+        const next = new Set(old)
+        next.delete(elementId)
+        return next
+      })
+    }
+  }
+
   const submitCardPrompt = async ({
     elementId,
     selectedText,
@@ -1528,29 +1686,15 @@ function App() {
           },
           {
             id: 'ask-ai',
-            label: 'Ask AI question…',
-            hint: 'Purple Q&A',
-            icon: <MessageCircleQuestion size={14} className="accent-violet" />,
+            label: 'Ask AI…',
+            hint: 'Answers or edits',
+            icon: <Sparkles size={14} className="accent-violet" />,
             onSelect: () =>
               openAiPromptBox({
                 elementId: el.id,
                 selection: sel,
                 selectedText: sel.text,
                 anchor: anchorBox,
-                initialMode: 'question',
-              }),
-          },
-          {
-            id: 'edit-ai',
-            label: 'Edit with AI…',
-            icon: <Wand2 size={14} className="accent-orange" />,
-            onSelect: () =>
-              openAiPromptBox({
-                elementId: el.id,
-                selection: sel,
-                selectedText: sel.text,
-                anchor: anchorBox,
-                initialMode: 'edit',
               }),
           },
         )
@@ -1597,14 +1741,13 @@ function App() {
             {
               id: 'ask-on-link',
               label: 'Ask AI about this…',
-              icon: <MessageCircleQuestion size={14} className="accent-violet" />,
+              icon: <Sparkles size={14} className="accent-violet" />,
               onSelect: () =>
                 openAiPromptBox({
                   elementId: el.id,
                   selection: { mode: 'anchor', anchorIndex: anchor.index, text: anchor.label },
                   selectedText: anchor.label,
                   anchor: anchorBox,
-                  initialMode: 'question',
                 }),
             },
           )
@@ -1631,32 +1774,22 @@ function App() {
         ...(!req.selection && !req.clickedLink
           ? [
               {
-                id: 'ai-card-ask',
-                label: 'Ask AI about element…',
-                icon: <MessageCircleQuestion size={14} className="accent-violet" />,
-                onSelect: () =>
-                  openAiPromptBox({
-                    elementId: el.id,
-                    anchor: anchorBox,
-                    initialMode: 'question',
-                  }),
-              },
-              {
-                id: 'ai-card-edit',
-                label: 'Edit element with AI…',
-                icon: <Sparkles size={14} className="accent-orange" />,
-                onSelect: () =>
-                  openAiPromptBox({
-                    elementId: el.id,
-                    anchor: anchorBox,
-                    initialMode: 'edit',
-                  }),
+                id: 'ai-card',
+                label: 'Ask AI…',
+                hint: 'Answers or edits',
+                icon: <Sparkles size={14} className="accent-violet" />,
+                onSelect: () => {
+                  setSelectedId(el.id)
+                  setEditingId(undefined)
+                  setAutoFocusPromptId(undefined)
+                  window.setTimeout(() => setAutoFocusPromptId(el.id), 0)
+                },
               },
             ]
           : []),
         {
           id: 'archive-card',
-          label: 'Archive element',
+          label: isEmptyElement(el) ? 'Delete empty card' : 'Archive element',
           icon: <Archive size={14} />,
           danger: true,
           dividerBefore: true,
@@ -1683,22 +1816,10 @@ function App() {
         y: at.clientY,
         items: [
           {
-            id: 'new-note',
-            label: 'New card / ask AI here',
+            id: 'new-card',
+            label: 'New card here',
             icon: <Plus size={14} />,
             onSelect: () => createElementAt(at.worldX, at.worldY, 'note', { focusPrompt: true }),
-          },
-          {
-            id: 'new-chart',
-            label: 'New editable table / chart here',
-            icon: <Table2 size={14} />,
-            onSelect: () => createElementAt(at.worldX, at.worldY, 'chart', { startEditing: true }),
-          },
-          {
-            id: 'new-concept',
-            label: 'New concept / tag node here',
-            icon: <Tag size={14} />,
-            onSelect: () => createElementAt(at.worldX, at.worldY, 'concept', { title: 'Category', startEditing: true }),
           },
           {
             id: 'fit-all',
@@ -1722,7 +1843,6 @@ function App() {
             <Terminal size={20} strokeWidth={2.8} />
           </span>
           <span>Codeboard</span>
-          <span className="brand-pill">Canvas</span>
         </div>
 
         <div className="navtitle">
@@ -1782,8 +1902,9 @@ function App() {
                       type="button"
                       className="proj-head-btn"
                       aria-expanded={!collapsed}
-                      title="Click to collapse · Double-click to rename"
+                      title={`${proj.codebasePath ? `Folder: ${proj.codebasePath}\n` : ''}Click to collapse · Double-click to rename · Right-click for folder options`}
                       onClick={() => toggleProjectCollapsed(proj.id)}
+                      onContextMenu={(e) => openProjectMenu(e, proj)}
                       onDoubleClick={(e) => {
                         e.stopPropagation()
                         setRenamingProject(proj.id)
@@ -1800,19 +1921,6 @@ function App() {
                   )}
 
                   <div className="proj-head-actions">
-                    <button
-                      type="button"
-                      className={`iconbtn${proj.codebasePath ? ' linked-repo' : ''}`}
-                      aria-label={`Link codebase folder for ${proj.name}`}
-                      title={
-                        proj.codebasePath
-                          ? `Linked codebase: ${proj.codebasePath} (click to change)`
-                          : `Link codebase folder to ${proj.name}`
-                      }
-                      onClick={() => void pickProjectCodebase(proj.id)}
-                    >
-                      <Folder size={13} />
-                    </button>
                     <button
                       type="button"
                       className="iconbtn"
@@ -1908,11 +2016,11 @@ function App() {
             <button
               type="button"
               className="storage-pill"
-              title={`Test storage folder: ${boardsDir}\nClick to open in Finder`}
+              title={`Boards are saved in ${storageLabel.full}\nClick to open in Finder`}
               onClick={() => void boardStore.reveal(board?.id)}
             >
               <FolderOpen size={12} />
-              <span>{folderBaseName(boardsDir.replace(/\/boards$/, ''))}/boards</span>
+              <span>{storageLabel.short}</span>
             </button>
           )}
           <ConnectionPanel
@@ -1978,7 +2086,11 @@ function App() {
               onToggleArchive={() => setArchiveOpen((v) => !v)}
               onUndoElement={undoElementEdit}
               onRestoreSnapshot={(id, prevBody) => updateElement(id, { body: prevBody })}
-              onSubmitCardPrompt={(id, prompt) => void submitCardPrompt({ elementId: id, instruction: prompt })}
+              onSubmitCardPrompt={(id, prompt) =>
+                void (classifyPromptIntent(prompt) === 'question'
+                  ? submitCardQuestion(id, prompt)
+                  : submitCardPrompt({ elementId: id, instruction: prompt }))
+              }
               onActivateLink={handleActivateLink}
               onElementContextMenu={handleElementContextMenu}
               onCanvasContextMenu={handleCanvasContextMenu}
@@ -1986,7 +2098,6 @@ function App() {
                 openAiPromptBox({
                   elementId,
                   anchor: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-                  initialMode: 'question',
                 })
               }
               onOpenExternal={(url) => void openExternalUrl(url)}
@@ -2123,7 +2234,6 @@ function App() {
                 selection: { mode: 'anchor', anchorIndex: win.anchorIndex, text: win.label },
                 selectedText: win.label,
                 anchor: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-                initialMode: 'question',
               })
             }}
             onEditLink={(rect) => {
@@ -2162,16 +2272,21 @@ function App() {
           derivedTags={graph.get(aiPrompt.elementId)?.derivedTags ?? []}
           selectedText={aiPrompt.selectedText}
           codebaseName={folderBaseName(effectiveCodebasePath)}
-          initialMode={aiPrompt.initialMode}
           hasConnection={Boolean(activeConn)}
-          onSubmit={(mode, promptText) => {
+          onSubmit={(promptText) => {
+            const mode = classifyPromptIntent(promptText)
             const rect = new DOMRect(
               aiPrompt.anchor.x,
               aiPrompt.anchor.y,
               aiPrompt.anchor.width ?? 1,
               aiPrompt.anchor.height ?? 1,
             )
-            if (mode === 'question') {
+            if (mode === 'question' && !aiPrompt.selection) {
+              // Whole-card question: answer in the card's AI history instead of pinning a quote.
+              setAiPrompt(null)
+              setSelectedId(aiPrompt.elementId)
+              void submitCardQuestion(aiPrompt.elementId, promptText)
+            } else if (mode === 'question') {
               void submitAiQuestion({
                 elementId: aiPrompt.elementId,
                 selection: aiPrompt.selection,

@@ -4,6 +4,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   Archive,
+  Trash2,
   Check,
   ChevronDown,
   ChevronUp,
@@ -19,8 +20,8 @@ import {
   Table2,
   Tag,
 } from 'lucide-react'
-import { formatRelativeAge } from './canvas-model'
-import type { CanvasElement, ElementGraphInfo, QuestionThread, SelectionTarget } from './canvas-model'
+import { classifyPromptIntent, formatRelativeAge, isEmptyElement } from './canvas-model'
+import type { CanvasElement, ElementGraphInfo, QuestionThread, RelatedHighlight, SelectionTarget } from './canvas-model'
 import { RichBody } from './rich-body'
 import type { LinkActivation } from './rich-body'
 import { RichEditor } from './rich-editor'
@@ -97,6 +98,7 @@ export function ElementCard({
   boardId,
   element,
   graphInfo,
+  related,
   elementsById,
   questions,
   scale,
@@ -131,6 +133,8 @@ export function ElementCard({
   boardId: string
   element: CanvasElement
   graphInfo?: ElementGraphInfo
+  /** Set when another card is selected and links to/from this one. */
+  related?: RelatedHighlight[]
   elementsById: Map<string, CanvasElement>
   questions: Record<string, QuestionThread>
   scale: number
@@ -193,6 +197,12 @@ export function ElementCard({
   useEffect(() => {
     if (!editing) setEditCoords(undefined)
   }, [editing])
+
+  // Questions answer in the history, so open it whenever one is asked.
+  const latestPrompt = element.promptHistory?.at(-1)
+  useEffect(() => {
+    if (latestPrompt?.intent === 'question') setHistoryExpanded(true)
+  }, [latestPrompt?.id, latestPrompt?.intent])
 
   useEffect(() => {
     if (selected && autoFocusPrompt && !editing) {
@@ -347,6 +357,7 @@ export function ElementCard({
         dimmed ? 'dimmed' : '',
         dropping ? 'dropping' : '',
         aiBusy ? 'ai-busy' : '',
+        related?.length && !selected ? 'related' : '',
       ]
         .filter(Boolean)
         .join(' ')}
@@ -357,6 +368,7 @@ export function ElementCard({
         top: element.y,
         width: element.width,
         zIndex: (element.z ?? 1) + (selected ? 25 : 0) + (dragging ? 100 : 0),
+        ...(related?.length && !selected ? ({ '--rel-color': related[0].color } as React.CSSProperties) : {}),
       }}
       onPointerDown={(e) => {
         e.stopPropagation()
@@ -379,6 +391,27 @@ export function ElementCard({
         onAttachFiles(files)
       }}
     >
+      {related?.length && !selected ? (
+        <div className="ccard-rel-badges" aria-label={`Connected to the selected card`}>
+          {related.map((r) => (
+            <span
+              key={`${r.direction}-${r.relationship}`}
+              className={`ccard-rel-badge dir-${r.direction}`}
+              style={{ '--rel-color': r.color } as React.CSSProperties}
+              title={
+                r.direction === 'out'
+                  ? `The selected card links here as “${r.relationship}”`
+                  : `This card links to the selected card as “${r.relationship}”`
+              }
+            >
+              <i aria-hidden="true" />
+              {r.direction === 'in' ? '← ' : ''}
+              {r.relationship}
+              {r.direction === 'out' ? ' →' : ''}
+            </span>
+          ))}
+        </div>
+      ) : null}
       <header className="ccard-head" onPointerDown={startDrag} onContextMenu={handleBodyContextMenu}>
         <span className="ccard-grip" aria-hidden="true" title="Drag to move anywhere on canvas">
           <GripVertical size={13} />
@@ -482,14 +515,14 @@ export function ElementCard({
           <button
             type="button"
             className="iconbtn danger-hover"
-            title="Archive element"
+            title={isEmptyElement(element) ? 'Delete empty card' : 'Archive element'}
             aria-label={`Archive ${element.title}`}
             onClick={(e) => {
               e.stopPropagation()
               onArchive()
             }}
           >
-            <Archive size={13} />
+            {isEmptyElement(element) ? <Trash2 size={13} /> : <Archive size={13} />}
           </button>
         </div>
       </header>
@@ -637,7 +670,7 @@ export function ElementCard({
                           </span>
                         ) : entry.status === 'error' ? (
                           <span className="prompt-hist-err">{entry.error || 'Failed'}</span>
-                        ) : (
+                        ) : entry.intent === 'question' && entry.answer ? null : (
                           <span className="prompt-hist-summary">{entry.summary}</span>
                         )}
                         {entry.status === 'done' && entry.previousBody !== undefined && (
@@ -651,6 +684,19 @@ export function ElementCard({
                           </button>
                         )}
                       </div>
+                      {entry.status === 'done' && entry.intent === 'question' && entry.answer && (
+                        <div className="prompt-hist-answer">
+                          <RichBody
+                            boardId={boardId}
+                            elementId={element.id}
+                            body={entry.answer}
+                            elementsById={elementsById}
+                            questions={questions}
+                            onActivateLink={onActivateLink}
+                            onOpenExternal={onOpenExternal}
+                          />
+                        </div>
+                      )}
                       {((entry.createdCards?.length ?? 0) > 0 || (entry.updatedCards?.length ?? 0) > 0) && (
                         <div className="prompt-hist-links">
                           {entry.createdCards?.map((c) => (
@@ -683,7 +729,10 @@ export function ElementCard({
           )}
 
           <form className="ccard-ai-form" onSubmit={submitDockPrompt}>
-            <Sparkles size={13} className={aiBusy ? 'accent-orange spin' : 'accent-orange'} />
+            <Sparkles
+              size={13}
+              className={`${promptDraft.trim() && classifyPromptIntent(promptDraft) === 'edit' ? 'accent-orange' : 'accent-violet'}${aiBusy ? ' spin' : ''}`}
+            />
             <input
               ref={promptInputRef}
               className="ccard-ai-input"
@@ -691,7 +740,7 @@ export function ElementCard({
               disabled={aiBusy}
               placeholder={
                 hasConnection
-                  ? 'Ask AI to build a chart, edit this card, add a live API widget, or link nodes…'
+                  ? 'Ask about this card, or tell AI to change it…'
                   : 'Connect an AI agent to generate or edit this card…'
               }
               value={promptDraft}
@@ -708,7 +757,13 @@ export function ElementCard({
               className="ccard-ai-send"
               disabled={aiBusy || (!promptDraft.trim() && hasConnection)}
               aria-label={`Run AI prompt on ${element.title}`}
-              title={hasConnection ? 'Send prompt (Enter)' : 'Connect AI provider'}
+              title={
+                !hasConnection
+                  ? 'Connect AI provider'
+                  : promptDraft.trim() && classifyPromptIntent(promptDraft) === 'question'
+                    ? 'Ask (answers below, card unchanged)'
+                    : 'Send prompt (Enter)'
+              }
             >
               {aiBusy ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
             </button>

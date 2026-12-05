@@ -4,10 +4,10 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 
-test('electron/main.cjs defaults to an isolated Codeboard-Canvas-Test data folder', () => {
+test('electron/main.cjs uses the Codeboard data folder and adopts preview boards', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8')
-  assert.match(src, /Codeboard-Canvas-Test/)
-  assert.match(src, /app\.setPath\('userData'/)
+  assert.match(src, /path\.join\(app\.getPath\('appData'\), 'Codeboard'\)/)
+  assert.match(src, /adoptPreviewData\(/)
 })
 
 test('board storage writes, lists, reads, attaches assets, and deletes inside userData/boards', () => {
@@ -60,6 +60,28 @@ test('board storage writes, lists, reads, attaches assets, and deletes inside us
 
     ops.delete({ id: 'sample-board' })
     assert.equal(ops.read({ id: 'sample-board' }), null)
+
+    // A project with a code folder keeps its boards in <folder>/.codeboard, ignored by Git.
+    const repo = path.join(tmp, 'repo')
+    fs.mkdirSync(repo)
+    ops.save({ board: { ...sample, id: 'repo-board' } })
+    ops.attachAsset({ boardId: 'repo-board', name: 'pic.png', bytes: png })
+    assert.ok(fs.existsSync(path.join(tmp, 'boards', 'repo-board', 'board.json')), 'starts in app data')
+    ops.saveProjects({ projects: [{ ...projects[0], codebasePath: repo }] })
+    const inRepo = path.join(repo, '.codeboard', 'boards', 'repo-board')
+    assert.ok(fs.existsSync(path.join(inRepo, 'board.json')), 'moved into the code folder when it is set')
+    assert.ok(fs.existsSync(path.join(inRepo, 'assets', 'pic.png')), 'assets move with the board')
+    assert.ok(!fs.existsSync(path.join(tmp, 'boards', 'repo-board')), 'old copy removed')
+    assert.match(fs.readFileSync(path.join(repo, '.codeboard', '.gitignore'), 'utf8'), /^\*$/m)
+    assert.deepEqual(readBoardAsset('repo-board', 'pic.png'), png)
+    const saved2 = ops.save({ board: { ...sample, id: 'repo-board', name: 'Renamed' } })
+    assert.ok(saved2.file.startsWith(inRepo))
+    assert.equal(ops.list().boards.find((b) => b.id === 'repo-board').name, 'Renamed')
+
+    // Unlinking the folder brings boards back to app data.
+    ops.saveProjects({ projects })
+    assert.ok(fs.existsSync(path.join(tmp, 'boards', 'repo-board', 'board.json')))
+    assert.ok(!fs.existsSync(inRepo))
   } finally {
     Module._load = origLoad
     delete require.cache[boardModulePath]

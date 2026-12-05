@@ -19,6 +19,7 @@ export type BoardListResult = {
   userData: string
   boardsDir: string
   noSeed: boolean
+  lifeCodebase?: string
   projects: CanvasProject[]
   boards: BoardSummary[]
 }
@@ -32,6 +33,7 @@ export const boardStore = {
   delete: (id: string) => callBoard<boolean>('delete', { id }),
   reveal: (id?: string) => callBoard<{ path: string }>('reveal', id ? { id } : {}),
   pickCodebase: () => callBoard<string | null>('pickCodebase'),
+  openFolder: (target: string) => callBoard<{ path: string }>('openFolder', { target }),
   pathExists: (target: string) => callBoard<boolean>('pathExists', { target }),
   attachAsset: (boardId: string, name: string, bytes: Uint8Array) =>
     callBoard<{ filename: string }>('attachAsset', { boardId, name, bytes }),

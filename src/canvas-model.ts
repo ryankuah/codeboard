@@ -5,6 +5,7 @@ import {
   ensureHtmlBody,
   escapeHtml,
   formatHtmlCanvasLink,
+  htmlToPlainText,
   isHtmlBody,
 } from './html-codec.ts'
 
@@ -18,9 +19,45 @@ export type CardPromptEntry = {
   updatedCards?: Array<{ id: string; title: string }>
   linkedCount?: number
   previousBody?: string
+  /** 'question' entries carry the AI's answer instead of changing the card. */
+  intent?: PromptIntent
+  answer?: string
   status: 'pending' | 'done' | 'error'
   error?: string
   at: number
+}
+
+export type PromptIntent = 'question' | 'edit'
+
+const POLITE_LEAD = /^(?:(?:hey|ok(?:ay)?|so|now|then|also|and|please|pls|kindly)[,\s]+|(?:can|could|would|will) you(?: please)?\s+|(?:can|could) (?:i|we)\s+|i (?:want|need|would like) (?:you )?to\s+|let'?s\s+|go ahead and\s+)+/
+const EDIT_LEAD =
+  /^(?:add|append|insert|include|put|create|make|build|generate|write|draft|rewrite|reword|rephrase|update|change|edit|modify|replace|rename|retitle|remove|delete|drop|strip|fix|correct|convert|turn|transform|expand|extend|elaborate|flesh|develop|shorten|condense|trim|simplify|reformat|restructure|reorgani[sz]e|organi[sz]e|sort|group|merge|combine|split|move|link|tag|connect|wire|fill|populate|list|tabulate|translate|improve|polish|clean|highlight|give|attach|embed|collapse|swap|undo|revert|summari[sz]e (?:it |this )?(?:into|as|in)|what if|how about)\b/
+const QUESTION_LEAD =
+  /^(?:what|what's|whats|why|how|how's|who|whom|whose|when|where|which|is|are|am|was|were|does|do|did|has|have|had|should|shall|could|would|will|can|may|might|must|explain|describe|clarify|define|compare|tell me|help me understand|walk me through|show me (?:how|why|where|what|which)|i wonder|wondering|any idea|eli5|summari[sz]e)\b/
+
+/**
+ * Decide whether a free-form prompt is asking for an answer or for the board to change.
+ * Any clause that reads as an edit command wins (e.g. "Why is this wrong? Fix it."); otherwise a
+ * leading question word or a trailing "?" makes it a question. Ambiguous prompts default to edit.
+ */
+export function classifyPromptIntent(prompt: string): PromptIntent {
+  const text = prompt.trim().toLowerCase().replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
+  if (!text) return 'edit'
+  const clauses = text
+    .split(/(?:[.!?;\n]+|,?\s+(?:and then|and also|then|and)\s+)/)
+    .map((c) => c.trim().replace(POLITE_LEAD, '').trim())
+    .filter(Boolean)
+  if (clauses.some((c) => EDIT_LEAD.test(c))) return 'edit'
+  if (clauses.length && QUESTION_LEAD.test(clauses[0])) return 'question'
+  if (text.endsWith('?')) return 'question'
+  return 'edit'
+}
+
+/** True when a card has no meaningful content worth archiving (no text, table, media or widget). */
+export function isEmptyElement(el: Pick<CanvasElement, 'body'>): boolean {
+  const body = el.body || ''
+  if (/<(?:img|video|iframe|table|hr)\b|data-type="(?:live-widget|canvas-video|canvas-viz)"/i.test(body)) return false
+  return !htmlToPlainText(body).trim()
 }
 
 export type CanvasElement = {
@@ -96,6 +133,8 @@ export type BoardSummary = {
   updatedAt: number
   elementCount: number
   codebasePath?: string
+  /** Folder holding the board on disk (set by the store). */
+  dir?: string
 }
 
 export function formatRelativeAge(ts: number, now = Date.now()): string {
@@ -513,6 +552,57 @@ export function computeBoardGraph(elements: CanvasElement[]): Map<string, Elemen
     })
   }
   return result
+}
+
+export type RelatedHighlight = {
+  relationship: string
+  /** 'out': the selected card links to this card; 'in': this card links to the selected card. */
+  direction: 'out' | 'in'
+  color: string
+}
+
+const RELATIONSHIP_COLOR_MAP: Record<string, string> = {
+  'part of': '#4fd1a5',
+  'is a': '#f5b74e',
+  'leads to': '#f08a7e',
+  uses: '#7cc4ff',
+  blocks: '#ff6b81',
+  unlocks: '#b4e06b',
+  introduces: '#e59af0',
+  'related to': '#9aa7c7',
+}
+const EXTRA_RELATIONSHIP_COLORS = ['#ffd166', '#5eead4', '#fb923c', '#a5b4fc', '#f9a8d4', '#86efac', '#fca5a5', '#67e8f9']
+
+/** Stable color per relationship name: known relationships have fixed colors, others hash into a palette. */
+export function relationshipColor(relationship?: string): string {
+  const key = (relationship || '').trim().toLowerCase()
+  if (!key) return '#8b93a7'
+  if (RELATIONSHIP_COLOR_MAP[key]) return RELATIONSHIP_COLOR_MAP[key]
+  let h = 0
+  for (const ch of key) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+  return EXTRA_RELATIONSHIP_COLORS[h % EXTRA_RELATIONSHIP_COLORS.length]
+}
+
+/** Cards connected to the selected card, each with the relationship(s) and color that connect them. */
+export function relatedHighlights(
+  graph: Map<string, ElementGraphInfo>,
+  selectedId?: string,
+): Map<string, RelatedHighlight[]> {
+  const out = new Map<string, RelatedHighlight[]>()
+  const info = selectedId ? graph.get(selectedId) : undefined
+  if (!info || !selectedId) return out
+  const add = (id: string, relationship: string | undefined, direction: 'out' | 'in') => {
+    if (id === selectedId) return
+    const rel = relationship?.trim() || 'linked'
+    const list = out.get(id) ?? []
+    if (!list.some((r) => r.direction === direction && r.relationship.toLowerCase() === rel.toLowerCase())) {
+      list.push({ relationship: rel, direction, color: relationshipColor(relationship) })
+    }
+    out.set(id, list)
+  }
+  for (const r of info.outgoing) add(r.toId, r.relationship, 'out')
+  for (const r of info.incoming) add(r.fromId, r.relationship, 'in')
+  return out
 }
 
 export function collectBoardRelationships(elements: CanvasElement[]): string[] {

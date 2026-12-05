@@ -25,10 +25,118 @@ function readProjects() {
   }
 }
 
+// ─── Where boards live ───────────────────────────────────────────────────────
+// A board whose project has a code folder is stored inside that folder at
+// <folder>/.codeboard/boards/<id>/, which carries its own `.gitignore` of `*` so Git never tracks it.
+// Boards of projects without a folder stay in <userData>/boards/<id>/.
+
+const REPO_DIR = '.codeboard'
+const dirIndex = new Map()
+
+function isDir(p) {
+  try {
+    return fs.statSync(p).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/** `<folder>/.codeboard/boards`, or undefined when the folder is unset or missing. */
+function repoBoardsDir(codebasePath) {
+  if (typeof codebasePath !== 'string' || !codebasePath.trim()) return undefined
+  const root = path.resolve(codebasePath)
+  return isDir(root) ? path.join(root, REPO_DIR, 'boards') : undefined
+}
+
+/** Create `<folder>/.codeboard` with a self-ignoring `.gitignore`, so nothing in it is ever tracked. */
+function ensureUntracked(boardsRoot) {
+  const store = path.dirname(boardsRoot)
+  fs.mkdirSync(boardsRoot, { recursive: true })
+  const ignore = path.join(store, '.gitignore')
+  if (!fs.existsSync(ignore)) {
+    fs.writeFileSync(ignore, '# Codeboard planning boards: kept beside the code, never committed.\n*\n')
+  }
+}
+
+function projectBoardsRoot(projectId, projects = readProjects()) {
+  const proj = projects.find((p) => p.id === projectId)
+  return proj ? repoBoardsDir(proj.codebasePath) : undefined
+}
+
+/** Every folder that may hold boards: the app's own plus each project's code folder. */
+function boardRoots(projects = readProjects(), previous = []) {
+  const roots = [boardsDir()]
+  for (const p of [...projects, ...previous]) {
+    const r = repoBoardsDir(p.codebasePath)
+    if (r && !roots.includes(r)) roots.push(r)
+  }
+  return roots
+}
+
+function scanBoardDirs(projects, previous) {
+  dirIndex.clear()
+  for (const root of boardRoots(projects, previous)) {
+    if (!isDir(root)) continue
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || !SAFE_ID.test(entry.name)) continue
+      if (!fs.existsSync(path.join(root, entry.name, 'board.json'))) continue
+      if (!dirIndex.has(entry.name)) dirIndex.set(entry.name, path.join(root, entry.name))
+    }
+  }
+}
+
 function boardDirOf(id) {
   const clean = String(id || '')
   if (!SAFE_ID.test(clean)) throw new Error('Bad board id')
-  return path.join(boardsDir(), clean)
+  const known = dirIndex.get(clean)
+  if (known && isDir(known)) return known
+  scanBoardDirs()
+  return dirIndex.get(clean) ?? path.join(boardsDir(), clean)
+}
+
+function moveDir(from, to) {
+  if (path.resolve(from) === path.resolve(to)) return
+  fs.mkdirSync(path.dirname(to), { recursive: true })
+  if (fs.existsSync(to)) fs.rmSync(to, { recursive: true, force: true })
+  try {
+    fs.renameSync(from, to)
+  } catch (e) {
+    if (e?.code !== 'EXDEV') throw e
+    fs.cpSync(from, to, { recursive: true })
+    fs.rmSync(from, { recursive: true, force: true })
+  }
+}
+
+/** Put a board where its project says it belongs, moving its folder (assets included) if needed. */
+function placeBoard(id, projectId, projects) {
+  const current = boardDirOf(id)
+  const repoRoot = projectBoardsRoot(projectId, projects)
+  if (repoRoot) ensureUntracked(repoRoot)
+  const target = path.join(repoRoot ?? boardsDir(), id)
+  if (fs.existsSync(current) && path.resolve(current) !== path.resolve(target)) moveDir(current, target)
+  dirIndex.set(id, target)
+  return target
+}
+
+function readBoardProjectId(dir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8'))
+    return typeof parsed?.projectId === 'string' ? parsed.projectId : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Move every board to the folder its project currently points at (after a folder is set or changed). */
+function relocateBoards(projects = readProjects(), previous = []) {
+  scanBoardDirs(projects, previous)
+  for (const [id, dir] of [...dirIndex]) {
+    const projectId = readBoardProjectId(dir)
+    if (!projectId) continue
+    const repoRoot = projectBoardsRoot(projectId, projects)
+    const expected = path.join(repoRoot ?? boardsDir(), id)
+    if (path.resolve(expected) !== path.resolve(dir)) placeBoard(id, projectId, projects)
+  }
 }
 
 function boardFileOf(id) {
@@ -83,11 +191,12 @@ const ops = {
   list() {
     const dir = boardsDir()
     fs.mkdirSync(dir, { recursive: true })
+    const projects = readProjects()
+    relocateBoards(projects)
     const items = []
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name.startsWith('.') || !SAFE_ID.test(entry.name)) continue
-      const file = path.join(dir, entry.name, 'board.json')
-      if (!fs.existsSync(file)) continue
+    for (const [name, boardDir] of dirIndex) {
+      const entry = { name }
+      const file = path.join(boardDir, 'board.json')
       try {
         const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
         if (!parsed || typeof parsed !== 'object') continue
@@ -98,6 +207,7 @@ const ops = {
           updatedAt: Number(parsed.updatedAt) || 0,
           elementCount: Array.isArray(parsed.elements) ? parsed.elements.filter((e) => !e?.archived).length : 0,
           codebasePath: typeof parsed.codebasePath === 'string' ? parsed.codebasePath : undefined,
+          dir: boardDir,
         })
       } catch {
         /* ignore malformed board json */
@@ -108,13 +218,16 @@ const ops = {
       userData: app.getPath('userData'),
       boardsDir: dir,
       noSeed: process.env.CODEBOARD_NO_SEED === '1',
-      projects: readProjects(),
+      lifeCodebase: process.env.CODEBOARD_LIFE_CODEBASE || undefined,
+      projects,
       boards: items,
     }
   },
   saveProjects({ projects }) {
     if (!Array.isArray(projects)) throw new Error('Invalid projects payload')
+    const previous = readProjects()
     writeAtomic(projectsFile(), JSON.stringify(projects, null, 2) + '\n')
+    relocateBoards(projects, previous)
     return { savedAt: Date.now() }
   },
   read({ id }) {
@@ -126,8 +239,8 @@ const ops = {
     if (!board || typeof board !== 'object' || !SAFE_ID.test(String(board.id || ''))) {
       throw new Error('Invalid board payload')
     }
-    const file = boardFileOf(board.id)
-    const dir = boardDirOf(board.id)
+    const dir = placeBoard(board.id, typeof board.projectId === 'string' ? board.projectId : undefined)
+    const file = path.join(dir, 'board.json')
     fs.mkdirSync(dir, { recursive: true })
     writeAtomic(file, JSON.stringify(board, null, 2) + '\n')
     return { dir, file, savedAt: Date.now() }
@@ -142,6 +255,15 @@ const ops = {
     fs.mkdirSync(target, { recursive: true })
     if (process.env.CODEBOARD_AGENT !== 'fake') shell.openPath(target)
     return { path: target }
+  },
+  async openFolder({ target } = {}) {
+    const dir = typeof target === 'string' ? path.resolve(target) : ''
+    if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error('Folder not found: ' + (target || ''))
+    if (process.env.CODEBOARD_AGENT !== 'fake') {
+      const err = await shell.openPath(dir)
+      if (err) throw new Error(err)
+    }
+    return { path: dir }
   },
   async pickCodebase() {
     const result = await dialog.showOpenDialog({

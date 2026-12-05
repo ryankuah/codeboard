@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  classifyPromptIntent,
   computeBoardGraph,
   findInlineLinks,
   formatCanvasLink,
+  isEmptyElement,
   mutateSelectionLink,
   normalizeBoard,
   parseCanvasHref,
+  relatedHighlights,
+  relationshipColor,
   removeElementLinksFromBody,
   removeQuestionFromBody,
 } from './canvas-model.ts'
@@ -273,4 +277,62 @@ test('extractBoardAction parses structured board action payloads', () => {
   assert.equal(parsed.title, 'Events')
   assert.equal(parsed.createElements?.length, 1)
   assert.match(parsed.createElements![0].body, /<p>Hello<\/p>/)
+})
+
+test('classifyPromptIntent routes questions to answers and commands to edits', () => {
+  const questions = [
+    'What does this card describe?',
+    'why is the toddler stage split this way',
+    'Can you explain how the auth flow works?',
+    'explain this',
+    'How many events are there?',
+    'Is this up to date?',
+    'tell me more about pacifiers',
+    'the timeline is from the WHO guidelines?',
+  ]
+  const edits = [
+    'give me a list of all of the events',
+    'Add a table of milestones',
+    'Can you add a timeline?',
+    'can we add a column for age',
+    'make this shorter',
+    'Why is this wrong? Fix it.',
+    'please rewrite the intro',
+    'what if we add a live weather widget',
+    'link the related events and tag them',
+    'A bar chart of sleep hours per month',
+    '',
+  ]
+  for (const q of questions) assert.equal(classifyPromptIntent(q), 'question', q)
+  for (const e of edits) assert.equal(classifyPromptIntent(e), 'edit', e)
+})
+
+test('isEmptyElement ignores whitespace-only bodies but keeps media, tables and widgets', () => {
+  assert.equal(isEmptyElement({ body: '' }), true)
+  assert.equal(isEmptyElement({ body: '<p></p>' }), true)
+  assert.equal(isEmptyElement({ body: '<p>  </p><p><br></p>' }), true)
+  assert.equal(isEmptyElement({ body: '<p>hi</p>' }), false)
+  assert.equal(isEmptyElement({ body: '<p><img src="board-asset://x.png"></p>' }), false)
+  assert.equal(isEmptyElement({ body: '<table><tbody><tr><td><p></p></td></tr></tbody></table>' }), false)
+  assert.equal(isEmptyElement({ body: '<div data-type="live-widget" data-code=""></div>' }), false)
+})
+
+test('relatedHighlights color-codes cards linked to and from the selected card', () => {
+  const link = (id: string, rel: string) =>
+    `<a data-canvas-link="true" href="el:${id}" data-target-id="${id}" data-rel="${rel}">${id}</a>`
+  const els = [
+    { id: 'stage', title: 'Stage', body: `<p>${link('pacifier', 'part of')} ${link('blankie', 'uses')}</p>`, x: 0, y: 0, width: 300, updatedAt: 1 },
+    { id: 'pacifier', title: 'Pacifier', body: '<p>x</p>', x: 0, y: 0, width: 300, updatedAt: 1 },
+    { id: 'blankie', title: 'Blankie', body: '<p>x</p>', x: 0, y: 0, width: 300, updatedAt: 1 },
+    { id: 'events', title: 'Events', body: `<p>${link('stage', 'is a')}</p>`, x: 0, y: 0, width: 300, updatedAt: 1 },
+    { id: 'lonely', title: 'Lonely', body: '<p>x</p>', x: 0, y: 0, width: 300, updatedAt: 1 },
+  ] as CanvasElement[]
+  const hl = relatedHighlights(computeBoardGraph(els), 'stage')
+  assert.deepEqual([...hl.keys()].sort(), ['blankie', 'events', 'pacifier'])
+  assert.equal(hl.get('pacifier')![0].direction, 'out')
+  assert.equal(hl.get('pacifier')![0].relationship, 'part of')
+  assert.equal(hl.get('events')![0].direction, 'in')
+  assert.notEqual(hl.get('pacifier')![0].color, hl.get('blankie')![0].color)
+  assert.equal(relationshipColor('Part Of'), relationshipColor('part of'))
+  assert.equal(relatedHighlights(computeBoardGraph(els), undefined).size, 0)
 })

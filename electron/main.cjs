@@ -8,17 +8,33 @@ const { registerAssets, serveAssets, SCHEME, BOARD_SCHEME } = require('./assets.
 
 registerAssets()
 
-app.setName('Codeboard Canvas')
+app.setName('Codeboard')
 if (process.env.CODEBOARD_DATA_DIR) {
   app.setPath('userData', process.env.CODEBOARD_DATA_DIR)
 } else {
-  // Keep this test branch in a completely separate data folder from existing Codeboard boards.
-  app.setPath('userData', path.join(app.getPath('appData'), 'Codeboard-Canvas-Test'))
+  app.setPath('userData', path.join(app.getPath('appData'), 'Codeboard'))
+  adoptPreviewData(path.join(app.getPath('appData'), 'Codeboard-Canvas-Test'), app.getPath('userData'))
+}
+
+// Builds before 0.3 kept canvas boards in a separate preview folder. Copy them over once.
+function adoptPreviewData(from, to) {
+  const fs = require('node:fs')
+  try {
+    if (fs.existsSync(path.join(to, 'canvas-projects.json'))) return
+    if (!fs.existsSync(path.join(from, 'canvas-projects.json'))) return
+    fs.mkdirSync(to, { recursive: true })
+    fs.copyFileSync(path.join(from, 'canvas-projects.json'), path.join(to, 'canvas-projects.json'))
+    if (fs.existsSync(path.join(from, 'boards'))) {
+      fs.cpSync(path.join(from, 'boards'), path.join(to, 'boards'), { recursive: true, force: false, errorOnExist: false })
+    }
+  } catch (e) {
+    console.error('Could not copy preview boards:', e)
+  }
 }
 
 function openWindow() {
   const window = new BrowserWindow({
-    title: 'Codeboard Canvas',
+    title: 'Codeboard',
     width: 1400,
     height: 920,
     minWidth: 820,
