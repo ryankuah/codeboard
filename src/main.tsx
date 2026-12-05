@@ -34,6 +34,7 @@ import {
   createBlankBoard,
   findInlineLinks,
   formatRelativeAge,
+  estimateCardHeight,
   isEmptyElement,
   mutateSelectionLink,
   normalizeBoard,
@@ -160,6 +161,8 @@ function App() {
   const [editingId, setEditingId] = useState<string>()
   const [autoFocusPromptId, setAutoFocusPromptId] = useState<string>()
   const [archiveOpen, setArchiveOpen] = useState(false)
+  const [writtenAt, setWrittenAt] = useState<Record<string, number>>({})
+  const [bornAt, setBornAt] = useState<Record<string, number>>({})
   const [busyElements, setBusyElements] = useState<Set<string>>(() => new Set())
   const [undoMap, setUndoMap] = useState<Record<string, string>>({})
 
@@ -870,31 +873,42 @@ function App() {
 
   const findFreeSpotNear = useCallback(
     (anchor: { x: number; y: number; width?: number } | undefined, width = 340, approxH = 220, extraOccupied: CanvasElement[] = []) => {
-      const existing = [...(boardRef.current?.elements.filter((e) => !e.archived) ?? []), ...extraOccupied]
+      // Real rendered heights where available, so tall cards (tables, images, charts) are not overlapped.
+      const heightOf = (el: CanvasElement) =>
+        document.querySelector<HTMLElement>(`article[data-element-id="${CSS.escape(el.id)}"]`)?.offsetHeight ??
+        el.height ??
+        estimateCardHeight(el.body, el.width)
+      const occupied = [...(boardRef.current?.elements.filter((e) => !e.archived) ?? []), ...extraOccupied].map((o) => ({
+        x: o.x,
+        y: o.y,
+        w: o.width,
+        h: heightOf(o),
+      }))
+      const gap = 32
       const collides = (cx: number, cy: number) =>
-        existing.some(
-          (other) =>
-            cx < other.x + other.width + 24 &&
-            cx + width + 24 > other.x &&
-            cy < other.y + (other.height ?? 260) + 24 &&
-            cy + approxH + 24 > other.y,
-        )
-      let x = Math.round((anchor?.x ?? 100) + (anchor?.width ?? 360) + 50)
-      let y = Math.round(anchor?.y ?? 100)
-      if (!collides(x, y)) return { x, y }
-      for (let ring = 0; ring < 14; ring++) {
-        for (const [dx, dy] of [
-          [0, (ring + 1) * 260],
-          [0, -(ring + 1) * 260],
-          [(ring + 1) * 380, 0],
-          [-(anchor ? (anchor.width ?? 360) + width + 100 : 420), ring * 260],
-        ]) {
-          const cx = Math.max(40, x + dx)
-          const cy = Math.max(40, y + dy)
-          if (!collides(cx, cy)) return { x: cx, y: cy }
+        occupied.some((o) => cx < o.x + o.w + gap && cx + width + gap > o.x && cy < o.y + o.h + gap && cy + approxH + gap > o.y)
+      const prefX = Math.round((anchor?.x ?? 100) + (anchor?.width ?? 360) + 48)
+      const prefY = Math.round(anchor?.y ?? 100)
+      if (!collides(prefX, prefY)) return { x: prefX, y: prefY }
+      // Nearest free spot on a 40px grid, preferring right of and below the anchor.
+      const step = 40
+      let best: { x: number; y: number } | undefined
+      let bestScore = Infinity
+      for (let gx = -40; gx <= 60; gx++) {
+        for (let gy = -30; gy <= 60; gy++) {
+          const dx = gx * step
+          const dy = gy * step
+          const score = Math.hypot(dx < 0 ? dx * 2.5 : dx, dy < 0 ? dy * 1.6 : dy * 1.1)
+          if (score >= bestScore) continue
+          const cx = prefX + dx
+          const cy = prefY + dy
+          if (!collides(cx, cy)) {
+            best = { x: cx, y: cy }
+            bestScore = score
+          }
         }
       }
-      return { x: x + 40, y: y + 40 }
+      return best ?? { x: prefX + 40, y: prefY + 40 }
     },
     [],
   )
@@ -1499,13 +1513,17 @@ function App() {
         const usedIds = new Set(b.elements.map((x) => x.id))
         const newlyCreated: CanvasElement[] = []
         const anchorEl = b.elements.find((x) => x.id === elementId) ?? el
+        // The anchor is about to get its new body; reserve that height (plus its AI bar) too.
+        if (result.body !== undefined) {
+          newlyCreated.push({ ...anchorEl, id: `__anchor-${anchorEl.id}`, height: estimateCardHeight(result.body, anchorEl.width) + 90 })
+        }
         let topZ = Math.max(1, ...b.elements.map((x) => x.z ?? 1))
 
         for (const spec of result.createElements ?? []) {
           const id = spec.id && !usedIds.has(spec.id) ? spec.id : uniqueElementId(spec.title, usedIds)
           usedIds.add(id)
           const width = spec.width ?? (spec.kind === 'chart' ? 500 : 350)
-          const pos = findFreeSpotNear(anchorEl, width, 220, newlyCreated)
+          const pos = findFreeSpotNear(anchorEl, width, estimateCardHeight(spec.body, width), newlyCreated)
           const created: CanvasElement = {
             id,
             title: spec.title,
@@ -1577,11 +1595,22 @@ function App() {
 
         return {
           ...b,
-          elements: [...finalElements, ...newlyCreated],
+          elements: [...finalElements, ...newlyCreated.filter((c) => !c.id.startsWith('__anchor-'))],
         }
       }, true)
 
       setUndoMap((old) => ({ ...old, ...undoUpdates }))
+      // New cards pop in one after another, then write themselves.
+      const at = Date.now()
+      const stagger = (i: number) => at + i * 230
+      setBornAt((old) => ({ ...old, ...Object.fromEntries(createdSummary.map((c, i) => [c.id, stagger(i)])) }))
+      setWrittenAt((old) => {
+        const next = { ...old }
+        if (result.body !== undefined && result.body !== previousBody) next[elementId] = at
+        for (const c of updatedSummary) next[c.id] = at
+        createdSummary.forEach((c, i) => (next[c.id] = stagger(i) + 120))
+        return next
+      })
       setStatusError('')
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
@@ -1617,6 +1646,8 @@ function App() {
     const created = createAndLinkElement(sourceElementId, selection, cleanTitle, 'part of')
     if (!created) return
     setSelectedId(created.id)
+    // Follow the new card so it is on screen while the AI fills it in.
+    window.setTimeout(() => canvasRef.current?.jumpTo(created.id), 60)
     const conn = activeConnectionOf(connStateRef.current)
     if (conn) {
       void submitCardPrompt({
@@ -2059,6 +2090,8 @@ function App() {
               questions={board.questions}
               initialViewport={board.viewport}
               selectedId={selectedId}
+              writtenAt={writtenAt}
+              bornAt={bornAt}
               editingId={editingId}
               autoFocusPromptId={autoFocusPromptId}
               hasConnection={Boolean(activeConn)}

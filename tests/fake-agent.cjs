@@ -46,7 +46,11 @@ function createFakeRunner() {
     return lines.join('\n').replace(/\n*$/, '\n')
   }
   // Scripted test fixture. Live providers receive the same plan context through runCli.
+  // Optional scripted replies (used by scripts/demo) that take precedence over the fixtures below.
+  const scripted = process.env.CODEBOARD_FAKE_SCRIPT ? require(process.env.CODEBOARD_FAKE_SCRIPT) : undefined
   const planTurn = (message) => {
+    const custom = scripted?.(message)
+    if (custom) return custom
     if (message.startsWith('MODE: CANVAS_QUESTION')) {
       const q = /User question:\n([\s\S]*)$/.exec(message)?.[1]?.trim() || ''
       const highlight = /Highlighted text: "([^"]+)"/.exec(message)?.[1] || ''

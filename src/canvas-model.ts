@@ -53,6 +53,22 @@ export function classifyPromptIntent(prompt: string): PromptIntent {
   return 'edit'
 }
 
+/** Rough rendered height of a card before it is on screen, used to place new cards without overlap. */
+export function estimateCardHeight(body: string, width = 360): number {
+  const html = body || ''
+  const text = htmlToPlainText(html.replace(/<div[^>]*data-type="[^"]*"[^>]*>[\s\S]*?<\/div>/gi, ' '))
+  const charsPerLine = Math.max(24, Math.round((width - 32) / 7.2))
+  const blocks = (html.match(/<(?:p|li|h[1-6]|blockquote|pre)\b/gi) ?? []).length
+  let h = 64 + Math.ceil(text.length / charsPerLine) * 21 + blocks * 8
+  h += (html.match(/<tr\b/gi) ?? []).length * 34
+  const imgs = (html.match(/<img\b/gi) ?? []).length
+  // Unknown aspect ratio: assume portrait (screens, mockups) so estimates err toward extra space.
+  h += imgs * Math.round((width - 32) * 1.5)
+  h += (html.match(/data-type="(?:canvas-viz|canvas-video)"/gi) ?? []).length * 230
+  for (const m of html.matchAll(/data-type="live-widget"[^>]*?data-height="(\d+)"/gi)) h += Number(m[1]) + 40
+  return Math.min(1400, Math.max(140, h))
+}
+
 /** True when a card has no meaningful content worth archiving (no text, table, media or widget). */
 export function isEmptyElement(el: Pick<CanvasElement, 'body'>): boolean {
   const body = el.body || ''

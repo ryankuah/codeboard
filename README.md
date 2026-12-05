@@ -1,70 +1,75 @@
 # Codeboard
 
-Codeboard is a desktop app for working out what you want to build. Describe an idea in your own words, and an AI planner helps you turn it into nodes and the relationships between them, which you explore and revise on one canvas.
+**Codeboard is a planning board for software ideas, so your plan isn't spread across chat threads.** Every part of a plan is a card on one open canvas. Cards link to each other by relationship. The coding agent you already use writes, edits and answers questions about any card, or any sentence in one. When you're ready to build, the plan is laid out in one place and hasn't scrolled away.
 
-We built Codeboard around the belief that as language models get better at writing code, the idea matters more. A model can build a button that says “I’ll take it.” You still have to decide what tapping it means. Does it ask the owner for permission, or does the item immediately belong to the person who tapped? Codeboard helps you work through questions like that and remember the answers as the project grows.
+![Codeboard demo: prompting a card, asking about a highlighted phrase, color-coded relationships, and a board filling with screens and charts](docs/demo.gif)
 
-## An example
+▶ [Watch the full-quality demo (MP4, 40 s)](docs/demo.mp4)
 
-Imagine a life simulation game. **Life** is the first node. Under it, **Phases of life** lists Toddler stage, and **Game systems** lists the Board and Events. Toddler stage has **Story arcs**: choose your name, pick a blankie in your favourite colour, first words and so on. Picking a blankie links to the Blankie under **Inventory**, with a note that it is added to your items.
+## Why Codeboard
 
-Each relationship is a category, never a verb. Inventory is a node too, so you can open it and see every node that puts something in your inventory: the Board, Favourite colour, Choose favourite toy and Parents give a book.
+**The code isn't the hard part anymore. The idea is.** Language models are getting very good at writing code. A model can build a button that says “I’ll take it” in seconds, but deciding what tapping it *means* is still up to you. Does it ask the owner first, or is the item claimed on the spot? What happens if the owner never replies? Who gets told? Those decisions are the product. Codeboard is where you work them out, keep them, and see how they connect.
 
-![The Life board with Toddler stage's story arcs open. Favourite colour links to Blankie under Inventory, and the Inventory node lists every node that uses it.](docs/images/life-board.png)
+**Chat threads are the wrong shape for planning.** In a thread, decisions scroll out of view, every new idea starts over in a new conversation, and it's hard to keep track of a long AI response. Codeboard keeps each idea as a card, links it to whatever it affects, and keeps the AI's answers next to the text they're about.
 
-## How it works
+**Ask about one part, quickly.** Highlight any sentence, table cell or list item and ask about just that. The answer is pinned right there as a purple highlight you can reopen and follow up on later. You don't need to scroll back, re-paste context, or start a new thread.
 
-- **Nodes and relationships.** A node has a title, a description and notes. Each of its relationships is a named category, such as Story arcs or Game systems, with a line on what it means for that node and the nodes it links to. Any node can link to any other.
-- **Categories are nodes.** A relationship is named after a node. Open that node to see every node that uses it, so Story arcs shows each phase's arcs and Inventory shows everything that adds an item.
-- **Build the view as you look.** The canvas starts with the nodes nothing links to, with every section closed. Click a section to bring out the nodes it links to. The same node can show up in several places, and selecting one marks every copy. The tree is rebuilt fresh each time you open the project.
-- **A free canvas.** Scroll or swipe with two fingers to pan in any direction, drag the empty background, and pinch or hold ⌘/Ctrl while scrolling to zoom at the pointer. There are no edges.
-- **Edit by hand.** **New node** adds a node on its own. Select a card to **Edit** its Markdown or add a **Relationship**, and use **+** on a section to add a node to it. Typing an existing title links that node instead of making a new one. Renaming a node updates every link to it, and deleting one removes its links.
-- **Think out loud.** Right-click a card to ask about that node, or right-click the empty board to ask about the whole plan. Press **/** to ask about the selected card. Turn on **New node** in that box to describe a node linked from the card. Add something you forgot, change your mind, or ask what you might be missing. You can keep talking while the planner works. Corrections steer the relevant request, dependent questions wait for its answer, and separate ideas run in parallel.
-- **Planner activity.** A see-through panel at the top left of the board shows the requests being worked on. Expand it to see every request with its answer, suggestions and conflicts. Select a request to mark every node it changed on the board. Press Escape to clear the marks.
-- **Nothing is inherited.** A node that uses something links to it. The planner follows links in both directions when checking what a change would affect.
-- **Zoom out.** Below half size, cards shrink to their titles and section names, which still open.
-- **Show it.** Drop, paste or choose an image for a card, or ask the planner for a chart, flow or mockup. Visuals are small HTML pages that run on the card without network access. Select the card to use one, or enlarge it.
-- **Review suggestions on the board.** The planner's suggestions appear on the board where they would go: new nodes in green, changes in blue, removals in red, each with **Accept** and **Reject**. Edits that only work together, such as a new node and the link to it, are accepted or rejected together. Answers and conflicts appear in the planner activity. For a conflict with an earlier decision, choose a resolution or write your own, then **Update proposal**. Other proposals stay ready unless something they rely on changed.
+**Your ideas, organized as you go.** Link cards with relationships like *part of*, *is a*, *uses* or *leads to*. Select a card and every connected card lights up, color-coded by relationship. Tags are worked out from those links. For example, a card that is *part of* Toddler Stage and *is a* Event is tagged **Toddler Event**.
+
+## What you can do
+
+- **Prompt any card like your coding agent.** Select a card and type in the AI bar under it. There's one prompt box, and Codeboard works out what you want: questions get answers in the card's prompt history, and requests like “add a table of states” or “give me a list of all the events” edit the board. AI-written text types itself into the card, and new cards pop in beside it.
+- **Highlight and ask.** Right-click selected text and choose **Ask AI…**. The answer is pinned where you asked, with follow-ups in the same window. **Develop into new card (AI)** turns the selected phrase into a linked card and fills it in.
+- **Link and relate.** Turn text into a blue link to another card, with a named relationship. Click it to open the card in a movable preview window, or jump to it.
+- **Cards that hold anything, editable in place.** Double-click to edit text, headings, lists and tables directly, with no Markdown to manage. Add images and videos, or ask for bar charts, timelines, flows, or live HTML/API widgets that run inside the card.
+- **A free canvas.** Pan, zoom, and double-click empty space to add a card. **New card** in the top-right does the same.
+- **Projects and boards.** Group boards under projects in the sidebar. Right-click a project to **Open folder**, **Set folder…**, **Rename** or **Delete** it.
+- **Nothing gets lost.** Every AI change keeps a **Restore** point in the card's prompt history. Archived cards can be restored from the **Archive** drawer. Empty cards are deleted rather than archived.
+
+## Requirements: Codex or Claude Code
+
+**Codeboard runs the coding agent CLI you already have, so install one before you start.** It never calls a model API itself, and it has no account or API key of its own. It starts your local CLI and uses your existing sign-in, plan and model choices.
+
+| Agent | Install | Then |
+| --- | --- | --- |
+| [Codex CLI](https://github.com/openai/codex) | `npm install -g @openai/codex` | Run `codex` once and sign in |
+| [Claude Code](https://docs.claude.com/en/docs/claude-code) | `npm install -g @anthropic-ai/claude-code` | Run `claude` once and sign in |
+
+In Codeboard, choose **Add connection** at the bottom of the sidebar, pick your agent, and choose a model. When a project is linked to a code folder, the agent can **read** that code to inform its answers. It runs read-only (Codex in its `read-only` sandbox, and Claude Code limited to read, glob and grep), so it never changes your code.
 
 ## Install on macOS
 
-Download the DMG for your Mac from [GitHub Releases](https://github.com/ryankuah/codeboard/releases/latest). Choose **arm64** for Apple Silicon or **x64** for Intel. Open the disk image and drag **Codeboard** into **Applications**. The latest release can be behind this README. To use the newest changes, run Codeboard from source.
-
-The app uses Git and a local agent CLI. Install Git and a supported agent CLI. Choose **Add connection**, select your provider, and finish sign-in if prompted. Codeboard reuses your CLI’s existing sign-in when available. Codeboard checks for updates when it opens. You can also choose **Help → Check for Updates…**.
+Download the DMG for your Mac from [GitHub Releases](https://github.com/ryankuah/codeboard/releases/latest). Choose **arm64** for Apple Silicon or **x64** for Intel. Open it and drag **Codeboard** into **Applications**. Codeboard checks for updates when it opens, and you can also choose **Help → Check for Updates…**.
 
 ## Run from source
 
-From a checkout of this repository, install Node.js 24 or later, Git, and one supported agent CLI (Codex or Claude Code). Start the app with these commands.
+Install Node.js 24 or later and one of the agent CLIs above, then run:
 
 ```sh
 npm install
 npm start
 ```
 
-Choose **Create first node**, give it a name, and use **Add connection** to choose your provider and model. Open **Planner** and describe what you have in mind.
+## Where your boards live
 
-Codeboard stores your plan locally as Markdown. Each node is a folder with a `README.md`, and every `##` heading other than Notes is a relationship listing the nodes it links to. Images and HTML visuals sit beside the README, and Git snapshots preserve the plan’s history.
+Boards are saved as JSON with their images and videos next to them:
 
-### Plans inside a project
+- **Projects linked to a code folder** keep their boards inside that folder, at `<your-repo>/.codeboard/boards/<board>/`. The `.codeboard` folder contains its own `.gitignore` (`*`), so **Git never tracks it**. Your plan sits beside the code it describes and never shows up in commits or diffs. Set or change the folder by right-clicking the project. Boards move with it.
+- **Other projects** keep their boards in the app's data folder (`~/Library/Application Support/Codeboard/boards` on macOS).
 
-A plan can live in the `.codeboard` folder of the code it describes, so it is committed with that code. Link a project by adding its folder to `projects.json` in the app’s data folder (`~/Library/Application Support/Codeboard` on macOS), keyed by the project’s id:
-
-```json
-{ "5f0e87a0-13d1-4e1c-8fec-a0deccc878ac": "/path/to/your/project" }
-```
-
-The plan’s snapshot history stays in the app’s data folder, so it never adds commits to your project.
-
-A linked plan shows whether each node has been built. A teal stripe means implemented, amber means the node changed since it was implemented, and violet means it has not been implemented. Select a card and choose **Implemented** when its code is done, or **Mark all implemented**. The record is `.codeboard/implemented.json`, which maps each node folder to the `git hash-object` id its README had when it was built. A coding agent can update that file when it finishes a node.
+Click the folder pill at the bottom of the sidebar to open the current board's folder in Finder.
 
 ## Development
 
 ```sh
 npm test              # Unit tests
 npm run build         # Type-check and build the app
-npm run test:desktop  # Electron tests with a temporary profile and scripted provider
+npm run test:desktop  # Electron end-to-end test with a temporary profile and a scripted agent
+npm run demo          # Re-record docs/demo.mp4 and docs/demo.gif (needs ffmpeg)
 ```
+
+The demo is recorded from the real app, driven by Playwright with scripted AI replies from [`scripts/demo/agent-script.cjs`](scripts/demo/agent-script.cjs).
 
 ### Build a macOS release
 
-On a Mac with a Developer ID Application certificate, set `APPLE_KEYCHAIN_PROFILE` to your saved `notarytool` profile and run `npm run dist:mac`. The build signs and notarizes both architectures. It writes the drag-to-install DMGs, the updater ZIPs and their blockmaps, and `latest-mac.yml` to `release/`. Publish those files together on the GitHub release tagged `v<package version>` so installed copies can find the update.
+On a Mac with a Developer ID Application certificate, set `APPLE_KEYCHAIN_PROFILE` to your saved `notarytool` profile and run `npm run dist:mac`. This signs and notarizes both architectures and writes the DMGs, the updater ZIPs with their blockmaps, and `latest-mac.yml` to `release/`. Upload all of them to the GitHub release tagged `v<package version>` so installed copies can find the update.

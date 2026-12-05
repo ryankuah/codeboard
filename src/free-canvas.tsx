@@ -26,6 +26,8 @@ export function FreeCanvas({
   questions,
   initialViewport,
   selectedId,
+  writtenAt,
+  bornAt,
   editingId,
   autoFocusPromptId,
   hasConnection,
@@ -65,6 +67,8 @@ export function FreeCanvas({
   questions: Record<string, QuestionThread>
   initialViewport?: ViewportState
   selectedId?: string
+  writtenAt?: Record<string, number>
+  bornAt?: Record<string, number>
   editingId?: string
   autoFocusPromptId?: string
   hasConnection: boolean
@@ -381,6 +385,8 @@ export function FreeCanvas({
               element={el}
               graphInfo={info}
               related={related}
+              writtenAt={writtenAt?.[el.id]}
+              bornAt={bornAt?.[el.id]}
               elementsById={elementsById}
               questions={questions}
               scale={vp.scale}

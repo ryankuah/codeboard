@@ -25,6 +25,7 @@ import type { CanvasElement, ElementGraphInfo, QuestionThread, RelatedHighlight,
 import { RichBody } from './rich-body'
 import type { LinkActivation } from './rich-body'
 import { RichEditor } from './rich-editor'
+import { useWritingReveal } from './writing-reveal'
 
 export type ElementContextRequest = {
   elementId: string
@@ -99,6 +100,8 @@ export function ElementCard({
   element,
   graphInfo,
   related,
+  writtenAt,
+  bornAt,
   elementsById,
   questions,
   scale,
@@ -135,6 +138,10 @@ export function ElementCard({
   graphInfo?: ElementGraphInfo
   /** Set when another card is selected and links to/from this one. */
   related?: RelatedHighlight[]
+  /** When the AI last wrote this card's body; drives the typing reveal. */
+  writtenAt?: number
+  /** When the AI created this card; drives a short pop-in. */
+  bornAt?: number
   elementsById: Map<string, CanvasElement>
   questions: Record<string, QuestionThread>
   scale: number
@@ -179,6 +186,8 @@ export function ElementCard({
   const cardRef = useRef<HTMLElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const promptInputRef = useRef<HTMLInputElement>(null)
+  const viewRef = useRef<HTMLDivElement>(null)
+  useWritingReveal(viewRef, editing ? undefined : writtenAt)
   const savedSelRef = useRef<{ selection: SelectionTarget; rect: DOMRect; at: number } | null>(null)
 
   const snapshotSelection = () => {
@@ -337,6 +346,7 @@ export function ElementCard({
     onSubmitPrompt(clean)
   }
 
+  const justBorn = bornAt !== undefined && Date.now() - bornAt < 2500
   const KindIcon = element.kind === 'chart' ? Table2 : element.kind === 'concept' ? Shapes : FileText
   const derivedTags = graphInfo?.derivedTags ?? []
   const incoming = graphInfo?.incoming ?? []
@@ -358,6 +368,7 @@ export function ElementCard({
         dropping ? 'dropping' : '',
         aiBusy ? 'ai-busy' : '',
         related?.length && !selected ? 'related' : '',
+        justBorn ? 'ai-born' : '',
       ]
         .filter(Boolean)
         .join(' ')}
@@ -369,6 +380,7 @@ export function ElementCard({
         width: element.width,
         zIndex: (element.z ?? 1) + (selected ? 25 : 0) + (dragging ? 100 : 0),
         ...(related?.length && !selected ? ({ '--rel-color': related[0].color } as React.CSSProperties) : {}),
+        ...(justBorn ? ({ '--pop-delay': `${Math.max(0, bornAt! - Date.now())}ms` } as React.CSSProperties) : {}),
       }}
       onPointerDown={(e) => {
         e.stopPropagation()
@@ -598,6 +610,7 @@ export function ElementCard({
           />
         ) : (
           <div
+            ref={viewRef}
             className="ccard-view"
             onDoubleClick={(e) => {
               if ((e.target as HTMLElement).closest('a, button, iframe, video')) return

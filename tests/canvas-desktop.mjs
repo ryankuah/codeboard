@@ -178,6 +178,7 @@ try {
   await shot(page, '02-ai-dock-history-and-widget', 250)
 
   // A question in the same bar is answered in the history instead of editing the card.
+  await toddlerCard.locator('.ai-writing').waitFor({ state: 'detached', timeout: 10_000 })
   const bodyBeforeQuestion = await toddlerCard.locator('.rich-body').first().innerHTML()
   await dockInput.fill('What is this stage about?')
   await dockInput.press('Enter')
