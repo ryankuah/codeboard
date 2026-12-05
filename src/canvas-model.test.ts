@@ -5,13 +5,15 @@ import {
   findInlineLinks,
   formatCanvasLink,
   mutateSelectionLink,
+  normalizeBoard,
   parseCanvasHref,
   removeElementLinksFromBody,
   removeQuestionFromBody,
 } from './canvas-model.ts'
 import type { CanvasElement } from './canvas-model.ts'
+import { isHtmlBody, markdownToCanvasHtml, parseVideoUrl } from './html-codec.ts'
 import { createToddlerStageBoard } from './seed-toddler.ts'
-import { extractEditedBody } from './canvas-ai.ts'
+import { extractBoardAction, extractEditedBody } from './canvas-ai.ts'
 
 test('parses and formats element links, question highlights, and combined anchors', () => {
   const elOnly = parseCanvasHref('el:your-new-pacifier', 'part of')
@@ -155,4 +157,120 @@ test('seeded Toddler Stage board has valid internal links, Q&A threads, and deri
 test('extractEditedBody unwraps marker delimiters cleanly', () => {
   const raw = 'Sure, here is the updated note:\n<<<UPDATED_ELEMENT>>>\n# Updated\n\n- Line 1\n<<<END_ELEMENT>>>\n'
   assert.equal(extractEditedBody(raw), '# Updated\n\n- Line 1')
+})
+
+test('HTML bodies support inline table-cell linking, Q&A merging, and unlinking', () => {
+  const html = [
+    '<table><thead><tr><th><p>Age</p></th><th><p>Event</p></th></tr></thead>',
+    '<tbody><tr><td><p>4-6 mo</p></td><td><p>New pacifier</p></td></tr></tbody></table>',
+  ].join('')
+
+  assert.equal(isHtmlBody(html), true)
+
+  const linked = mutateSelectionLink(
+    html,
+    { mode: 'rendered', text: 'New pacifier', prefix: '4-6 mo', suffix: '' },
+    { targetId: 'pacifier', relationship: 'part of' },
+  )
+  assert.equal(linked.matched, true)
+  const links = findInlineLinks(linked.body)
+  assert.equal(links.length, 1)
+  assert.equal(links[0].format, 'html')
+  assert.equal(links[0].parsed.targetId, 'pacifier')
+  assert.equal(links[0].parsed.relationship, 'part of')
+
+  const combined = mutateSelectionLink(
+    linked.body,
+    { mode: 'anchor', anchorIndex: 0, text: 'New pacifier' },
+    { addQaId: 'qa-99' },
+  )
+  assert.equal(combined.matched, true)
+  const both = findInlineLinks(combined.body)
+  assert.equal(both[0].parsed.kind, 'both')
+  assert.deepEqual(both[0].parsed.qaIds, ['qa-99'])
+
+  const qRemoved = removeQuestionFromBody(combined.body, 'qa-99')
+  assert.equal(findInlineLinks(qRemoved)[0].parsed.kind, 'element')
+
+  const elRemoved = removeElementLinksFromBody(combined.body, 'pacifier')
+  assert.equal(findInlineLinks(elRemoved)[0].parsed.kind, 'question')
+  assert.deepEqual(findInlineLinks(elRemoved)[0].parsed.qaIds, ['qa-99'])
+})
+
+test('archived elements are excluded from active board derived tags and normalizeBoard upgrades Markdown to HTML', () => {
+  const elements: CanvasElement[] = [
+    {
+      id: 'stage',
+      title: 'Toddler Stage',
+      body: '<p><a data-canvas-link="true" href="el:ev1" data-target-id="ev1" data-rel="part of">Ev1</a></p>',
+      x: 0,
+      y: 0,
+      width: 400,
+      updatedAt: 1,
+    },
+    {
+      id: 'events',
+      title: 'Events',
+      archived: true,
+      body: '<p><a data-canvas-link="true" href="el:ev1" data-target-id="ev1" data-rel="is a">Ev1</a></p>',
+      x: 400,
+      y: 0,
+      width: 300,
+      updatedAt: 1,
+    },
+    {
+      id: 'ev1',
+      title: 'Ev1',
+      body: 'Plain markdown line',
+      x: 800,
+      y: 0,
+      width: 300,
+      updatedAt: 1,
+    },
+  ]
+
+  const graph = computeBoardGraph(elements)
+  assert.deepEqual(graph.get('ev1')?.derivedTags, ['Toddler'])
+
+  const normalized = normalizeBoard({
+    version: 1,
+    id: 'b1',
+    name: 'B1',
+    elements,
+    questions: {},
+    createdAt: 1,
+    updatedAt: 1,
+  })
+  assert.equal(isHtmlBody(normalized.elements[2].body), true)
+  assert.match(normalized.elements[2].body, /<p>Plain markdown line<\/p>/)
+})
+
+test('markdownToCanvasHtml converts tables, charts, videos, and parseVideoUrl recognizes embeds', () => {
+  const html = markdownToCanvasHtml('```bar\nA | 5\nB | 9\n```\n\n![Demo](clip.mp4)')
+  assert.match(html, /data-type="canvas-viz"/)
+  assert.match(html, /data-type="canvas-video"/)
+
+  const yt = parseVideoUrl('https://youtu.be/dQw4w9WgXcQ')
+  assert.equal(yt?.kind, 'embed')
+  assert.match(yt?.src || '', /youtube-nocookie\.com\/embed\/dQw4w9WgXcQ/)
+})
+
+test('extractBoardAction parses structured board action payloads', () => {
+  const raw = [
+    'Here you go:',
+    '<<<BOARD_ACTION>>>',
+    JSON.stringify({
+      summary: 'Listed 2 events',
+      title: 'Events',
+      kind: 'concept',
+      body: '<ul><li><p><a data-canvas-link="true" href="el:a" data-target-id="a" data-rel="is a">A</a></p></li></ul>',
+      createElements: [{ title: 'Extra', body: 'Hello' }],
+    }),
+    '<<<END_BOARD_ACTION>>>',
+  ].join('\n')
+  const parsed = extractBoardAction(raw)
+  assert.equal(parsed.summary, 'Listed 2 events')
+  assert.equal(parsed.title, 'Events')
+  assert.equal(parsed.createElements?.length, 1)
+  assert.match(parsed.createElements![0].body, /<p>Hello<\/p>/)
 })

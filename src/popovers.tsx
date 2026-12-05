@@ -5,6 +5,7 @@
 // 4. Inline AI agent prompt box (Ask question vs Edit element)
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArchiveRestore,
   ArrowUpRight,
   Check,
   Copy,
@@ -25,6 +26,7 @@ import {
 import type { CanvasElement, ElementGraphInfo, QuestionThread } from './canvas-model'
 import { RichBody } from './rich-body'
 import type { LinkActivation } from './rich-body'
+import { RichEditor } from './rich-editor'
 
 export function clampWindowPosition(
   anchor: { x: number; y: number; width?: number; height?: number },
@@ -353,6 +355,7 @@ export function PeekWindow({
   onResize,
   onClose,
   onJump,
+  onRestoreArchived,
   onUpdateElement,
   onNestedActivate,
   onAskFollowUp,
@@ -375,6 +378,7 @@ export function PeekWindow({
   onResize: (width: number) => void
   onClose: () => void
   onJump: (targetId: string) => void
+  onRestoreArchived?: (targetId: string) => void
   onUpdateElement: (id: string, patch: Partial<Pick<CanvasElement, 'title' | 'body'>>) => void
   onNestedActivate: (act: LinkActivation) => void
   onAskFollowUp: (qaId: string, text: string) => void
@@ -388,6 +392,7 @@ export function PeekWindow({
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const [editingCopy, setEditingCopy] = useState(false)
+  const [tagsExpanded, setTagsExpanded] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [resizing, setResizing] = useState(false)
   const [followUp, setFollowUp] = useState('')
@@ -395,6 +400,7 @@ export function PeekWindow({
 
   useEffect(() => {
     setEditingCopy(false)
+    setTagsExpanded(false)
   }, [win.targetId])
 
   const startWindowDrag = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -495,22 +501,48 @@ export function PeekWindow({
                 <GripVertical size={13} />
               </span>
               <strong className="peek-title">{targetEl.title}</strong>
+              {targetEl.archived && <span className="peek-rel-badge archived">Archived</span>}
               {win.relationship && <span className="peek-rel-badge">{win.relationship}</span>}
             </div>
             <div className="peek-head-actions">
-              <button
-                type="button"
-                className="jump-btn"
-                title={`Jump viewport to ${targetEl.title}`}
-                onClick={() => onJump(targetEl.id)}
-              >
-                <ArrowUpRight size={13} />
-                Jump
-              </button>
+              {(targetGraph?.derivedTags.length ?? 0) + (targetGraph?.incoming.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  className={`tag-toggle-btn${tagsExpanded ? ' active' : ''}`}
+                  aria-expanded={tagsExpanded}
+                  aria-label={`Toggle tags for ${targetEl.title} in preview`}
+                  title={tagsExpanded ? 'Hide tags' : 'Show tags & relationships'}
+                  onClick={() => setTagsExpanded((v) => !v)}
+                >
+                  <Tag size={11} />
+                  <span>{targetGraph!.derivedTags.length || targetGraph!.incoming.length}</span>
+                </button>
+              )}
+              {targetEl.archived && onRestoreArchived ? (
+                <button
+                  type="button"
+                  className="jump-btn"
+                  title={`Restore ${targetEl.title} back to canvas`}
+                  onClick={() => onRestoreArchived(targetEl.id)}
+                >
+                  <ArchiveRestore size={13} />
+                  Restore
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="jump-btn"
+                  title={`Jump viewport to ${targetEl.title}`}
+                  onClick={() => onJump(targetEl.id)}
+                >
+                  <ArrowUpRight size={13} />
+                  Jump
+                </button>
+              )}
               <button
                 type="button"
                 className={`iconbtn${editingCopy ? ' active' : ''}`}
-                title={editingCopy ? 'Done editing' : 'Edit element in window'}
+                title={editingCopy ? 'Done editing' : 'Edit element directly'}
                 aria-label={editingCopy ? 'Done editing preview' : `Edit ${targetEl.title} in preview`}
                 onClick={() => setEditingCopy((v) => !v)}
               >
@@ -522,7 +554,7 @@ export function PeekWindow({
             </div>
           </div>
 
-          {(targetGraph?.derivedTags.length ?? 0) > 0 && (
+          {tagsExpanded && (targetGraph?.derivedTags.length ?? 0) + (targetGraph?.incoming.length ?? 0) > 0 && (
             <div className="peek-tags">
               {targetGraph!.derivedTags.map((tag) => (
                 <span key={tag} className="derived-tag">
@@ -539,15 +571,24 @@ export function PeekWindow({
             </div>
           )}
 
-          <div className="peek-scroll">
+          <div
+            className="peek-scroll"
+            onDoubleClick={(e) => {
+              if (editingCopy || (e.target as HTMLElement).closest('a, button, iframe, video')) return
+              setEditingCopy(true)
+            }}
+          >
             {editingCopy ? (
-              <textarea
-                autoFocus
-                className="ccard-textarea peek-textarea"
-                aria-label={`Edit ${targetEl.title}`}
-                value={targetEl.body}
-                rows={Math.min(16, Math.max(6, targetEl.body.split('\n').length + 1))}
-                onChange={(e) => onUpdateElement(targetEl.id, { body: e.target.value })}
+              <RichEditor
+                boardId={boardId}
+                elementId={targetEl.id}
+                elementTitle={targetEl.title}
+                body={targetEl.body}
+                elementsById={elementsById}
+                compact
+                onChange={(nextHtml) => onUpdateElement(targetEl.id, { body: nextHtml })}
+                onDone={() => setEditingCopy(false)}
+                onActivateLink={onNestedActivate}
               />
             ) : (
               <RichBody

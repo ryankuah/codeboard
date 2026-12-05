@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
+  Archive,
+  ArchiveRestore,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -35,6 +37,7 @@ import {
   findInlineLinks,
   formatRelativeAge,
   mutateSelectionLink,
+  normalizeBoard,
   PROJECT_COLORS,
   removeElementLinksFromBody,
   removeQuestionFromBody,
@@ -46,14 +49,16 @@ import type {
   BoardSummary,
   CanvasElement,
   CanvasProject,
+  CardPromptEntry,
   ElementKind,
   QuestionThread,
   SelectionTarget,
   ViewportState,
 } from './canvas-model'
+import { ensureHtmlBody, escapeAttr, escapeHtml, formatHtmlCanvasLink } from './html-codec'
 import { createLifeProject, createToddlerStageBoard, LIFE_CODEBASE_DEFAULT } from './seed-toddler'
 import { boardStore, openExternalUrl } from './board-bridge'
-import { runCanvasEdit, runCanvasQuestion } from './canvas-ai'
+import { runCanvasBoardAction, runCanvasQuestion } from './canvas-ai'
 import { FreeCanvas } from './free-canvas'
 import type { FreeCanvasHandle } from './free-canvas'
 import type { ElementContextRequest } from './element-card'
@@ -115,11 +120,14 @@ type ActiveAiPrompt = {
 }
 
 const CHART_TEMPLATE = [
-  '| Column | Detail |',
-  '| --- | --- |',
-  '| Row 1 | Highlight text and right-click to link |',
-  '| Row 2 | Add relationships like `part of` or `is a` |',
-].join('\n')
+  '<table>',
+  '<thead><tr><th><p>Column</p></th><th><p>Detail</p></th></tr></thead>',
+  '<tbody>',
+  '<tr><td><p>Row 1</p></td><td><p>Double-click any cell to edit directly</p></td></tr>',
+  '<tr><td><p>Row 2</p></td><td><p>Highlight text and right-click to link or ask AI</p></td></tr>',
+  '</tbody>',
+  '</table>',
+].join('')
 
 function folderBaseName(p?: string): string {
   if (!p) return ''
@@ -152,6 +160,8 @@ function App() {
 
   const [selectedId, setSelectedId] = useState<string>()
   const [editingId, setEditingId] = useState<string>()
+  const [autoFocusPromptId, setAutoFocusPromptId] = useState<string>()
+  const [archiveOpen, setArchiveOpen] = useState(false)
   const [busyElements, setBusyElements] = useState<Set<string>>(() => new Set())
   const [undoMap, setUndoMap] = useState<Record<string, string>>({})
 
@@ -199,8 +209,8 @@ function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (contextMenu || linkPicker || aiPrompt || connectionsOpen) return
-      if ((e.target as HTMLElement)?.closest('input, textarea')) return
+      if (contextMenu || linkPicker || aiPrompt || connectionsOpen || archiveOpen) return
+      if ((e.target as HTMLElement)?.closest('input, textarea, [contenteditable="true"]')) return
       setPeekWindows((old) => {
         if (!old.length) return old
         const top = old.reduce((a, b) => (b.z > a.z ? b : a), old[0])
@@ -209,7 +219,7 @@ function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [contextMenu, linkPicker, aiPrompt, connectionsOpen])
+  }, [contextMenu, linkPicker, aiPrompt, connectionsOpen, archiveOpen])
 
   const persistProjects = useCallback(async (nextProjects: CanvasProject[]) => {
     setProjects(nextProjects)
@@ -233,7 +243,7 @@ function App() {
           projectId: next.projectId,
           name: next.name,
           updatedAt: next.updatedAt,
-          elementCount: next.elements.length,
+          elementCount: next.elements.filter((e) => !e.archived).length,
           codebasePath: next.codebasePath,
         }
         const exists = prev.some((b) => b.id === next.id)
@@ -367,7 +377,8 @@ function App() {
             /* ignore */
           }
           const targetId = summaries.some((b) => b.id === wantedId) ? wantedId : summaries[0].id
-          loaded = await boardStore.read(targetId)
+          const rawLoaded = await boardStore.read(targetId)
+          loaded = rawLoaded ? normalizeBoard(rawLoaded) : null
         }
 
         if (!cancelled && loaded) {
@@ -411,11 +422,14 @@ function App() {
   const openBoard = async (id: string) => {
     if (!boardStore.available() || board?.id === id) return
     if (boardRef.current) await persistBoardNow(boardRef.current)
-    const next = await boardStore.read(id)
-    if (!next) return
+    const rawNext = await boardStore.read(id)
+    if (!rawNext) return
+    const next = normalizeBoard(rawNext)
     setBoard(next)
     setSelectedId(undefined)
     setEditingId(undefined)
+    setAutoFocusPromptId(undefined)
+    setArchiveOpen(false)
     setPeekWindows([])
     setLinkPicker(null)
     setAiPrompt(null)
@@ -547,6 +561,11 @@ function App() {
   const effectiveCodebasePath = activeProject?.codebasePath || board?.codebasePath
 
   const elements = board?.elements ?? []
+  const activeElements = useMemo(() => elements.filter((e) => !e.archived), [elements])
+  const archivedElements = useMemo(
+    () => elements.filter((e) => e.archived).sort((a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt)),
+    [elements],
+  )
   const elementsById = useMemo(() => new Map(elements.map((e) => [e.id, e])), [elements])
   const graph = useMemo(() => computeBoardGraph(elements), [elements])
   const allRelationships = useMemo(() => collectBoardRelationships(elements), [elements])
@@ -748,12 +767,48 @@ function App() {
     [mutateBoard],
   )
 
+  const findFreeSpotNear = useCallback(
+    (anchor: { x: number; y: number; width?: number } | undefined, width = 340, approxH = 220, extraOccupied: CanvasElement[] = []) => {
+      const existing = [...(boardRef.current?.elements.filter((e) => !e.archived) ?? []), ...extraOccupied]
+      const collides = (cx: number, cy: number) =>
+        existing.some(
+          (other) =>
+            cx < other.x + other.width + 24 &&
+            cx + width + 24 > other.x &&
+            cy < other.y + (other.height ?? 260) + 24 &&
+            cy + approxH + 24 > other.y,
+        )
+      let x = Math.round((anchor?.x ?? 100) + (anchor?.width ?? 360) + 50)
+      let y = Math.round(anchor?.y ?? 100)
+      if (!collides(x, y)) return { x, y }
+      for (let ring = 0; ring < 14; ring++) {
+        for (const [dx, dy] of [
+          [0, (ring + 1) * 260],
+          [0, -(ring + 1) * 260],
+          [(ring + 1) * 380, 0],
+          [-(anchor ? (anchor.width ?? 360) + width + 100 : 420), ring * 260],
+        ]) {
+          const cx = Math.max(40, x + dx)
+          const cy = Math.max(40, y + dy)
+          if (!collides(cx, cy)) return { x: cx, y: cy }
+        }
+      }
+      return { x: x + 40, y: y + 40 }
+    },
+    [],
+  )
+
   const createElementAt = useCallback(
-    (x: number, y: number, kind: ElementKind = 'note', title?: string, body?: string) => {
+    (
+      x: number,
+      y: number,
+      kind: ElementKind = 'note',
+      opts?: { title?: string; body?: string; focusPrompt?: boolean; startEditing?: boolean },
+    ) => {
       const cur = boardRef.current
       if (!cur) return undefined
       const defaultTitle =
-        title || (kind === 'chart' ? 'New Chart' : kind === 'concept' ? 'New Concept' : 'New Note')
+        opts?.title || (kind === 'chart' ? 'New Chart' : kind === 'concept' ? 'New Concept' : 'New Card')
       const id = uniqueElementId(
         defaultTitle,
         cur.elements.map((e) => e.id),
@@ -764,20 +819,66 @@ function App() {
         kind,
         x: Math.round(x),
         y: Math.round(y),
-        width: kind === 'chart' ? 520 : 340,
+        width: kind === 'chart' ? 520 : 380,
         z: maxZ() + 1,
-        body: body ?? (kind === 'chart' ? CHART_TEMPLATE : ''),
+        body: opts?.body ?? (kind === 'chart' ? CHART_TEMPLATE : ''),
         updatedAt: Date.now(),
       }
       mutateBoard((b) => ({ ...b, elements: [...b.elements, el] }), true)
       setSelectedId(id)
-      setEditingId(id)
+      if (opts?.startEditing) {
+        setEditingId(id)
+        setAutoFocusPromptId(undefined)
+      } else {
+        setEditingId(undefined)
+        setAutoFocusPromptId(opts?.focusPrompt ? id : undefined)
+      }
       return el
     },
     [mutateBoard],
   )
 
-  const deleteElement = useCallback(
+  const archiveElement = useCallback(
+    (id: string) => {
+      const now = Date.now()
+      mutateBoard(
+        (cur) => ({
+          ...cur,
+          elements: cur.elements.map((e) =>
+            e.id === id ? { ...e, archived: true, archivedAt: now, updatedAt: now } : e,
+          ),
+        }),
+        true,
+      )
+      if (selectedId === id) setSelectedId(undefined)
+      if (editingId === id) setEditingId(undefined)
+      if (autoFocusPromptId === id) setAutoFocusPromptId(undefined)
+    },
+    [mutateBoard, selectedId, editingId, autoFocusPromptId],
+  )
+
+  const restoreElement = useCallback(
+    (id: string) => {
+      const now = Date.now()
+      mutateBoard(
+        (cur) => {
+          const top = Math.max(1, ...cur.elements.map((e) => e.z ?? 1))
+          return {
+            ...cur,
+            elements: cur.elements.map((e) =>
+              e.id === id ? { ...e, archived: false, archivedAt: undefined, z: top + 1, updatedAt: now } : e,
+            ),
+          }
+        },
+        true,
+      )
+      setSelectedId(id)
+      window.setTimeout(() => canvasRef.current?.jumpTo(id), 40)
+    },
+    [mutateBoard],
+  )
+
+  const permanentlyDeleteElement = useCallback(
     (id: string) => {
       mutateBoard((cur) => {
         const remainingQuestions: Record<string, QuestionThread> = {}
@@ -823,7 +924,17 @@ function App() {
           const bytes = new Uint8Array(await f.arrayBuffer())
           const { filename } = await boardStore.attachAsset(cur.id, f.name, bytes)
           const label = f.name.replace(/\.[^.]+$/, '')
-          snippets.push(`![${label}](${filename})`)
+          if (/\.html?$/i.test(filename)) {
+            snippets.push(
+              `<div data-type="live-widget" data-asset="${escapeAttr(filename)}" data-title="${escapeAttr(label)}" data-height="260"></div>`,
+            )
+          } else if (/\.(mp4|webm|mov|m4v|ogv)$/i.test(filename)) {
+            snippets.push(
+              `<div data-type="canvas-video" data-src="${escapeAttr(filename)}" data-title="${escapeAttr(label)}"></div>`,
+            )
+          } else {
+            snippets.push(`<img src="${escapeAttr(filename)}" alt="${escapeAttr(label)}" />`)
+          }
         } catch (e) {
           setStatusError(e instanceof Error ? e.message : String(e))
         }
@@ -834,7 +945,11 @@ function App() {
           ...b,
           elements: b.elements.map((el) =>
             el.id === elementId
-              ? { ...el, body: (el.body.trimEnd() ? el.body.trimEnd() + '\n\n' : '') + snippets.join('\n\n') }
+              ? {
+                  ...el,
+                  body: (ensureHtmlBody(el.body).trimEnd() ? ensureHtmlBody(el.body).trimEnd() + '\n' : '') + snippets.join('\n'),
+                  updatedAt: Date.now(),
+                }
               : el,
           ),
         }),
@@ -890,38 +1005,8 @@ function App() {
       newTitle,
       cur.elements.map((e) => e.id),
     )
-    const width = 340
-    const approxH = 220
-    const collides = (cx: number, cy: number) =>
-      cur.elements.some(
-        (other) =>
-          cx < other.x + other.width + 24 &&
-          cx + width + 24 > other.x &&
-          cy < other.y + (other.height ?? 260) + 24 &&
-          cy + approxH + 24 > other.y,
-      )
-    let x = Math.round((src?.x ?? 100) + (src?.width ?? 360) + 50)
-    let y = Math.round(src?.y ?? 100)
-    if (collides(x, y)) {
-      let found = false
-      for (let ring = 0; ring < 12 && !found; ring++) {
-        for (const [dx, dy] of [
-          [0, (ring + 1) * 260],
-          [0, -(ring + 1) * 260],
-          [(ring + 1) * 380, 0],
-          [-(src ? src.width + width + 100 : 420), ring * 260],
-        ]) {
-          const cx = Math.max(40, x + dx)
-          const cy = Math.max(40, y + dy)
-          if (!collides(cx, cy)) {
-            x = cx
-            y = cy
-            found = true
-            break
-          }
-        }
-      }
-    }
+    const width = 360
+    const { x, y } = findFreeSpotNear(src, width, 220)
     const newEl: CanvasElement = {
       id,
       title: newTitle.trim() || 'New Element',
@@ -949,6 +1034,7 @@ function App() {
     )
     setLinkPicker(null)
     window.getSelection()?.removeAllRanges()
+    return newEl
   }
 
   const unlinkAnchor = (elementId: string, anchorIndex: number, winId?: string) => {
@@ -1045,7 +1131,9 @@ function App() {
           }
         }
         const snippetLabel = questionText.length > 52 ? questionText.slice(0, 52) + '…' : questionText
-        const appended = (item.body.trimEnd() ? item.body.trimEnd() + '\n\n' : '') + `> [${snippetLabel}](qa:${qaId})`
+        const qaBlock = `<blockquote><p>${formatHtmlCanvasLink(escapeHtml(snippetLabel), { qaIds: [qaId] })}</p></blockquote>`
+        const curHtml = ensureHtmlBody(item.body).trimEnd()
+        const appended = (curHtml ? curHtml + '\n' : '') + qaBlock
         return { ...item, body: appended, updatedAt: now }
       })
       return {
@@ -1183,54 +1271,204 @@ function App() {
     }
   }
 
-  const submitAiEdit = async ({
+  const submitCardPrompt = async ({
     elementId,
     selectedText,
     instruction,
+    isNewCard,
+    elementOverride,
   }: {
     elementId: string
     selectedText?: string
     instruction: string
+    isNewCard?: boolean
+    elementOverride?: CanvasElement
   }) => {
     const conn = activeConnectionOf(connStateRef.current)
     const curBoard = boardRef.current
     if (!conn || !curBoard) return
-    const el = curBoard.elements.find((e) => e.id === elementId)
+    const el = curBoard.elements.find((e) => e.id === elementId) ?? elementOverride
     if (!el) return
 
     setAiPrompt(null)
+    setAutoFocusPromptId(undefined)
     window.getSelection()?.removeAllRanges()
     setBusyElements((old) => new Set(old).add(elementId))
+
     const previousBody = el.body
+    const promptId = 'pr-' + crypto.randomUUID().slice(0, 8)
+    const now = Date.now()
+    const pendingEntry: CardPromptEntry = {
+      id: promptId,
+      prompt: instruction,
+      summary: 'Working…',
+      previousBody,
+      status: 'pending',
+      at: now,
+    }
+    const looksBrandNew = isNewCard ?? (!el.body.trim() && /^(New Card|New Note|New Chart)$/i.test(el.title))
+
+    mutateBoard(
+      (b) => ({
+        ...b,
+        elements: b.elements.map((item) =>
+          item.id === elementId
+            ? { ...item, promptHistory: [...(item.promptHistory ?? []), pendingEntry] }
+            : item,
+        ),
+      }),
+      true,
+    )
 
     try {
-      const nextBody = await runCanvasEdit({
+      const latestBoard = { ...(boardRef.current ?? curBoard), codebasePath: effectiveCodebasePath }
+      const latestEl = latestBoard.elements.find((e) => e.id === elementId) ?? el
+      const result = await runCanvasBoardAction({
         connection: conn,
-        board: { ...curBoard, codebasePath: effectiveCodebasePath },
-        element: el,
-        graph: computeBoardGraph(curBoard.elements),
+        board: latestBoard,
+        element: latestEl,
+        graph: computeBoardGraph(latestBoard.elements),
         selectedText,
         instruction,
+        isNewCard: looksBrandNew,
       })
-      setUndoMap((old) => ({ ...old, [elementId]: previousBody }))
+
+      const createdSummary: Array<{ id: string; title: string }> = []
+      const updatedSummary: Array<{ id: string; title: string }> = []
+      const undoUpdates: Record<string, string> = { [elementId]: previousBody }
+
+      mutateBoard((b) => {
+        const usedIds = new Set(b.elements.map((x) => x.id))
+        const newlyCreated: CanvasElement[] = []
+        const anchorEl = b.elements.find((x) => x.id === elementId) ?? el
+        let topZ = Math.max(1, ...b.elements.map((x) => x.z ?? 1))
+
+        for (const spec of result.createElements ?? []) {
+          const id = spec.id && !usedIds.has(spec.id) ? spec.id : uniqueElementId(spec.title, usedIds)
+          usedIds.add(id)
+          const width = spec.width ?? (spec.kind === 'chart' ? 500 : 350)
+          const pos = findFreeSpotNear(anchorEl, width, 220, newlyCreated)
+          const created: CanvasElement = {
+            id,
+            title: spec.title,
+            kind: spec.kind ?? 'note',
+            x: pos.x,
+            y: pos.y,
+            width,
+            z: ++topZ,
+            body: ensureHtmlBody(spec.body),
+            updatedAt: Date.now(),
+          }
+          newlyCreated.push(created)
+          createdSummary.push({ id: created.id, title: created.title })
+        }
+
+        const updatesById = new Map((result.updateElements ?? []).map((u) => [u.id, u]))
+        const updatedElements = b.elements.map((item) => {
+          if (item.id === elementId) {
+            const nextBody = result.body !== undefined ? ensureHtmlBody(result.body) : item.body
+            const nextTitle = result.title || item.title
+            const nextKind = result.kind || item.kind
+            const nextWidth = result.width && looksBrandNew ? result.width : item.width
+            const linkCount = findInlineLinks(nextBody).filter((l) => Boolean(l.parsed.targetId)).length
+            const doneEntry: CardPromptEntry = {
+              ...pendingEntry,
+              status: 'done',
+              summary: result.summary || 'Updated card',
+              createdCards: createdSummary.length ? createdSummary : undefined,
+              updatedCards: updatedSummary.length ? updatedSummary : undefined,
+              linkedCount: linkCount || undefined,
+            }
+            return {
+              ...item,
+              title: nextTitle,
+              kind: nextKind,
+              width: nextWidth,
+              body: nextBody,
+              promptHistory: (item.promptHistory ?? []).map((p) => (p.id === promptId ? doneEntry : p)),
+              updatedAt: Date.now(),
+            }
+          }
+          const patch = updatesById.get(item.id)
+          if (patch && !item.archived) {
+            undoUpdates[item.id] = item.body
+            updatedSummary.push({ id: item.id, title: patch.title || item.title })
+            return {
+              ...item,
+              ...(patch.title ? { title: patch.title } : {}),
+              body: ensureHtmlBody(patch.body),
+              updatedAt: Date.now(),
+            }
+          }
+          return item
+        })
+
+        // Refresh updatedCards on the prompt entry after collecting any sibling updates.
+        const finalElements = updatedSummary.length
+          ? updatedElements.map((item) =>
+              item.id === elementId
+                ? {
+                    ...item,
+                    promptHistory: (item.promptHistory ?? []).map((p) =>
+                      p.id === promptId ? { ...p, updatedCards: updatedSummary } : p,
+                    ),
+                  }
+                : item,
+            )
+          : updatedElements
+
+        return {
+          ...b,
+          elements: [...finalElements, ...newlyCreated],
+        }
+      }, true)
+
+      setUndoMap((old) => ({ ...old, ...undoUpdates }))
+      setStatusError('')
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setStatusError(msg)
       mutateBoard(
         (b) => ({
           ...b,
           elements: b.elements.map((item) =>
-            item.id === elementId ? { ...item, body: nextBody, updatedAt: Date.now() } : item,
+            item.id === elementId
+              ? {
+                  ...item,
+                  promptHistory: (item.promptHistory ?? []).map((p) =>
+                    p.id === promptId ? { ...p, status: 'error', error: msg, summary: 'Failed' } : p,
+                  ),
+                }
+              : item,
           ),
         }),
         true,
       )
-      setStatusError('')
-    } catch (e) {
-      setStatusError(e instanceof Error ? e.message : String(e))
     } finally {
       setBusyElements((old) => {
         const next = new Set(old)
         next.delete(elementId)
         return next
       })
+    }
+  }
+
+  const developSelectionIntoElement = (sourceElementId: string, selection: SelectionTarget) => {
+    const src = boardRef.current?.elements.find((e) => e.id === sourceElementId)
+    const cleanTitle = selection.text.trim().slice(0, 64) || 'New Element'
+    const created = createAndLinkElement(sourceElementId, selection, cleanTitle, 'part of')
+    if (!created) return
+    setSelectedId(created.id)
+    const conn = activeConnectionOf(connStateRef.current)
+    if (conn) {
+      void submitCardPrompt({
+        elementId: created.id,
+        instruction: `Develop a detailed, well-structured card for "${cleanTitle}" based on "${src?.title || 'the parent card'}" and the linked codebase.`,
+        isNewCard: true,
+        elementOverride: created,
+      })
+    } else {
+      setAutoFocusPromptId(created.id)
     }
   }
 
@@ -1280,6 +1518,13 @@ function App() {
                 initialTargetId: existingAnchor?.parsed.targetId,
                 initialRelationship: existingAnchor?.parsed.relationship,
               }),
+          },
+          {
+            id: 'develop-ai',
+            label: 'Develop into new card (AI)',
+            hint: 'Auto-link',
+            icon: <Sparkles size={14} className="accent-blue" />,
+            onSelect: () => developSelectionIntoElement(el.id, sel),
           },
           {
             id: 'ask-ai',
@@ -1378,7 +1623,7 @@ function App() {
       items.push(
         {
           id: 'edit-card',
-          label: editingId === el.id ? 'Finish editing text' : 'Edit text manually',
+          label: editingId === el.id ? 'Finish editing' : 'Edit in place',
           icon: <Pencil size={14} />,
           dividerBefore: items.length > 0,
           onSelect: () => setEditingId((cur) => (cur === el.id ? undefined : el.id)),
@@ -1410,12 +1655,12 @@ function App() {
             ]
           : []),
         {
-          id: 'delete-card',
-          label: 'Delete element',
-          icon: <Trash2 size={14} />,
+          id: 'archive-card',
+          label: 'Archive element',
+          icon: <Archive size={14} />,
           danger: true,
           dividerBefore: true,
-          onSelect: () => deleteElement(el.id),
+          onSelect: () => archiveElement(el.id),
         },
       )
 
@@ -1426,7 +1671,7 @@ function App() {
         items,
       })
     },
-    [elementsById, editingId, handleActivateLink, deleteElement],
+    [elementsById, editingId, handleActivateLink, archiveElement],
   )
 
   const handleCanvasContextMenu = useCallback(
@@ -1439,21 +1684,21 @@ function App() {
         items: [
           {
             id: 'new-note',
-            label: 'New note element here',
+            label: 'New card / ask AI here',
             icon: <Plus size={14} />,
-            onSelect: () => createElementAt(at.worldX, at.worldY, 'note'),
+            onSelect: () => createElementAt(at.worldX, at.worldY, 'note', { focusPrompt: true }),
           },
           {
             id: 'new-chart',
-            label: 'New table / chart element here',
+            label: 'New editable table / chart here',
             icon: <Table2 size={14} />,
-            onSelect: () => createElementAt(at.worldX, at.worldY, 'chart'),
+            onSelect: () => createElementAt(at.worldX, at.worldY, 'chart', { startEditing: true }),
           },
           {
             id: 'new-concept',
             label: 'New concept / tag node here',
             icon: <Tag size={14} />,
-            onSelect: () => createElementAt(at.worldX, at.worldY, 'concept', 'Category'),
+            onSelect: () => createElementAt(at.worldX, at.worldY, 'concept', { title: 'Category', startEditing: true }),
           },
           {
             id: 'fit-all',
@@ -1700,29 +1945,40 @@ function App() {
               key={board.id}
               ref={canvasRef}
               boardId={board.id}
-              elements={elements}
+              elements={activeElements}
               graph={graph}
               elementsById={elementsById}
               questions={board.questions}
               initialViewport={board.viewport}
               selectedId={selectedId}
               editingId={editingId}
+              autoFocusPromptId={autoFocusPromptId}
+              hasConnection={Boolean(activeConn)}
+              archivedCount={archivedElements.length}
+              archiveOpen={archiveOpen}
               busyElements={busyElements}
               undoMap={undoMap}
               onViewportChange={(vp: ViewportState) => mutateBoard((cur) => ({ ...cur, viewport: vp }))}
-              onSelect={setSelectedId}
+              onSelect={(id) => {
+                setSelectedId(id)
+                if (id !== autoFocusPromptId) setAutoFocusPromptId(undefined)
+              }}
               onBringToFront={bringToFront}
               onMoveElement={moveElement}
               onResizeElement={resizeElement}
               onUpdateElement={updateElement}
-              onCreateElementAt={(x, y, kind) => createElementAt(x, y, kind)}
+              onCreateElementAt={(x, y, kind, opts) => createElementAt(x, y, kind, opts)}
               onStartEdit={(id) => {
                 setSelectedId(id)
                 setEditingId(id)
+                setAutoFocusPromptId(undefined)
               }}
               onStopEdit={() => setEditingId(undefined)}
-              onDeleteElement={deleteElement}
+              onArchiveElement={archiveElement}
+              onToggleArchive={() => setArchiveOpen((v) => !v)}
               onUndoElement={undoElementEdit}
+              onRestoreSnapshot={(id, prevBody) => updateElement(id, { body: prevBody })}
+              onSubmitCardPrompt={(id, prompt) => void submitCardPrompt({ elementId: id, instruction: prompt })}
               onActivateLink={handleActivateLink}
               onElementContextMenu={handleElementContextMenu}
               onCanvasContextMenu={handleCanvasContextMenu}
@@ -1746,7 +2002,66 @@ function App() {
                   rect,
                 })
               }}
+              onManageConnections={() => setConnectionsOpen(true)}
             />
+            {archiveOpen && archivedElements.length > 0 && (
+              <div
+                className="archive-drawer"
+                role="dialog"
+                aria-label="Archived cards"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <div className="popover-head">
+                  <span className="popover-title">
+                    <Archive size={14} />
+                    <span>Archived cards ({archivedElements.length})</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="iconbtn"
+                    aria-label="Close archive"
+                    onClick={() => setArchiveOpen(false)}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+                <div className="archive-list" role="list">
+                  {archivedElements.map((el) => (
+                    <div key={el.id} role="listitem" className="archive-row">
+                      <div className="archive-row-info">
+                        <strong>{el.title}</strong>
+                        <small>{formatRelativeAge(el.archivedAt ?? el.updatedAt)}</small>
+                      </div>
+                      <div className="archive-row-actions">
+                        <button
+                          type="button"
+                          className="linkish"
+                          aria-label={`Restore ${el.title}`}
+                          onClick={() => {
+                            restoreElement(el.id)
+                            if (archivedElements.length <= 1) setArchiveOpen(false)
+                          }}
+                        >
+                          <ArchiveRestore size={12} /> Restore
+                        </button>
+                        <button
+                          type="button"
+                          className="iconbtn danger-hover"
+                          title="Delete permanently"
+                          aria-label={`Delete ${el.title} permanently`}
+                          onClick={() => {
+                            permanentlyDeleteElement(el.id)
+                            if (archivedElements.length <= 1) setArchiveOpen(false)
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </main>
@@ -1768,7 +2083,7 @@ function App() {
           sourceElementId={linkPicker.elementId}
           initialTargetId={linkPicker.initialTargetId}
           initialRelationship={linkPicker.initialRelationship}
-          elements={elements}
+          elements={activeElements}
           graph={graph}
           relationships={allRelationships}
           onConfirm={(targetId, rel) => applyLinkToSelection(linkPicker.elementId, linkPicker.selection, targetId, rel)}
@@ -1797,6 +2112,7 @@ function App() {
               closeWindow(win.id)
               canvasRef.current?.jumpTo(targetId)
             }}
+            onRestoreArchived={(targetId) => restoreElement(targetId)}
             onUpdateElement={updateElement}
             onNestedActivate={handleActivateLink}
             onAskFollowUp={(qaId, text) => void askFollowUp(qaId, text)}
@@ -1828,8 +2144,10 @@ function App() {
             onInsertAnswer={(elId, answerText) => {
               const target = elementsById.get(elId)
               if (!target) return
+              const curHtml = ensureHtmlBody(target.body).trimEnd()
+              const addHtml = ensureHtmlBody(answerText)
               updateElement(elId, {
-                body: (target.body.trimEnd() ? target.body.trimEnd() + '\n\n' : '') + answerText,
+                body: (curHtml ? curHtml + '\n' : '') + addHtml,
               })
             }}
             onOpenExternal={(url) => void openExternalUrl(url)}
@@ -1862,7 +2180,7 @@ function App() {
                 questionText: promptText,
               })
             } else {
-              void submitAiEdit({
+              void submitCardPrompt({
                 elementId: aiPrompt.elementId,
                 selectedText: aiPrompt.selectedText,
                 instruction: promptText,

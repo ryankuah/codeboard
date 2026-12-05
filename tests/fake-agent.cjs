@@ -57,6 +57,46 @@ function createFakeRunner() {
       ].join('\n\n')
       return { reply }
     }
+    if (message.startsWith('MODE: CANVAS_BOARD_ACTION')) {
+      const currentHtml = /Current element HTML:\n```html\n([\s\S]*?)\n```/.exec(message)?.[1] || ''
+      const instruction = /User request:\n([\s\S]*?)\n\nReturn ONLY/.exec(message)?.[1]?.trim() || ''
+      const indexBlock = /Active board index \(all non-archived nodes\):\n([\s\S]*?)(?:\n\nConnected neighbor|\n\nPrevious prompts|\n\nCurrent element HTML)/.exec(message)?.[1] || ''
+
+      if (/list.*events|all.*events/i.test(instruction)) {
+        const nodeMatches = [...indexBlock.matchAll(/^- id: ([\w-]+) \| title: "([^"]+)"/gm)]
+          .filter(([, id]) => id !== 'toddler-stage' && id !== 'event' && !id.startsWith('new-card'))
+          .slice(0, 6)
+        const listItems = nodeMatches
+          .map(
+            ([, id, title]) =>
+              `<li><p><a data-canvas-link="true" href="el:${id}" data-target-id="${id}" data-rel="is a">${title}</a></p></li>`,
+          )
+          .join('')
+        const payload = {
+          summary: `Listed and tagged ${nodeMatches.length} events`,
+          title: 'Events',
+          kind: 'concept',
+          body: `<p>Collected events from the board:</p><ul>${listItems}</ul>`,
+        }
+        return { reply: `<<<BOARD_ACTION>>>\n${JSON.stringify(payload, null, 2)}\n<<<END_BOARD_ACTION>>>` }
+      }
+
+      if (/live api|widget|live html/i.test(instruction)) {
+        const widgetCode = '<div style="padding:8px;border:1px solid var(--border);border-radius:6px"><strong id="api-title">Live API Widget</strong><div id="api-status">Connected</div></div>'
+        const esc = widgetCode.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        const payload = {
+          summary: 'Added live HTML API widget',
+          body: `${currentHtml ? currentHtml + '\n' : ''}<div data-type="live-widget" data-title="Live API Monitor" data-height="120" data-code="${esc}"></div>`,
+        }
+        return { reply: `<<<BOARD_ACTION>>>\n${JSON.stringify(payload, null, 2)}\n<<<END_BOARD_ACTION>>>` }
+      }
+
+      const payload = {
+        summary: `Applied: ${instruction}`,
+        body: `${currentHtml.trim() ? currentHtml.trim() + '\n' : ''}<p>AI edit: ${instruction}</p>`,
+      }
+      return { reply: `<<<BOARD_ACTION>>>\n${JSON.stringify(payload, null, 2)}\n<<<END_BOARD_ACTION>>>` }
+    }
     if (message.startsWith('MODE: CANVAS_EDIT')) {
       const current = /Current element Markdown:\n```markdown\n([\s\S]*?)\n```/.exec(message)?.[1] || ''
       const instruction = /Edit request:\n([\s\S]*?)\n\nReturn ONLY/.exec(message)?.[1]?.trim() || ''

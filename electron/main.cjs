@@ -37,9 +37,18 @@ function openWindow() {
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
-  // A visual can only ever show plan or board files.
+  // Subframes can show plan/board files, sandboxed srcdoc widgets, or trusted video embeds.
+  const ALLOWED_EMBED_PREFIXES = [
+    SCHEME + ':',
+    BOARD_SCHEME + ':',
+    'about:srcdoc',
+    'https://www.youtube.com/embed/',
+    'https://www.youtube-nocookie.com/embed/',
+    'https://player.vimeo.com/',
+    'https://www.loom.com/embed/',
+  ]
   window.webContents.on('will-frame-navigate', (event) => {
-    if (!event.isMainFrame && !event.url.startsWith(SCHEME + ':') && !event.url.startsWith(BOARD_SCHEME + ':')) {
+    if (!event.isMainFrame && !ALLOWED_EMBED_PREFIXES.some((p) => event.url.startsWith(p))) {
       event.preventDefault()
     }
   })

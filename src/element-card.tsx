@@ -1,24 +1,29 @@
-// Individual free-placement element card: draggable header, derived tags bar,
-// selectable rich body (with tables/charts/links/Q&A), inline Markdown editor, and resize handle.
+// Individual free-placement element card: draggable header, collapsible derived tags,
+// direct in-place HTML/table/media/widget editor (double-click to edit), archive action,
+// and docked bottom AI input bar with expandable prompt history when selected.
 import React, { useEffect, useRef, useState } from 'react'
 import {
-  BarChart3,
+  Archive,
   Check,
+  ChevronDown,
+  ChevronUp,
   FileText,
   GripVertical,
-  Link2,
+  History,
+  Loader2,
   Pencil,
   RotateCcw,
+  Send,
   Shapes,
   Sparkles,
   Table2,
   Tag,
-  Trash2,
-  Workflow,
 } from 'lucide-react'
+import { formatRelativeAge } from './canvas-model'
 import type { CanvasElement, ElementGraphInfo, QuestionThread, SelectionTarget } from './canvas-model'
 import { RichBody } from './rich-body'
 import type { LinkActivation } from './rich-body'
+import { RichEditor } from './rich-editor'
 
 export type ElementContextRequest = {
   elementId: string
@@ -43,7 +48,6 @@ function captureRenderedSelection(container: HTMLElement): SelectionTarget | und
   const text = sel.toString().trim()
   if (!text) return undefined
 
-  // Check if the selection lies wholly inside an existing canvas link/question anchor.
   const startEl =
     range.startContainer.nodeType === Node.ELEMENT_NODE
       ? (range.startContainer as HTMLElement)
@@ -61,7 +65,6 @@ function captureRenderedSelection(container: HTMLElement): SelectionTarget | und
     }
   }
 
-  // Extract surrounding rendered text inside the closest block/cell to disambiguate duplicate phrases.
   const block = startEl?.closest('td, th, li, p, h1, h2, h3, h4, blockquote') ?? container
   let prefix = ''
   let suffix = ''
@@ -99,6 +102,8 @@ export function ElementCard({
   scale,
   selected,
   editing,
+  autoFocusPrompt,
+  hasConnection,
   justJumped,
   dimmed,
   aiBusy,
@@ -110,14 +115,18 @@ export function ElementCard({
   onUpdate,
   onStartEdit,
   onStopEdit,
-  onDelete,
+  onArchive,
   onUndo,
+  onRestoreSnapshot,
+  onSubmitPrompt,
+  onJumpToElement,
   onActivateLink,
   onContextMenu,
   onOpenAiPrompt,
   onOpenExternal,
   onAttachFiles,
   onPeekElement,
+  onManageConnections,
 }: {
   boardId: string
   element: CanvasElement
@@ -127,6 +136,8 @@ export function ElementCard({
   scale: number
   selected: boolean
   editing: boolean
+  autoFocusPrompt?: boolean
+  hasConnection: boolean
   justJumped: boolean
   dimmed: boolean
   aiBusy: boolean
@@ -136,30 +147,39 @@ export function ElementCard({
   onMove: (x: number, y: number, commit: boolean) => void
   onResize: (width: number, commit: boolean) => void
   onUpdate: (patch: Partial<Pick<CanvasElement, 'title' | 'body' | 'kind'>>) => void
-  onStartEdit: () => void
+  onStartEdit: (coords?: { x: number; y: number }) => void
   onStopEdit: () => void
-  onDelete: () => void
+  onArchive: () => void
   onUndo: () => void
+  onRestoreSnapshot: (body: string) => void
+  onSubmitPrompt: (prompt: string) => void
+  onJumpToElement: (targetId: string) => void
   onActivateLink: (act: LinkActivation) => void
   onContextMenu: (req: ElementContextRequest) => void
   onOpenAiPrompt: (rect: DOMRect) => void
   onOpenExternal: (url: string) => void
   onAttachFiles: (files: File[]) => void
   onPeekElement: (targetId: string, rect: DOMRect, relationship?: string) => void
+  onManageConnections: () => void
 }) {
   const [dragging, setDragging] = useState(false)
   const [resizing, setResizing] = useState(false)
   const [dropping, setDropping] = useState(false)
   const [renamingTitle, setRenamingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(element.title)
+  const [tagsExpanded, setTagsExpanded] = useState(false)
+  const [historyExpanded, setHistoryExpanded] = useState(false)
+  const [promptDraft, setPromptDraft] = useState('')
+  const [editCoords, setEditCoords] = useState<{ x: number; y: number } | undefined>(undefined)
+
   const cardRef = useRef<HTMLElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const promptInputRef = useRef<HTMLInputElement>(null)
   const savedSelRef = useRef<{ selection: SelectionTarget; rect: DOMRect; at: number } | null>(null)
 
   const snapshotSelection = () => {
     const container = bodyRef.current
-    if (!container || editing) return
+    if (!container) return
     const sel = captureRenderedSelection(container)
     if (sel) {
       savedSelRef.current = { selection: sel, rect: selectionBoundingRect(0, 0), at: Date.now() }
@@ -171,10 +191,14 @@ export function ElementCard({
   }, [element.title])
 
   useEffect(() => {
-    if (editing && textareaRef.current) {
-      textareaRef.current.focus()
-    }
+    if (!editing) setEditCoords(undefined)
   }, [editing])
+
+  useEffect(() => {
+    if (selected && autoFocusPrompt && !editing) {
+      window.setTimeout(() => promptInputRef.current?.focus(), 25)
+    }
+  }, [selected, autoFocusPrompt, editing])
 
   const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
@@ -221,7 +245,7 @@ export function ElementCard({
     target.setPointerCapture(e.pointerId)
     setResizing(true)
 
-    const clampW = (w: number) => Math.max(240, Math.min(1100, Math.round(w)))
+    const clampW = (w: number) => Math.max(260, Math.min(1100, Math.round(w)))
     const onMoveEvt = (ev: PointerEvent) => {
       onResize(clampW(origW + (ev.clientX - startX) / scale), false)
     }
@@ -242,23 +266,6 @@ export function ElementCard({
     e.preventDefault()
     e.stopPropagation()
     onSelect()
-
-    if (editing && textareaRef.current) {
-      const ta = textareaRef.current
-      const start = ta.selectionStart ?? 0
-      const end = ta.selectionEnd ?? 0
-      const text = element.body.slice(start, end).trim()
-      const selection: SelectionTarget | undefined =
-        text && end > start ? { mode: 'range', start, end, text } : undefined
-      onContextMenu({
-        elementId: element.id,
-        x: e.clientX,
-        y: e.clientY,
-        rect: new DOMRect(e.clientX, e.clientY, 1, 1),
-        selection,
-      })
-      return
-    }
 
     const container = bodyRef.current
     const liveSel = container ? captureRenderedSelection(container) : undefined
@@ -301,39 +308,6 @@ export function ElementCard({
     })
   }
 
-  const insertSnippet = (snippet: string) => {
-    const ta = textareaRef.current
-    if (!ta) {
-      onUpdate({ body: (element.body ? element.body.trimEnd() + '\n\n' : '') + snippet })
-      return
-    }
-    const start = ta.selectionStart ?? element.body.length
-    const end = ta.selectionEnd ?? element.body.length
-    const next = element.body.slice(0, start) + snippet + element.body.slice(end)
-    onUpdate({ body: next })
-    requestAnimationFrame(() => {
-      ta.focus()
-      const pos = start + snippet.length
-      ta.setSelectionRange(pos, pos)
-    })
-  }
-
-  const triggerLinkFromEditor = () => {
-    const ta = textareaRef.current
-    if (!ta) return
-    const start = ta.selectionStart ?? 0
-    const end = ta.selectionEnd ?? 0
-    const text = element.body.slice(start, end).trim()
-    const box = ta.getBoundingClientRect()
-    onContextMenu({
-      elementId: element.id,
-      x: box.left + 80,
-      y: box.top + 36,
-      rect: new DOMRect(box.left + 80, box.top + 36, 1, 1),
-      selection: text ? { mode: 'range', start, end, text } : undefined,
-    })
-  }
-
   const commitTitle = () => {
     const clean = titleDraft.trim()
     setRenamingTitle(false)
@@ -341,9 +315,23 @@ export function ElementCard({
     else setTitleDraft(element.title)
   }
 
+  const submitDockPrompt = (e: React.FormEvent) => {
+    e.preventDefault()
+    const clean = promptDraft.trim()
+    if (!clean || aiBusy) return
+    if (!hasConnection) {
+      onManageConnections()
+      return
+    }
+    setPromptDraft('')
+    onSubmitPrompt(clean)
+  }
+
   const KindIcon = element.kind === 'chart' ? Table2 : element.kind === 'concept' ? Shapes : FileText
   const derivedTags = graphInfo?.derivedTags ?? []
   const incoming = graphInfo?.incoming ?? []
+  const tagCount = derivedTags.length + incoming.length
+  const promptHistory = element.promptHistory ?? []
 
   return (
     <article
@@ -368,7 +356,7 @@ export function ElementCard({
         left: element.x,
         top: element.y,
         width: element.width,
-        zIndex: (element.z ?? 1) + (selected ? 20 : 0) + (dragging ? 100 : 0),
+        zIndex: (element.z ?? 1) + (selected ? 25 : 0) + (dragging ? 100 : 0),
       }}
       onPointerDown={(e) => {
         e.stopPropagation()
@@ -432,6 +420,26 @@ export function ElementCard({
               AI…
             </span>
           )}
+          {tagCount > 0 && (
+            <button
+              type="button"
+              className={`tag-toggle-btn${tagsExpanded ? ' active' : ''}`}
+              aria-expanded={tagsExpanded}
+              aria-label={`Toggle tags for ${element.title}`}
+              title={
+                tagsExpanded
+                  ? 'Hide tags & relationships'
+                  : `Show ${derivedTags.length ? derivedTags.join(', ') : `${tagCount} relationships`}`
+              }
+              onClick={(e) => {
+                e.stopPropagation()
+                setTagsExpanded((v) => !v)
+              }}
+            >
+              <Tag size={11} />
+              <span>{derivedTags.length || incoming.length}</span>
+            </button>
+          )}
           {canUndo && !aiBusy && (
             <button
               type="button"
@@ -449,7 +457,7 @@ export function ElementCard({
           <button
             type="button"
             className="iconbtn"
-            title="Ask or edit with AI"
+            title="Ask or edit with AI popover"
             aria-label={`AI prompt for ${element.title}`}
             onClick={(e) => {
               e.stopPropagation()
@@ -461,7 +469,7 @@ export function ElementCard({
           <button
             type="button"
             className={`iconbtn${editing ? ' active' : ''}`}
-            title={editing ? 'Finish editing (⌘Enter)' : 'Edit text'}
+            title={editing ? 'Finish editing (⌘Enter)' : 'Edit directly in place'}
             aria-label={editing ? `Done editing ${element.title}` : `Edit ${element.title}`}
             onClick={(e) => {
               e.stopPropagation()
@@ -474,19 +482,19 @@ export function ElementCard({
           <button
             type="button"
             className="iconbtn danger-hover"
-            title="Delete element"
-            aria-label={`Delete ${element.title}`}
+            title="Archive element"
+            aria-label={`Archive ${element.title}`}
             onClick={(e) => {
               e.stopPropagation()
-              onDelete()
+              onArchive()
             }}
           >
-            <Trash2 size={13} />
+            <Archive size={13} />
           </button>
         </div>
       </header>
 
-      {(derivedTags.length > 0 || incoming.length > 0) && (
+      {tagsExpanded && tagCount > 0 && (
         <div className="ccard-tags" aria-label="Derived tags and relationships">
           {derivedTags.map((tag) => (
             <span key={tag} className="derived-tag" title={`Automatically tagged "${tag}" from incoming relationships`}>
@@ -517,7 +525,6 @@ export function ElementCard({
         className="ccard-body"
         onMouseDown={(e) => {
           if (e.button === 2) {
-            // Preserve the active selection on macOS right before right-click contextmenu fires.
             savedSelRef.current = null
             snapshotSelection()
           } else {
@@ -525,75 +532,46 @@ export function ElementCard({
           }
         }}
         onPointerDown={(e) => {
-          // Allow free text selection inside the body without panning or dragging the card.
           e.stopPropagation()
           onSelect()
         }}
         onContextMenu={handleBodyContextMenu}
       >
         {editing ? (
-          <div className="ccard-editor">
-            <div className="ccard-editor-bar">
-              <button
-                type="button"
-                title="Insert Markdown table"
-                onClick={() => insertSnippet('\n| Column 1 | Column 2 |\n| --- | --- |\n| Item | Detail |\n')}
-              >
-                <Table2 size={12} /> Table
-              </button>
-              <button
-                type="button"
-                title="Insert timeline visual"
-                onClick={() => insertSnippet('\n```timeline\nStep 1 | First milestone |\nStep 2 | Second milestone |\n```\n')}
-              >
-                <Workflow size={12} /> Timeline
-              </button>
-              <button
-                type="button"
-                title="Insert bar chart"
-                onClick={() => insertSnippet('\n```bar\nCategory A | 8\nCategory B | 5\n```\n')}
-              >
-                <BarChart3 size={12} /> Bar chart
-              </button>
-              <button
-                type="button"
-                title="Highlight text and link to an element"
-                onClick={triggerLinkFromEditor}
-              >
-                <Link2 size={12} /> Link
-              </button>
-              <button type="button" className="done-btn" onClick={onStopEdit}>
-                <Check size={12} /> Done
-              </button>
-            </div>
-            <textarea
-              ref={textareaRef}
-              className="ccard-textarea"
-              aria-label={`Markdown content of ${element.title}`}
-              value={element.body}
-              rows={Math.min(26, Math.max(6, element.body.split('\n').length + 2))}
-              placeholder="Write notes, tables, or ```timeline / ```bar / ```flow charts… Highlight text and right-click to link or ask AI."
-              onChange={(e) => onUpdate({ body: e.target.value })}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                  e.preventDefault()
-                  onStopEdit()
-                }
-                if (e.key === 'Escape') {
-                  e.stopPropagation()
-                  onStopEdit()
-                }
-              }}
-            />
-          </div>
+          <RichEditor
+            boardId={boardId}
+            elementId={element.id}
+            elementTitle={element.title}
+            body={element.body}
+            elementsById={elementsById}
+            initialCoords={editCoords}
+            onChange={(nextHtml) => onUpdate({ body: nextHtml })}
+            onDone={onStopEdit}
+            onActivateLink={onActivateLink}
+            onAttachFiles={onAttachFiles}
+            onTriggerLink={(selectedText, rect) => {
+              const container = bodyRef.current
+              const renderedSel = container ? captureRenderedSelection(container) : undefined
+              onContextMenu({
+                elementId: element.id,
+                x: rect.left,
+                y: rect.top + rect.height,
+                rect,
+                selection:
+                  renderedSel ??
+                  (selectedText ? { mode: 'rendered', text: selectedText, prefix: '', suffix: '' } : undefined),
+              })
+            }}
+          />
         ) : (
           <div
             className="ccard-view"
             onDoubleClick={(e) => {
-              if ((e.target as HTMLElement).closest('a, button, iframe')) return
-              const sel = window.getSelection()
-              if (sel && sel.toString().trim().length > 0) return
-              onStartEdit()
+              if ((e.target as HTMLElement).closest('a, button, iframe, video')) return
+              e.stopPropagation()
+              const coords = { x: e.clientX, y: e.clientY }
+              setEditCoords(coords)
+              onStartEdit(coords)
             }}
           >
             {element.body.trim() ? (
@@ -607,13 +585,136 @@ export function ElementCard({
                 onOpenExternal={onOpenExternal}
               />
             ) : (
-              <button type="button" className="ccard-empty-hint" onClick={onStartEdit}>
-                Click to write notes, tables, or charts…
+              <button
+                type="button"
+                className="ccard-empty-hint"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onStartEdit()
+                }}
+              >
+                Double-click to write directly, or ask AI below…
               </button>
             )}
           </div>
         )}
       </div>
+
+      {selected && (
+        <div
+          className="ccard-ai-dock"
+          aria-label={`AI workspace bar for ${element.title}`}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {promptHistory.length > 0 && (
+            <div className="ccard-history-section">
+              <button
+                type="button"
+                className="ccard-history-toggle"
+                aria-expanded={historyExpanded}
+                aria-label={`Toggle prompt history for ${element.title}`}
+                onClick={() => setHistoryExpanded((v) => !v)}
+              >
+                <History size={11} />
+                <span>
+                  {promptHistory.length} previous {promptHistory.length === 1 ? 'prompt' : 'prompts'}
+                </span>
+                {historyExpanded ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+              </button>
+
+              {historyExpanded && (
+                <div className="ccard-prompt-history" role="list" aria-label={`Prompt history for ${element.title}`}>
+                  {[...promptHistory].reverse().map((entry) => (
+                    <div key={entry.id} role="listitem" className={`prompt-hist-item status-${entry.status}`}>
+                      <div className="prompt-hist-top">
+                        <span className="prompt-hist-text">“{entry.prompt}”</span>
+                        <span className="prompt-hist-age">{formatRelativeAge(entry.at)}</span>
+                      </div>
+                      <div className="prompt-hist-meta">
+                        {entry.status === 'pending' ? (
+                          <span className="prompt-hist-summary">
+                            <Loader2 size={11} className="spin" /> Working…
+                          </span>
+                        ) : entry.status === 'error' ? (
+                          <span className="prompt-hist-err">{entry.error || 'Failed'}</span>
+                        ) : (
+                          <span className="prompt-hist-summary">{entry.summary}</span>
+                        )}
+                        {entry.status === 'done' && entry.previousBody !== undefined && (
+                          <button
+                            type="button"
+                            className="linkish prompt-hist-undo"
+                            title="Restore card content from before this prompt"
+                            onClick={() => onRestoreSnapshot(entry.previousBody!)}
+                          >
+                            <RotateCcw size={10} /> Restore
+                          </button>
+                        )}
+                      </div>
+                      {((entry.createdCards?.length ?? 0) > 0 || (entry.updatedCards?.length ?? 0) > 0) && (
+                        <div className="prompt-hist-links">
+                          {entry.createdCards?.map((c) => (
+                            <button
+                              key={`c-${c.id}`}
+                              type="button"
+                              className="chip"
+                              onClick={() => onJumpToElement(c.id)}
+                            >
+                              + {c.title}
+                            </button>
+                          ))}
+                          {entry.updatedCards?.map((c) => (
+                            <button
+                              key={`u-${c.id}`}
+                              type="button"
+                              className="chip"
+                              onClick={() => onJumpToElement(c.id)}
+                            >
+                              ↻ {c.title}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <form className="ccard-ai-form" onSubmit={submitDockPrompt}>
+            <Sparkles size={13} className={aiBusy ? 'accent-orange spin' : 'accent-orange'} />
+            <input
+              ref={promptInputRef}
+              className="ccard-ai-input"
+              aria-label={`AI prompt bar for ${element.title}`}
+              disabled={aiBusy}
+              placeholder={
+                hasConnection
+                  ? 'Ask AI to build a chart, edit this card, add a live API widget, or link nodes…'
+                  : 'Connect an AI agent to generate or edit this card…'
+              }
+              value={promptDraft}
+              onChange={(e) => setPromptDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation()
+                  e.currentTarget.blur()
+                }
+              }}
+            />
+            <button
+              type="submit"
+              className="ccard-ai-send"
+              disabled={aiBusy || (!promptDraft.trim() && hasConnection)}
+              aria-label={`Run AI prompt on ${element.title}`}
+              title={hasConnection ? 'Send prompt (Enter)' : 'Connect AI provider'}
+            >
+              {aiBusy ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
+            </button>
+          </form>
+        </div>
+      )}
 
       <div
         className="ccard-resize"

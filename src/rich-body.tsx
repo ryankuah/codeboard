@@ -1,11 +1,22 @@
-// Renders an element's Markdown body, tables, inline element links, AI question highlights,
-// native visual charts (timeline, bar, flow), and board asset embeds.
+// Renders an element's HTML body (with automatic Markdown fallback), tables, inline links,
+// Q&A highlights, native charts (timeline, bar, flow), images, videos, and live sandboxed HTML/API widgets.
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Lexer } from 'marked'
-import type { Token, Tokens } from 'marked'
-import { ArrowRight, ExternalLink, Maximize2, MessageCircleQuestion, Sparkles, X } from 'lucide-react'
-import { findInlineLinks, parseCanvasHref } from './canvas-model'
+import {
+  ArrowRight,
+  Code2,
+  ExternalLink,
+  Maximize2,
+  MessageCircleQuestion,
+  Play,
+  RefreshCw,
+  Sparkles,
+  X,
+} from 'lucide-react'
+import { buildCanvasHref, findInlineLinks, parseCanvasHref } from './canvas-model'
 import type { CanvasElement, ParsedCanvasLink, QuestionThread } from './canvas-model'
+import { ensureHtmlBody, parseVideoUrl } from './html-codec'
+import { boardStore } from './board-bridge'
 
 export type LinkActivation = {
   elementId: string
@@ -28,48 +39,371 @@ type RenderEnv = {
 
 const CHART_COLORS = ['#f2ab74', '#6cb8f0', '#7fb685', '#c89bf2', '#e0c45c', '#e58a9b']
 
-const decodeHtml = (s: string) =>
-  s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[e as 'amp']!)
+const ALLOWED_HTML_TAGS = new Set([
+  'p',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'strong',
+  'b',
+  'em',
+  'i',
+  'u',
+  's',
+  'del',
+  'code',
+  'pre',
+  'blockquote',
+  'hr',
+  'br',
+  'ul',
+  'ol',
+  'li',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'th',
+  'td',
+  'span',
+  'div',
+  'small',
+  'mark',
+  'sub',
+  'sup',
+  'details',
+  'summary',
+])
 
-function BoardEmbed({ boardId, filename, title }: { boardId: string; filename: string; title: string }) {
-  const isHtml = /\.html$/i.test(filename)
-  const src = `board-asset://${encodeURIComponent(boardId)}/${encodeURIComponent(filename)}`
-  const [height, setHeight] = useState(220)
+const WIDGET_HOST_PREAMBLE = `<!doctype html><meta charset="utf-8"><style>
+:root {
+  color-scheme: dark;
+  --background: #141517; --foreground: #eceef2; --card: #1d1e22; --card-foreground: #eceef2;
+  --muted: #26272c; --muted-foreground: #9699a3; --border: #32343c; --ring: #f2ab74;
+  --primary: #f2ab74; --primary-foreground: #26211d; --accent: #2c241d; --accent-foreground: #f2c39d;
+  --destructive: #e5736b; --warning: #e0b050; --success: #7fb685; --info: #6cb8f0;
+  --code-background: #111215; --radius: 8px;
+  --font-sans: "Geist Variable", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  --chart-1: #f2ab74; --chart-2: #6cb8f0; --chart-3: #7fb685; --chart-4: #c89bf2; --chart-5: #e0c45c; --chart-6: #e58a9b;
+}
+* { box-sizing: border-box; }
+html { padding: 8px; background: transparent; color: var(--foreground); font: 13px/1.5 var(--font-sans); overflow-wrap: anywhere; }
+body { margin: 0; background: transparent; color: var(--foreground); }
+a { color: var(--info); }
+img, svg, canvas, video { max-width: 100%; }
+button, input, select { font: inherit; color: inherit; }
+</style><script>(() => {
+  const root = document.documentElement;
+  const post = (data) => parent.postMessage({ codeboard: true, ...data }, '*');
+  let last, reqSeq = 0;
+  const pending = new Map();
+  addEventListener('message', (e) => {
+    if (!e.data || !e.data.codeboardReply) return;
+    const p = pending.get(e.data.id);
+    if (!p) return;
+    pending.delete(e.data.id);
+    if (e.data.ok) p.resolve(e.data.value);
+    else p.reject(new Error(e.data.error || 'Request failed'));
+  });
+  window.codeboard = {
+    peek(targetId, label) { post({ peek: String(targetId || ''), label: label ? String(label) : '' }); },
+    fetch(url, opts = {}) {
+      const id = ++reqSeq;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        post({ proxyFetch: { id, url: String(url || ''), method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body } });
+      });
+    },
+  };
+  const measure = () => {
+    const h = Math.ceil(Math.max(root.getBoundingClientRect().height, (document.body ? document.body.scrollHeight : 0) + 16));
+    if (h !== last) post({ height: last = h });
+  };
+  new ResizeObserver(measure).observe(root);
+  addEventListener('load', measure);
+  setTimeout(measure, 120);
+})();</script>`
+
+export function resolveAssetUrl(boardId: string, src: string): string {
+  const clean = (src || '').trim()
+  if (!clean) return ''
+  if (/^(?:https?:|data:|blob:|board-asset:|plan-asset:)/i.test(clean)) return clean
+  return `board-asset://${encodeURIComponent(boardId)}/${encodeURIComponent(clean)}`
+}
+
+export function LiveHtmlWidget({
+  boardId,
+  elementId,
+  title,
+  asset,
+  code,
+  initialHeight = 220,
+  editable,
+  onChangeCode,
+  onPeekElement,
+}: {
+  boardId: string
+  elementId: string
+  title: string
+  asset?: string
+  code?: string
+  initialHeight?: number
+  editable?: boolean
+  onChangeCode?: (nextCode: string, nextTitle?: string) => void
+  onActivateLink?: (act: LinkActivation) => void
+  onPeekElement?: (targetId: string, label: string, rect: DOMRect) => void
+}) {
+  const [height, setHeight] = useState(Math.max(100, Math.min(820, initialHeight || 220)))
   const [large, setLarge] = useState(false)
-  const frame = useRef<HTMLIFrameElement>(null)
-  const dialog = useRef<HTMLDialogElement>(null)
+  const [showCode, setShowCode] = useState(false)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [draftCode, setDraftCode] = useState(code || '')
+  const frameRef = useRef<HTMLIFrameElement>(null)
+  const dialogRef = useRef<HTMLDialogElement>(null)
 
   useEffect(() => {
-    if (!isHtml) return
+    setDraftCode(code || '')
+  }, [code])
+
+  useEffect(() => {
     function onMsg(event: MessageEvent) {
-      if (event.source !== frame.current?.contentWindow || !event.data?.codeboard) return
+      const win = frameRef.current?.contentWindow
+      if (!win || event.source !== win || !event.data?.codeboard) return
       if (typeof event.data.height === 'number' && event.data.height > 0) {
-        setHeight(Math.min(Math.max(event.data.height, 80), 900))
+        setHeight(Math.min(Math.max(event.data.height, 90), 820))
+      }
+      if (typeof event.data.peek === 'string' && event.data.peek.trim() && onPeekElement) {
+        const rect = frameRef.current?.getBoundingClientRect() ?? new DOMRect(120, 120, 200, 120)
+        onPeekElement(event.data.peek.trim(), String(event.data.label || event.data.peek), rect)
+      }
+      if (event.data.proxyFetch && typeof event.data.proxyFetch.id === 'number') {
+        const req = event.data.proxyFetch
+        const run = async () => {
+          try {
+            if (boardStore.available()) {
+              const value = await boardStore.proxyFetch({
+                url: req.url,
+                method: req.method,
+                headers: req.headers,
+                body: req.body,
+              })
+              win.postMessage({ codeboardReply: true, id: req.id, ok: true, value }, '*')
+            } else {
+              const res = await fetch(req.url, {
+                method: req.method,
+                headers: req.headers,
+                body: req.method === 'GET' || req.method === 'HEAD' ? undefined : req.body,
+              })
+              const text = await res.text()
+              win.postMessage(
+                {
+                  codeboardReply: true,
+                  id: req.id,
+                  ok: true,
+                  value: { ok: res.ok, status: res.status, statusText: res.statusText, headers: {}, text },
+                },
+                '*',
+              )
+            }
+          } catch (e) {
+            win.postMessage(
+              {
+                codeboardReply: true,
+                id: req.id,
+                ok: false,
+                error: e instanceof Error ? e.message : String(e),
+              },
+              '*',
+            )
+          }
+        }
+        void run()
       }
     }
     window.addEventListener('message', onMsg)
     return () => window.removeEventListener('message', onMsg)
-  }, [isHtml])
+  }, [onPeekElement, elementId])
+
+  useEffect(() => {
+    if (large) dialogRef.current?.showModal()
+    else dialogRef.current?.close()
+  }, [large])
+
+  const srcUrl = asset ? resolveAssetUrl(boardId, asset) : undefined
+  const srcDoc = !srcUrl ? WIDGET_HOST_PREAMBLE + (code || '') : undefined
+  const label = title || asset || 'Live HTML Widget'
+
+  return (
+    <div className="live-widget-box" contentEditable={false} data-widget-box="true">
+      <div className="live-widget-head">
+        <span className="live-widget-title">
+          <Code2 size={12} />
+          <span>{label}</span>
+        </span>
+        <div className="live-widget-actions">
+          <button
+            type="button"
+            className="iconbtn"
+            title="Reload widget"
+            aria-label={`Reload ${label}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              setReloadKey((k) => k + 1)
+            }}
+          >
+            <RefreshCw size={12} />
+          </button>
+          {!asset && onChangeCode && (
+            <button
+              type="button"
+              className={`iconbtn${showCode ? ' active' : ''}`}
+              title={showCode ? 'Hide widget HTML' : 'Edit widget HTML/JS'}
+              aria-label={`Edit HTML for ${label}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                setShowCode((v) => !v)
+              }}
+            >
+              <Code2 size={12} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="iconbtn"
+            title="Enlarge widget"
+            aria-label={`Enlarge ${label}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              setLarge(true)
+            }}
+          >
+            <Maximize2 size={12} />
+          </button>
+        </div>
+      </div>
+
+      {showCode && onChangeCode && (
+        <div className="live-widget-code">
+          <textarea
+            className="ccard-textarea widget-code-ta"
+            aria-label={`HTML source of ${label}`}
+            rows={8}
+            value={draftCode}
+            onChange={(e) => {
+              setDraftCode(e.target.value)
+              onChangeCode(e.target.value, title)
+            }}
+          />
+        </div>
+      )}
+
+      <iframe
+        key={reloadKey}
+        ref={frameRef}
+        className="live-widget-frame"
+        title={label}
+        sandbox="allow-scripts allow-forms"
+        src={srcUrl}
+        srcDoc={srcDoc}
+        style={{ height }}
+      />
+
+      <dialog ref={dialogRef} className="modal embed-dialog" aria-label={label} onClose={() => setLarge(false)}>
+        {large && (
+          <>
+            <div className="modalhead">
+              <span>{label}</span>
+              <button type="button" className="iconbtn" aria-label="Close" onClick={() => setLarge(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="embed-large">
+              <iframe
+                title={label}
+                sandbox="allow-scripts allow-forms"
+                src={srcUrl}
+                srcDoc={srcDoc}
+                style={{ height: Math.max(height, 540) }}
+              />
+            </div>
+          </>
+        )}
+      </dialog>
+      {editable && <span className="sr-only">Widget block</span>}
+    </div>
+  )
+}
+
+export function CanvasVideo({
+  boardId,
+  src,
+  title,
+}: {
+  boardId: string
+  src: string
+  title?: string
+}) {
+  const parsed = parseVideoUrl(src)
+  const resolved = parsed?.kind === 'embed' ? parsed.src : resolveAssetUrl(boardId, parsed?.src || src)
+  const label = title || parsed?.title || 'Video'
+
+  return (
+    <div className="canvas-video-box" contentEditable={false}>
+      {parsed?.kind === 'embed' ? (
+        <div className="canvas-video-embed">
+          <iframe
+            src={resolved}
+            title={label}
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowFullScreen
+          />
+        </div>
+      ) : (
+        <video className="canvas-video-player" controls playsInline preload="metadata" src={resolved} />
+      )}
+      <div className="board-embed-cap">
+        <span className="canvas-video-label">
+          <Play size={11} /> {label}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+export function BoardImage({
+  boardId,
+  src,
+  alt,
+}: {
+  boardId: string
+  src: string
+  alt?: string
+}) {
+  const resolved = resolveAssetUrl(boardId, src)
+  const [large, setLarge] = useState(false)
+  const dialog = useRef<HTMLDialogElement>(null)
 
   useEffect(() => {
     if (large) dialog.current?.showModal()
     else dialog.current?.close()
   }, [large])
 
+  const label = alt || src.split('/').pop() || 'Image'
   return (
     <>
-      <span className={`board-embed ${isHtml ? 'visual' : 'image'}`}>
-        {isHtml ? (
-          <iframe ref={frame} src={src} title={title || filename} style={{ height }} />
-        ) : (
-          <img src={src} alt={title || filename} />
-        )}
+      <span className="board-embed image" contentEditable={false}>
+        <img src={resolved} alt={label} />
         <span className="board-embed-cap">
-          <span>{title || filename}</span>
+          <span>{label}</span>
           <button
             type="button"
             className="iconbtn"
-            aria-label={`Enlarge ${title || filename}`}
+            aria-label={`Enlarge ${label}`}
             onClick={(e) => {
               e.stopPropagation()
               setLarge(true)
@@ -79,17 +413,17 @@ function BoardEmbed({ boardId, filename, title }: { boardId: string; filename: s
           </button>
         </span>
       </span>
-      <dialog ref={dialog} className="modal embed-dialog" aria-label={title || filename} onClose={() => setLarge(false)}>
+      <dialog ref={dialog} className="modal embed-dialog" aria-label={label} onClose={() => setLarge(false)}>
         {large && (
           <>
             <div className="modalhead">
-              <span>{title || filename}</span>
+              <span>{label}</span>
               <button type="button" className="iconbtn" aria-label="Close" onClick={() => setLarge(false)}>
                 <X size={16} />
               </button>
             </div>
             <div className="embed-large">
-              {isHtml ? <iframe src={src} title={title || filename} style={{ height: Math.max(height, 520) }} /> : <img src={src} alt={title || filename} />}
+              <img src={resolved} alt={label} />
             </div>
           </>
         )}
@@ -98,7 +432,17 @@ function BoardEmbed({ boardId, filename, title }: { boardId: string; filename: s
   )
 }
 
-function TimelineBlock({ text, env }: { text: string; env: RenderEnv }) {
+export function TimelineBlock({
+  text,
+  elementId,
+  elementsById,
+  onActivateLink,
+}: {
+  text: string
+  elementId: string
+  elementsById: Map<string, CanvasElement>
+  onActivateLink?: (act: LinkActivation) => void
+}) {
   const items = text
     .split('\n')
     .map((line) => line.trim())
@@ -112,10 +456,10 @@ function TimelineBlock({ text, env }: { text: string; env: RenderEnv }) {
 
   if (!items.length) return null
   return (
-    <div className="viz-block viz-timeline" role="region" aria-label="Timeline chart">
+    <div className="viz-block viz-timeline" role="region" aria-label="Timeline chart" contentEditable={false}>
       <div className="viz-timeline-track">
         {items.map((item, idx) => {
-          const linked = item.parsed?.targetId && env.elementsById.has(item.parsed.targetId)
+          const linked = item.parsed?.targetId && elementsById.has(item.parsed.targetId)
           const isBoard = item.label.includes('◇')
           return (
             <button
@@ -123,12 +467,12 @@ function TimelineBlock({ text, env }: { text: string; env: RenderEnv }) {
               type="button"
               className={`viz-step${linked ? ' clickable' : ''}${isBoard ? ' board-stop' : ''}`}
               disabled={!linked}
-              title={linked ? `Peek ${env.elementsById.get(item.parsed!.targetId!)?.title}` : item.label}
+              title={linked ? `Peek ${elementsById.get(item.parsed!.targetId!)?.title}` : item.label}
               onClick={(e) => {
-                if (!linked || !item.parsed || !env.onActivateLink) return
+                if (!linked || !item.parsed || !onActivateLink) return
                 e.stopPropagation()
-                env.onActivateLink({
-                  elementId: env.elementId,
+                onActivateLink({
+                  elementId,
                   label: item.label,
                   parsed: item.parsed,
                   rect: e.currentTarget.getBoundingClientRect(),
@@ -146,7 +490,7 @@ function TimelineBlock({ text, env }: { text: string; env: RenderEnv }) {
   )
 }
 
-function BarChartBlock({ text }: { text: string }) {
+export function BarChartBlock({ text }: { text: string }) {
   const rows = text
     .split('\n')
     .map((line) => line.trim())
@@ -161,7 +505,7 @@ function BarChartBlock({ text }: { text: string }) {
   if (!rows.length) return null
   const max = Math.max(...rows.map((r) => r.value), 1)
   return (
-    <div className="viz-block viz-bars" role="region" aria-label="Bar chart">
+    <div className="viz-block viz-bars" role="region" aria-label="Bar chart" contentEditable={false}>
       {rows.map((row, idx) => (
         <div key={idx} className="viz-bar-row">
           <div className="viz-bar-meta">
@@ -183,7 +527,17 @@ function BarChartBlock({ text }: { text: string }) {
   )
 }
 
-function FlowBlock({ text, env }: { text: string; env: RenderEnv }) {
+export function FlowBlock({
+  text,
+  elementId,
+  elementsById,
+  onActivateLink,
+}: {
+  text: string
+  elementId: string
+  elementsById: Map<string, CanvasElement>
+  onActivateLink?: (act: LinkActivation) => void
+}) {
   const rows = text
     .split('\n')
     .map((line) => line.trim())
@@ -197,20 +551,53 @@ function FlowBlock({ text, env }: { text: string; env: RenderEnv }) {
 
   if (!rows.length) return null
   return (
-    <div className="viz-block viz-flow" role="region" aria-label="Flow diagram">
+    <div className="viz-block viz-flow" role="region" aria-label="Flow diagram" contentEditable={false}>
       {rows.map((row, idx) => (
         <div key={idx} className="viz-flow-row">
-          {row.parts.map((part, pIdx) => (
-            <React.Fragment key={pIdx}>
-              {pIdx > 0 && (
-                <span className="viz-flow-edge">
-                  <ArrowRight size={12} />
-                  {row.edgeLabel && pIdx === row.parts.length - 1 && <small>{row.edgeLabel}</small>}
+          {row.parts.map((part, pIdx) => {
+            const inline = Lexer.lexInline(part)
+            return (
+              <React.Fragment key={pIdx}>
+                {pIdx > 0 && (
+                  <span className="viz-flow-edge">
+                    <ArrowRight size={12} />
+                    {row.edgeLabel && pIdx === row.parts.length - 1 && <small>{row.edgeLabel}</small>}
+                  </span>
+                )}
+                <span className="viz-flow-node">
+                  {inline.map((t, ti) => {
+                    if (t.type === 'link') {
+                      const l = t as { href: string; text: string; title?: string }
+                      const parsed = parseCanvasHref(l.href, l.title)
+                      if (parsed && parsed.targetId && elementsById.has(parsed.targetId)) {
+                        return (
+                          <a
+                            key={ti}
+                            href="#"
+                            className="clink clink-element"
+                            onClick={(e) => {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              onActivateLink?.({
+                                elementId,
+                                label: l.text,
+                                parsed,
+                                rect: e.currentTarget.getBoundingClientRect(),
+                              })
+                            }}
+                          >
+                            {l.text}
+                          </a>
+                        )
+                      }
+                      return <React.Fragment key={ti}>{l.text}</React.Fragment>
+                    }
+                    return <React.Fragment key={ti}>{'text' in t ? String(t.text) : ''}</React.Fragment>
+                  })}
                 </span>
-              )}
-              <span className="viz-flow-node">{inlineTokens(Lexer.lexInline(part), env)}</span>
-            </React.Fragment>
-          ))}
+              </React.Fragment>
+            )
+          })}
         </div>
       ))}
     </div>
@@ -219,28 +606,62 @@ function FlowBlock({ text, env }: { text: string; env: RenderEnv }) {
 
 function CanvasLink({
   href,
+  targetIdAttr,
+  relAttr,
+  qaAttr,
   title,
   labelText,
   children,
   env,
 }: {
   href: string
+  targetIdAttr?: string | null
+  relAttr?: string | null
+  qaAttr?: string | null
   title?: string | null
   labelText: string
   children: React.ReactNode
   env: RenderEnv
 }) {
-  const parsed = parseCanvasHref(href, title)
+  let parsed = parseCanvasHref(href, relAttr || title)
+  const extraQa = (qaAttr || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!parsed && (targetIdAttr || extraQa.length)) {
+    parsed = {
+      kind: targetIdAttr && extraQa.length ? 'both' : targetIdAttr ? 'element' : 'question',
+      targetId: targetIdAttr || undefined,
+      relationship: targetIdAttr ? relAttr || undefined : undefined,
+      qaIds: extraQa,
+    }
+  } else if (parsed) {
+    const targetId = targetIdAttr || parsed.targetId
+    const qaIds = [...new Set([...parsed.qaIds, ...extraQa])]
+    const relationship = targetId ? relAttr || parsed.relationship : undefined
+    parsed = {
+      kind: targetId && qaIds.length ? 'both' : targetId ? 'element' : 'question',
+      targetId,
+      relationship,
+      qaIds,
+    }
+  }
+
   if (parsed) {
-    const anchorIndex = env.nextAnchorIndex(href, labelText)
+    const canonicalHref = buildCanvasHref({ targetId: parsed.targetId, qaIds: parsed.qaIds }) || href
+    const anchorIndex = env.nextAnchorIndex(canonicalHref, labelText)
     const targetEl = parsed.targetId ? env.elementsById.get(parsed.targetId) : undefined
     const pendingQa = parsed.qaIds.some((id) => env.questions[id]?.status === 'pending')
     const hasMissing = Boolean(parsed.targetId && !targetEl)
+    const isArchived = Boolean(targetEl?.archived)
     const kindClass =
       parsed.kind === 'both' ? 'clink-both' : parsed.kind === 'question' ? 'clink-question' : 'clink-element'
     const tooltipParts: string[] = []
     if (targetEl) {
-      tooltipParts.push(parsed.relationship ? `${parsed.relationship} → ${targetEl.title}` : `Peek ${targetEl.title}`)
+      const prefix = isArchived ? 'Archived · ' : ''
+      tooltipParts.push(
+        parsed.relationship ? `${prefix}${parsed.relationship} → ${targetEl.title}` : `${prefix}Peek ${targetEl.title}`,
+      )
     } else if (parsed.targetId) {
       tooltipParts.push(`Missing element (${parsed.targetId})`)
     }
@@ -252,11 +673,12 @@ function CanvasLink({
     return (
       <a
         href="#"
-        className={`clink ${kindClass}${pendingQa ? ' is-pending' : ''}${hasMissing ? ' is-missing' : ''}`}
+        className={`clink ${kindClass}${pendingQa ? ' is-pending' : ''}${hasMissing ? ' is-missing' : ''}${isArchived ? ' is-archived' : ''}`}
         data-clink-kind={parsed.kind}
         data-anchor-index={anchorIndex !== undefined ? String(anchorIndex) : undefined}
         data-target-id={parsed.targetId}
         data-rel={parsed.relationship}
+        data-qa={parsed.qaIds.length ? parsed.qaIds.join(',') : undefined}
         title={tooltipParts.join(' · ')}
         onClick={(e) => {
           e.preventDefault()
@@ -265,7 +687,7 @@ function CanvasLink({
             elementId: env.elementId,
             anchorIndex,
             label: labelText,
-            parsed,
+            parsed: parsed!,
             rect: e.currentTarget.getBoundingClientRect(),
           })
         }}
@@ -304,129 +726,147 @@ function CanvasLink({
   )
 }
 
-function plainTextOf(tokens: Token[] | undefined): string {
-  return (tokens ?? [])
-    .map((t) => {
-      if ('tokens' in t && Array.isArray(t.tokens)) return plainTextOf(t.tokens)
-      if ('text' in t && typeof t.text === 'string') return decodeHtml(t.text)
-      return ''
-    })
-    .join('')
-}
+function renderDomNode(node: ChildNode, key: React.Key, env: RenderEnv): React.ReactNode {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node.textContent
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return null
 
-function inlineTokens(tokens: Token[] | undefined, env: RenderEnv): React.ReactNode {
-  return (tokens ?? []).map((t, i) => {
-    switch (t.type) {
-      case 'strong':
-        return <strong key={i}>{inlineTokens((t as Tokens.Strong).tokens, env)}</strong>
-      case 'em':
-        return <em key={i}>{inlineTokens((t as Tokens.Em).tokens, env)}</em>
-      case 'del':
-        return <del key={i}>{inlineTokens((t as Tokens.Del).tokens, env)}</del>
-      case 'codespan':
-        return <code key={i}>{decodeHtml((t as Tokens.Codespan).text)}</code>
-      case 'br':
-        return <br key={i} />
-      case 'link': {
-        const link = t as Tokens.Link
-        const labelText = plainTextOf(link.tokens) || decodeHtml(link.text)
-        return (
-          <CanvasLink key={i} href={link.href} title={link.title} labelText={labelText} env={env}>
-            {inlineTokens(link.tokens, env)}
-          </CanvasLink>
-        )
-      }
-      case 'image': {
-        const img = t as Tokens.Image
-        return <BoardEmbed key={i} boardId={env.boardId} filename={img.href} title={decodeHtml(img.text)} />
-      }
-      case 'text':
-        return 'tokens' in t && t.tokens ? (
-          <React.Fragment key={i}>{inlineTokens(t.tokens, env)}</React.Fragment>
-        ) : (
-          decodeHtml((t as Tokens.Text).text)
-        )
-      case 'escape':
-        return (t as Tokens.Escape).text
-      default:
-        return 'text' in t ? decodeHtml(String(t.text)) : null
-    }
-  })
-}
+  const el = node as HTMLElement
+  const tag = el.tagName.toLowerCase()
 
-function blockTokens(tokens: Token[], env: RenderEnv): React.ReactNode {
-  return tokens.map((t, i) => {
-    switch (t.type) {
-      case 'space':
-      case 'def':
-        return null
-      case 'heading': {
-        const h = t as Tokens.Heading
-        if (h.depth <= 2) return <h3 key={i}>{inlineTokens(h.tokens, env)}</h3>
-        return <h4 key={i}>{inlineTokens(h.tokens, env)}</h4>
-      }
-      case 'paragraph':
-        return <p key={i}>{inlineTokens((t as Tokens.Paragraph).tokens, env)}</p>
-      case 'code': {
-        const code = t as Tokens.Code
-        const lang = (code.lang || '').trim().toLowerCase()
-        if (lang === 'timeline') return <TimelineBlock key={i} text={code.text} env={env} />
-        if (lang === 'bar' || lang === 'chart') return <BarChartBlock key={i} text={code.text} />
-        if (lang === 'flow') return <FlowBlock key={i} text={code.text} env={env} />
-        return (
-          <pre key={i}>
-            <code>{code.text}</code>
-          </pre>
-        )
-      }
-      case 'blockquote':
-        return <blockquote key={i}>{blockTokens((t as Tokens.Blockquote).tokens, env)}</blockquote>
-      case 'hr':
-        return <hr key={i} />
-      case 'list': {
-        const list = t as Tokens.List
-        const items = list.items.map((item, n) => <li key={n}>{blockTokens(item.tokens, env)}</li>)
-        return list.ordered ? (
-          <ol key={i} start={list.start || 1}>
-            {items}
-          </ol>
-        ) : (
-          <ul key={i}>{items}</ul>
-        )
-      }
-      case 'checkbox':
-        return (t as Tokens.Checkbox).checked ? '☑ ' : '☐ '
-      case 'table': {
-        const table = t as Tokens.Table
-        return (
-          <div className="rich-table-wrap" key={i}>
-            <table>
-              <thead>
-                <tr>
-                  {table.header.map((cell, n) => (
-                    <th key={n}>{inlineTokens(cell.tokens, env)}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {table.rows.map((row, n) => (
-                  <tr key={n}>
-                    {row.map((cell, m) => (
-                      <td key={m}>{inlineTokens(cell.tokens, env)}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )
-      }
-      case 'text':
-        return <React.Fragment key={i}>{inlineTokens([t], env)}</React.Fragment>
-      default:
-        return <p key={i}>{t.raw.trim()}</p>
+  if (tag === 'script' || tag === 'style') return null
+
+  // Custom block: Live HTML / API widget
+  if (tag === 'div' && el.dataset.type === 'live-widget') {
+    return (
+      <LiveHtmlWidget
+        key={key}
+        boardId={env.boardId}
+        elementId={env.elementId}
+        title={el.dataset.title || el.dataset.asset || 'Live HTML Widget'}
+        asset={el.dataset.asset || undefined}
+        code={el.dataset.code || undefined}
+        initialHeight={Number(el.dataset.height) || 220}
+        onPeekElement={(targetId, label, rect) => {
+          env.onActivateLink?.({
+            elementId: env.elementId,
+            label,
+            parsed: { kind: 'element', targetId, qaIds: [] },
+            rect,
+          })
+        }}
+      />
+    )
+  }
+
+  // Custom block: Video
+  if (tag === 'div' && el.dataset.type === 'canvas-video') {
+    return <CanvasVideo key={key} boardId={env.boardId} src={el.dataset.src || ''} title={el.dataset.title} />
+  }
+
+  // Custom block: Native visual chart (timeline, bar, flow)
+  if (tag === 'div' && el.dataset.type === 'canvas-viz') {
+    const kind = (el.dataset.kind || '').toLowerCase()
+    const raw = el.dataset.raw || ''
+    if (kind === 'timeline') {
+      return (
+        <TimelineBlock
+          key={key}
+          text={raw}
+          elementId={env.elementId}
+          elementsById={env.elementsById}
+          onActivateLink={env.onActivateLink}
+        />
+      )
     }
-  })
+    if (kind === 'bar' || kind === 'chart') {
+      return <BarChartBlock key={key} text={raw} />
+    }
+    if (kind === 'flow') {
+      return (
+        <FlowBlock
+          key={key}
+          text={raw}
+          elementId={env.elementId}
+          elementsById={env.elementsById}
+          onActivateLink={env.onActivateLink}
+        />
+      )
+    }
+    return null
+  }
+
+  // Images
+  if (tag === 'img') {
+    const src = el.getAttribute('src') || el.dataset.asset || ''
+    if (!src) return null
+    return <BoardImage key={key} boardId={env.boardId} src={src} alt={el.getAttribute('alt') || undefined} />
+  }
+
+  // Video tag directly in HTML
+  if (tag === 'video') {
+    const src = el.getAttribute('src') || el.querySelector('source')?.getAttribute('src') || ''
+    if (!src) return null
+    return <CanvasVideo key={key} boardId={env.boardId} src={src} title={el.getAttribute('title') || undefined} />
+  }
+
+  // Links (canvas links + Q&A + web)
+  if (tag === 'a') {
+    const children = [...el.childNodes].map((child, idx) => renderDomNode(child, idx, env))
+    return (
+      <CanvasLink
+        key={key}
+        href={el.getAttribute('href') || ''}
+        targetIdAttr={el.dataset.targetId}
+        relAttr={el.dataset.rel}
+        qaAttr={el.dataset.qa}
+        title={el.getAttribute('title')}
+        labelText={el.textContent || ''}
+        env={env}
+      >
+        {children}
+      </CanvasLink>
+    )
+  }
+
+  // Tables wrapped in horizontal scroll container
+  if (tag === 'table') {
+    const children = [...el.childNodes].map((child, idx) => renderDomNode(child, idx, env))
+    return (
+      <div className="rich-table-wrap" key={key}>
+        <table>{children}</table>
+      </div>
+    )
+  }
+
+  const children = [...el.childNodes].map((child, idx) => renderDomNode(child, idx, env))
+
+  if (!ALLOWED_HTML_TAGS.has(tag)) {
+    return <React.Fragment key={key}>{children}</React.Fragment>
+  }
+
+  const props: Record<string, unknown> = { key }
+  const className = el.getAttribute('class')
+  if (className) props.className = className
+  if (tag === 'th' || tag === 'td') {
+    const colspan = Number(el.getAttribute('colspan'))
+    const rowspan = Number(el.getAttribute('rowspan'))
+    if (colspan > 1) props.colSpan = colspan
+    if (rowspan > 1) props.rowSpan = rowspan
+  }
+  if (tag === 'ol') {
+    const start = Number(el.getAttribute('start'))
+    if (Number.isFinite(start) && start > 1) props.start = start
+  }
+  if (tag === 'details' && el.hasAttribute('open')) {
+    props.open = true
+  }
+
+  if (tag === 'br' || tag === 'hr') {
+    return React.createElement(tag, props)
+  }
+  return React.createElement(tag, props, children)
 }
 
 export function RichBody({
@@ -446,8 +886,13 @@ export function RichBody({
   onActivateLink?: (act: LinkActivation) => void
   onOpenExternal?: (url: string) => void
 }) {
-  const tokens = useMemo(() => Lexer.lex(body), [body])
-  const anchors = useMemo(() => findInlineLinks(body), [body])
+  const html = useMemo(() => ensureHtmlBody(body), [body])
+  const anchors = useMemo(() => findInlineLinks(html), [html])
+  const parsedBody = useMemo(() => {
+    if (!html.trim()) return null
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    return doc.body
+  }, [html])
 
   let cursor = 0
   const env: RenderEnv = {
@@ -470,5 +915,10 @@ export function RichBody({
     onOpenExternal,
   }
 
-  return <div className="rich-body">{blockTokens(tokens, env)}</div>
+  if (!parsedBody) return <div className="rich-body" />
+  return (
+    <div className="rich-body">
+      {[...parsedBody.childNodes].map((node, idx) => renderDomNode(node, idx, env))}
+    </div>
+  )
 }

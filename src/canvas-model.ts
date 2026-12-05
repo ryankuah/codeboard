@@ -1,6 +1,27 @@
-// Data model, inline hyperlink/Q&A markup helpers, and derived relationship tagging for the free canvas.
+// Data model, inline hyperlink/Q&A markup helpers (HTML + legacy Markdown),
+// archiving, per-card prompt history, and derived relationship tagging for the free canvas.
+import {
+  decodeHtmlEntities,
+  ensureHtmlBody,
+  escapeHtml,
+  formatHtmlCanvasLink,
+  isHtmlBody,
+} from './html-codec.ts'
 
 export type ElementKind = 'note' | 'chart' | 'concept'
+
+export type CardPromptEntry = {
+  id: string
+  prompt: string
+  summary: string
+  createdCards?: Array<{ id: string; title: string }>
+  updatedCards?: Array<{ id: string; title: string }>
+  linkedCount?: number
+  previousBody?: string
+  status: 'pending' | 'done' | 'error'
+  error?: string
+  at: number
+}
 
 export type CanvasElement = {
   id: string
@@ -12,6 +33,9 @@ export type CanvasElement = {
   height?: number
   z?: number
   kind?: ElementKind
+  archived?: boolean
+  archivedAt?: number
+  promptHistory?: CardPromptEntry[]
   updatedAt: number
 }
 
@@ -101,6 +125,8 @@ export type InlineLinkSpan = {
   end: number
   raw: string
   label: string
+  innerHtml?: string
+  format: 'html' | 'markdown'
   href: string
   title?: string
   parsed: ParsedCanvasLink
@@ -233,6 +259,17 @@ export function formatCanvasLink(
   return `[${safeLabel}](${href})`
 }
 
+function readAttr(attrs: string, name: string): string | undefined {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i')
+  const m = re.exec(attrs)
+  if (!m) return undefined
+  return decodeHtmlEntities(m[1] ?? m[2] ?? '')
+}
+
+function stripTagsToPlain(html: string): string {
+  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ''))
+}
+
 /** Regions of body that are non-linkable fenced code blocks (keeps timeline/flow blocks linkable). */
 function ignoredCodeRanges(body: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = []
@@ -265,12 +302,80 @@ function insideRanges(pos: number, ranges: Array<[number, number]>): boolean {
   return ranges.some(([s, e]) => pos >= s && pos < e)
 }
 
-/** Finds all inline canvas links (`el:` / `qa:`) with exact character offsets in `body`. */
+function findHtmlInlineLinks(body: string): InlineLinkSpan[] {
+  const spans: InlineLinkSpan[] = []
+  // Skip live-widget / pre code regions when finding anchors.
+  const skipRanges: Array<[number, number]> = []
+  const skipRe = /<(?:pre\b[^>]*>[\s\S]*?<\/pre>|div\b[^>]*data-type="(?:live-widget|canvas-viz)"[^>]*>[\s\S]*?<\/div>)/gi
+  let sm: RegExpExecArray | null
+  while ((sm = skipRe.exec(body)) !== null) {
+    skipRanges.push([sm.index, sm.index + sm[0].length])
+  }
+
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi
+  let match: RegExpExecArray | null
+  let index = 0
+  while ((match = anchorRe.exec(body)) !== null) {
+    if (insideRanges(match.index, skipRanges)) continue
+    const attrs = match[1] || ''
+    const innerHtml = match[2] || ''
+    const href = readAttr(attrs, 'href') || ''
+    const dataTarget = readAttr(attrs, 'data-target-id')?.trim() || undefined
+    const dataRel = readAttr(attrs, 'data-rel')?.trim() || undefined
+    const dataQa = (readAttr(attrs, 'data-qa') || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const titleAttr = readAttr(attrs, 'title')
+
+    let parsed = parseCanvasHref(href, dataRel || titleAttr)
+    if (!parsed && (dataTarget || dataQa.length)) {
+      parsed = {
+        kind: dataTarget && dataQa.length ? 'both' : dataTarget ? 'element' : 'question',
+        targetId: dataTarget,
+        relationship: dataTarget ? dataRel : undefined,
+        qaIds: dataQa,
+      }
+    } else if (parsed) {
+      // Merge explicit data attributes if present (TipTap may serialize attrs alongside href).
+      const targetId = dataTarget ?? parsed.targetId
+      const qaIds = [...new Set([...(parsed.qaIds ?? []), ...dataQa])]
+      const relationship = targetId ? dataRel ?? parsed.relationship : undefined
+      parsed = {
+        kind: targetId && qaIds.length ? 'both' : targetId ? 'element' : 'question',
+        targetId,
+        relationship,
+        qaIds,
+      }
+    }
+    if (!parsed) continue
+
+    const canonicalHref = buildCanvasHref({ targetId: parsed.targetId, qaIds: parsed.qaIds })
+    spans.push({
+      index: index++,
+      start: match.index,
+      end: match.index + match[0].length,
+      raw: match[0],
+      label: stripTagsToPlain(innerHtml),
+      innerHtml,
+      format: 'html',
+      href: canonicalHref || href,
+      title: parsed.relationship,
+      parsed,
+    })
+  }
+  return spans
+}
+
+/** Finds all inline canvas links (`el:` / `qa:`) with exact character offsets in `body` (supports HTML and Markdown). */
 export function findInlineLinks(body: string): InlineLinkSpan[] {
+  if (!body) return []
+  if (isHtmlBody(body) || /<a\b[^>]*(?:data-canvas-link|data-target-id|data-qa|href="(?:el|qa):)/i.test(body)) {
+    return findHtmlInlineLinks(body)
+  }
+
   const ignored = ignoredCodeRanges(body)
   const spans: InlineLinkSpan[] = []
-  // Match standard markdown links: [label](href) or [label](href "title")
-  // Excludes images preceded by '!'.
   const re = /(?<!!)\[((?:\\.|[^\]\n])+)\]\(((?:el|qa):[^\s)]+)(?:\s+"([^"\n]*)")?\)/g
   let match: RegExpExecArray | null
   let index = 0
@@ -287,6 +392,7 @@ export function findInlineLinks(body: string): InlineLinkSpan[] {
       end: match.index + match[0].length,
       raw: match[0],
       label,
+      format: 'markdown',
       href,
       title,
       parsed,
@@ -315,9 +421,10 @@ function singularTypeName(title: string): string {
 const PART_OF_RE = /^(part\s+of|in|belongs\s+to|within|inside|member\s+of|stage\s+of)$/i
 const IS_A_RE = /^(is\s+a|is\s+an|type|kind\s+of|category|instance\s+of)$/i
 
-/** Computes outgoing links, incoming relationships, and derived semantic tags for every element on a board. */
+/** Computes outgoing links, incoming relationships, and derived semantic tags for active (non-archived) elements. */
 export function computeBoardGraph(elements: CanvasElement[]): Map<string, ElementGraphInfo> {
-  const byId = new Map(elements.map((e) => [e.id, e]))
+  const activeElements = elements.filter((e) => !e.archived)
+  const byId = new Map(activeElements.map((e) => [e.id, e]))
   const outgoingMap = new Map<string, OutgoingRelation[]>()
   const incomingMap = new Map<string, IncomingRelation[]>()
   for (const el of elements) {
@@ -325,7 +432,7 @@ export function computeBoardGraph(elements: CanvasElement[]): Map<string, Elemen
     incomingMap.set(el.id, [])
   }
 
-  for (const el of elements) {
+  for (const el of activeElements) {
     const links = findInlineLinks(el.body)
     const seenOut = new Set<string>()
     for (const link of links) {
@@ -412,6 +519,7 @@ export function collectBoardRelationships(elements: CanvasElement[]): string[] {
   const seen = new Map<string, string>()
   for (const r of DEFAULT_RELATIONSHIPS) seen.set(r.toLowerCase(), r)
   for (const el of elements) {
+    if (el.archived) continue
     for (const link of findInlineLinks(el.body)) {
       const rel = link.parsed.relationship?.trim()
       if (rel && !seen.has(rel.toLowerCase())) seen.set(rel.toLowerCase(), rel)
@@ -428,7 +536,8 @@ export type SelectionTarget =
   | { mode: 'rendered'; text: string; prefix: string; suffix: string }
 
 function normalizeForMatch(s: string): string {
-  return s
+  return decodeHtmlEntities(s)
+    .replace(/<[^>]+>/g, ' ')
     .replace(/\[([^\]]+)\]\((?:el|qa|https?|file|repo):[^)]+\)/g, '$1')
     .replace(/[*_`~#>|]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -453,13 +562,93 @@ function buildFlexiblePattern(text: string): RegExp {
   return new RegExp(parts.join('[\\s*_`~]+'), 'g')
 }
 
-/** Finds character range [start, end] in `body` for a rendered selection, avoiding link URLs and code blocks. */
+/** Finds character range [start, end] in an HTML body for a rendered text selection, staying outside tags/existing anchors. */
+function locateHtmlRenderedSelection(
+  html: string,
+  text: string,
+  prefix: string,
+  suffix: string,
+): { start: number; end: number } | undefined {
+  const clean = text.trim()
+  if (!clean) return undefined
+
+  // Exclude <pre>, <a ...>...</a>, and widget/viz blocks from plain text matching.
+  const excluded: Array<[number, number]> = []
+  const exclRe = /<(?:pre\b[^>]*>[\s\S]*?<\/pre>|a\b[^>]*>[\s\S]*?<\/a>|div\b[^>]*data-type="(?:live-widget|canvas-viz)"[^>]*>[\s\S]*?<\/div>)/gi
+  let em: RegExpExecArray | null
+  while ((em = exclRe.exec(html)) !== null) {
+    excluded.push([em.index, em.index + em[0].length])
+  }
+
+  // Collect text segments outside HTML tags.
+  const textRuns: Array<{ rawStart: number; rawEnd: number; decoded: string }> = []
+  const tagRe = /<[^>]+>/g
+  let last = 0
+  let tm: RegExpExecArray | null
+  const pushRun = (s: number, e: number) => {
+    if (e <= s) return
+    if (insideRanges(s, excluded)) return
+    textRuns.push({ rawStart: s, rawEnd: e, decoded: decodeHtmlEntities(html.slice(s, e)) })
+  }
+  while ((tm = tagRe.exec(html)) !== null) {
+    pushRun(last, tm.index)
+    last = tm.index + tm[0].length
+  }
+  pushRun(last, html.length)
+
+  const normPrefix = normalizeForMatch(prefix)
+  const normSuffix = normalizeForMatch(suffix)
+  const candidates: Array<{ start: number; end: number; score: number }> = []
+
+  // First try exact/entity-encoded match within a single text node (the common case in HTML & tables).
+  const rawNeedles = [...new Set([clean, escapeHtml(clean)])]
+  for (const run of textRuns) {
+    const rawSlice = html.slice(run.rawStart, run.rawEnd)
+    for (const needle of rawNeedles) {
+      let from = 0
+      while (from < rawSlice.length) {
+        const hit = rawSlice.indexOf(needle, from)
+        if (hit < 0) break
+        const start = run.rawStart + hit
+        const end = start + needle.length
+        const before = normalizeForMatch(html.slice(Math.max(0, start - 140), start))
+        const after = normalizeForMatch(html.slice(end, Math.min(html.length, end + 140)))
+        const score = commonSuffixLength(before, normPrefix) + commonPrefixLength(after, normSuffix)
+        candidates.push({ start, end, score })
+        from = hit + needle.length
+      }
+    }
+  }
+
+  // Fallback: match across inline formatting tags like <strong>foo</strong> bar.
+  if (!candidates.length) {
+    const words = clean.split(/\s+/).map((w) => escapeHtml(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    const acrossTags = new RegExp(words.join('(?:\\s|<\\/?(?:strong|em|b|i|code|s|span)[^>]*>)+'), 'g')
+    let am: RegExpExecArray | null
+    while ((am = acrossTags.exec(html)) !== null) {
+      const start = am.index
+      const end = start + am[0].length
+      if (insideRanges(start, excluded)) continue
+      const before = normalizeForMatch(html.slice(Math.max(0, start - 140), start))
+      const after = normalizeForMatch(html.slice(end, Math.min(html.length, end + 140)))
+      const score = commonSuffixLength(before, normPrefix) + commonPrefixLength(after, normSuffix)
+      candidates.push({ start, end, score })
+    }
+  }
+
+  if (!candidates.length) return undefined
+  candidates.sort((a, b) => b.score - a.score || a.start - b.start)
+  return { start: candidates[0].start, end: candidates[0].end }
+}
+
+/** Finds character range [start, end] in Markdown `body` for a rendered selection, avoiding link URLs and code blocks. */
 function locateRenderedSelection(body: string, text: string, prefix: string, suffix: string): { start: number; end: number } | undefined {
+  if (isHtmlBody(body)) return locateHtmlRenderedSelection(body, text, prefix, suffix)
+
   const clean = text.trim()
   if (!clean) return undefined
   const ignored = ignoredCodeRanges(body)
   const existingLinks = findInlineLinks(body)
-  // Avoid matching inside the "(el:...)" URL portion of any markdown link.
   const urlRanges: Array<[number, number]> = []
   const mdLinkRe = /\[(?:\\.|[^\]\n])+\](\([^)\n]+\))/g
   let m: RegExpExecArray | null
@@ -478,7 +667,6 @@ function locateRenderedSelection(body: string, text: string, prefix: string, suf
       const start = match.index
       const end = start + match[0].length
       if (insideRanges(start, ignored) || insideRanges(start, urlRanges)) continue
-      // Don't match partially inside an existing link label unless it spans the whole label.
       const enclosing = existingLinks.find((l) => start >= l.start && end <= l.end)
       if (enclosing && match[0].trim() !== enclosing.label.trim()) continue
       const before = normalizeForMatch(body.slice(Math.max(0, start - 90), start))
@@ -506,14 +694,15 @@ export type LinkMutation = {
 }
 
 /**
- * Applies a link or Q&A highlight mutation to a selection in `body`.
- * If the selection is already an inline link/question anchor, merges or updates it in place!
+ * Applies a link or Q&A highlight mutation to a selection in `body` (supports both HTML and Markdown).
+ * If the selection is already an inline link/question anchor, merges or updates it in place.
  */
 export function mutateSelectionLink(
   body: string,
   selection: SelectionTarget,
   mutation: LinkMutation,
 ): { body: string; matched: boolean; label: string } {
+  const htmlMode = isHtmlBody(body)
   const links = findInlineLinks(body)
 
   const applyToAnchor = (anchor: InlineLinkSpan) => {
@@ -530,9 +719,20 @@ export function mutateSelectionLink(
     let nextQa = [...anchor.parsed.qaIds]
     if (mutation.addQaId && !nextQa.includes(mutation.addQaId)) nextQa.push(mutation.addQaId)
     if (mutation.removeQaId) nextQa = nextQa.filter((id) => id !== mutation.removeQaId)
-    const replacement = nextTarget || nextQa.length
-      ? formatCanvasLink(anchor.label, { targetId: nextTarget, relationship: nextRel, qaIds: nextQa })
-      : anchor.label
+
+    let replacement: string
+    if (anchor.format === 'html') {
+      const inner = anchor.innerHtml ?? escapeHtml(anchor.label)
+      replacement =
+        nextTarget || nextQa.length
+          ? formatHtmlCanvasLink(inner, { targetId: nextTarget, relationship: nextRel, qaIds: nextQa })
+          : inner
+    } else {
+      replacement =
+        nextTarget || nextQa.length
+          ? formatCanvasLink(anchor.label, { targetId: nextTarget, relationship: nextRel, qaIds: nextQa })
+          : anchor.label
+    }
     return {
       body: body.slice(0, anchor.start) + replacement + body.slice(anchor.end),
       matched: true,
@@ -557,7 +757,6 @@ export function mutateSelectionLink(
 
   if (!range) return { body, matched: false, label: selection.text }
 
-  // If the located range coincides with or sits inside an existing inline link, update it cleanly!
   const enclosing = links.find((l) => range!.start >= l.start && range!.end <= l.end)
   if (enclosing) return applyToAnchor(enclosing)
 
@@ -568,15 +767,16 @@ export function mutateSelectionLink(
   if (!inner) return { body, matched: false, label: selection.text }
 
   const qaIds = mutation.addQaId ? [mutation.addQaId] : []
-  const replacement = formatCanvasLink(inner, {
+  const opts = {
     targetId: mutation.clearElementLink ? undefined : mutation.targetId,
     relationship: mutation.clearElementLink ? undefined : mutation.relationship,
     qaIds,
-  })
+  }
+  const replacement = htmlMode ? formatHtmlCanvasLink(inner, opts) : formatCanvasLink(inner, opts)
   return {
     body: body.slice(0, range.start) + lead + replacement + trail + body.slice(range.end),
     matched: true,
-    label: inner,
+    label: htmlMode ? stripTagsToPlain(inner) : inner,
   }
 }
 
@@ -588,31 +788,60 @@ export function removeQuestionFromBody(body: string, qaId: string): string {
     const l = links[i]
     if (!l.parsed.qaIds.includes(qaId)) continue
     const remainingQa = l.parsed.qaIds.filter((id) => id !== qaId)
-    const replacement = l.parsed.targetId || remainingQa.length
-      ? formatCanvasLink(l.label, {
-          targetId: l.parsed.targetId,
-          relationship: l.parsed.relationship,
-          qaIds: remainingQa,
-        })
-      : l.label
+    let replacement: string
+    if (l.format === 'html') {
+      const inner = l.innerHtml ?? escapeHtml(l.label)
+      replacement =
+        l.parsed.targetId || remainingQa.length
+          ? formatHtmlCanvasLink(inner, {
+              targetId: l.parsed.targetId,
+              relationship: l.parsed.relationship,
+              qaIds: remainingQa,
+            })
+          : inner
+    } else {
+      replacement =
+        l.parsed.targetId || remainingQa.length
+          ? formatCanvasLink(l.label, {
+              targetId: l.parsed.targetId,
+              relationship: l.parsed.relationship,
+              qaIds: remainingQa,
+            })
+          : l.label
+    }
     next = next.slice(0, l.start) + replacement + next.slice(l.end)
   }
   return next
 }
 
-/** Unlinks any inline references to a deleted element across all elements, preserving Q&A anchors if present. */
+/** Unlinks any inline references to a permanently deleted element, preserving Q&A anchors if present. */
 export function removeElementLinksFromBody(body: string, deletedId: string): string {
   const links = findInlineLinks(body)
   let next = body
   for (let i = links.length - 1; i >= 0; i--) {
     const l = links[i]
     if (l.parsed.targetId !== deletedId) continue
-    const replacement = l.parsed.qaIds.length
-      ? formatCanvasLink(l.label, { qaIds: l.parsed.qaIds })
-      : l.label
+    let replacement: string
+    if (l.format === 'html') {
+      const inner = l.innerHtml ?? escapeHtml(l.label)
+      replacement = l.parsed.qaIds.length ? formatHtmlCanvasLink(inner, { qaIds: l.parsed.qaIds }) : inner
+    } else {
+      replacement = l.parsed.qaIds.length ? formatCanvasLink(l.label, { qaIds: l.parsed.qaIds }) : l.label
+    }
     next = next.slice(0, l.start) + replacement + next.slice(l.end)
   }
   return next
+}
+
+/** Upgrades any legacy Markdown element bodies in a board to directly-editable HTML on load. */
+export function normalizeBoard(board: Board): Board {
+  let changed = false
+  const elements = (board.elements ?? []).map((el) => {
+    if (!el.body || isHtmlBody(el.body)) return el
+    changed = true
+    return { ...el, body: ensureHtmlBody(el.body) }
+  })
+  return changed ? { ...board, elements } : board
 }
 
 export function createBlankBoard(name: string, id?: string, projectId?: string, codebasePath?: string): Board {
@@ -631,14 +860,15 @@ export function createBlankBoard(name: string, id?: string, projectId?: string, 
         kind: 'note',
         x: 100,
         y: 80,
-        width: 420,
+        width: 440,
         z: 1,
         updatedAt: now,
         body: [
-          'Double-click anywhere on the canvas to place a new element, or click **Edit** to type Markdown, tables, and charts.',
-          '',
-          '- Highlight any phrase and **right-click** to link it to another element (with an optional relationship like `part of` or `is a`).',
-          '- Highlight and **right-click** to **Ask AI** (creates a purple Q&A highlight) or **Edit with AI**.',
+          '<p>Double-click anywhere on the canvas to place a new card, or select a card and use its bottom AI bar to build charts, tables, and live HTML widgets.</p>',
+          '<ul>',
+          '<li><p><strong>Double-click</strong> any text or table cell to edit directly in place.</p></li>',
+          '<li><p>Highlight text and <strong>right-click</strong> to link, ask AI (purple Q&amp;A), or develop a new linked card.</p></li>',
+          '</ul>',
         ].join('\n'),
       },
     ],

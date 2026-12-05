@@ -2,7 +2,7 @@
 // double-click to place elements anywhere, animated jump-to-element viewport movement.
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import type { Ref } from 'react'
-import { Plus, Scan, Table2, ZoomIn, ZoomOut } from 'lucide-react'
+import { Archive, Plus, Scan, Table2, ZoomIn, ZoomOut } from 'lucide-react'
 import type { CanvasElement, ElementGraphInfo, ElementKind, QuestionThread, ViewportState } from './canvas-model'
 import { ElementCard } from './element-card'
 import type { ElementContextRequest } from './element-card'
@@ -26,6 +26,10 @@ export function FreeCanvas({
   initialViewport,
   selectedId,
   editingId,
+  autoFocusPromptId,
+  hasConnection,
+  archivedCount,
+  archiveOpen,
   filterTag,
   busyElements,
   undoMap,
@@ -38,8 +42,11 @@ export function FreeCanvas({
   onCreateElementAt,
   onStartEdit,
   onStopEdit,
-  onDeleteElement,
+  onArchiveElement,
+  onToggleArchive,
   onUndoElement,
+  onRestoreSnapshot,
+  onSubmitCardPrompt,
   onActivateLink,
   onElementContextMenu,
   onCanvasContextMenu,
@@ -47,6 +54,7 @@ export function FreeCanvas({
   onOpenExternal,
   onAttachFiles,
   onPeekElement,
+  onManageConnections,
   ref,
 }: {
   boardId: string
@@ -57,6 +65,10 @@ export function FreeCanvas({
   initialViewport?: ViewportState
   selectedId?: string
   editingId?: string
+  autoFocusPromptId?: string
+  hasConnection: boolean
+  archivedCount: number
+  archiveOpen: boolean
   filterTag?: string
   busyElements: Set<string>
   undoMap: Record<string, string>
@@ -66,11 +78,14 @@ export function FreeCanvas({
   onMoveElement: (id: string, x: number, y: number, commit: boolean) => void
   onResizeElement: (id: string, width: number, commit: boolean) => void
   onUpdateElement: (id: string, patch: Partial<Pick<CanvasElement, 'title' | 'body' | 'kind'>>) => void
-  onCreateElementAt: (x: number, y: number, kind?: ElementKind) => void
+  onCreateElementAt: (x: number, y: number, kind?: ElementKind, opts?: { focusPrompt?: boolean; startEditing?: boolean }) => void
   onStartEdit: (id: string) => void
   onStopEdit: () => void
-  onDeleteElement: (id: string) => void
+  onArchiveElement: (id: string) => void
+  onToggleArchive: () => void
   onUndoElement: (id: string) => void
+  onRestoreSnapshot: (id: string, body: string) => void
+  onSubmitCardPrompt: (id: string, prompt: string) => void
   onActivateLink: (act: LinkActivation) => void
   onElementContextMenu: (req: ElementContextRequest) => void
   onCanvasContextMenu: (at: { clientX: number; clientY: number; worldX: number; worldY: number }) => void
@@ -78,6 +93,7 @@ export function FreeCanvas({
   onOpenExternal: (url: string) => void
   onAttachFiles: (elementId: string, files: File[]) => void
   onPeekElement: (sourceElementId: string, targetId: string, rect: DOMRect, relationship?: string) => void
+  onManageConnections: () => void
   ref?: Ref<FreeCanvasHandle>
 }) {
   const viewportRef = useRef<HTMLDivElement>(null)
@@ -222,7 +238,10 @@ export function FreeCanvas({
   // Track Spacebar for hand-panning anywhere on the board.
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !(e.target as HTMLElement)?.closest('input, textarea, select')) {
+      if (
+        e.code === 'Space' &&
+        !(e.target as HTMLElement)?.closest('input, textarea, select, [contenteditable="true"]')
+      ) {
         setSpaceDown(true)
       }
     }
@@ -245,7 +264,9 @@ export function FreeCanvas({
       // Let scrollable textareas or overflowing tables scroll naturally unless zooming.
       const target = e.target as HTMLElement
       if (!e.ctrlKey && !e.metaKey) {
-        const scrollable = target.closest('.ccard-textarea, .viz-timeline, .rich-table-wrap') as HTMLElement | null
+        const scrollable = target.closest(
+          '.ccard-textarea, .viz-timeline, .rich-table-wrap, .ccard-prompt-history, .rich-editor-content',
+        ) as HTMLElement | null
         if (scrollable) {
           const canScrollY = scrollable.scrollHeight > scrollable.clientHeight + 2 && Math.abs(e.deltaY) > Math.abs(e.deltaX)
           const canScrollX = scrollable.scrollWidth > scrollable.clientWidth + 2 && Math.abs(e.deltaX) > Math.abs(e.deltaY)
@@ -330,7 +351,7 @@ export function FreeCanvas({
       onDoubleClick={(e) => {
         if (e.target !== viewportRef.current && !(e.target as HTMLElement).classList.contains('canvas-world')) return
         const pt = clientToWorld(e.clientX, e.clientY)
-        onCreateElementAt(pt.x - 160, pt.y - 40, 'note')
+        onCreateElementAt(pt.x - 180, pt.y - 40, 'note', { focusPrompt: true })
       }}
       onContextMenu={(e) => {
         if (e.target !== viewportRef.current && !(e.target as HTMLElement).classList.contains('canvas-world')) return
@@ -361,6 +382,8 @@ export function FreeCanvas({
               scale={vp.scale}
               selected={selectedId === el.id}
               editing={editingId === el.id}
+              autoFocusPrompt={autoFocusPromptId === el.id}
+              hasConnection={hasConnection}
               justJumped={jumpedId === el.id}
               dimmed={Boolean(filterTag && !matchesTag)}
               aiBusy={busyElements.has(el.id)}
@@ -372,14 +395,18 @@ export function FreeCanvas({
               onUpdate={(patch) => onUpdateElement(el.id, patch)}
               onStartEdit={() => onStartEdit(el.id)}
               onStopEdit={onStopEdit}
-              onDelete={() => onDeleteElement(el.id)}
+              onArchive={() => onArchiveElement(el.id)}
               onUndo={() => onUndoElement(el.id)}
+              onRestoreSnapshot={(body) => onRestoreSnapshot(el.id, body)}
+              onSubmitPrompt={(prompt) => onSubmitCardPrompt(el.id, prompt)}
+              onJumpToElement={jumpTo}
               onActivateLink={onActivateLink}
               onContextMenu={onElementContextMenu}
               onOpenAiPrompt={(rect) => onOpenAiPrompt(el.id, rect)}
               onOpenExternal={onOpenExternal}
               onAttachFiles={(files) => onAttachFiles(el.id, files)}
               onPeekElement={(targetId, rect, rel) => onPeekElement(el.id, targetId, rect, rel)}
+              onManageConnections={onManageConnections}
             />
           )
         })}
@@ -393,7 +420,7 @@ export function FreeCanvas({
           title="Add a note element"
           onClick={() => {
             const pt = getCenterWorld()
-            onCreateElementAt(pt.x, pt.y, 'note')
+            onCreateElementAt(pt.x, pt.y, 'note', { focusPrompt: true })
           }}
         >
           <Plus size={14} /> Note
@@ -404,11 +431,23 @@ export function FreeCanvas({
           title="Add a table / chart element"
           onClick={() => {
             const pt = getCenterWorld()
-            onCreateElementAt(pt.x, pt.y, 'chart')
+            onCreateElementAt(pt.x, pt.y, 'chart', { startEditing: true })
           }}
         >
           <Table2 size={14} /> Chart
         </button>
+        {archivedCount > 0 && (
+          <button
+            type="button"
+            className={`hud-btn archive-btn${archiveOpen ? ' active' : ''}`}
+            aria-expanded={archiveOpen}
+            aria-label={`Archived cards (${archivedCount})`}
+            title="View and restore archived cards"
+            onClick={onToggleArchive}
+          >
+            <Archive size={13} /> Archive ({archivedCount})
+          </button>
+        )}
         <span className="hud-sep" aria-hidden="true" />
         <button
           type="button"
@@ -458,7 +497,7 @@ export function FreeCanvas({
         <span className="legend-item">
           <i className="swatch-violet" /> AI question
         </span>
-        <span className="legend-hint">Highlight text + right-click to link or ask AI · Double-click board to add</span>
+        <span className="legend-hint">Double-click text or table cell to edit · Select card for AI bar · Double-click board to ask AI</span>
       </div>
     </div>
   )

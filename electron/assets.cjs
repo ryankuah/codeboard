@@ -9,10 +9,13 @@ const BOARD_SCHEME = 'board-asset'
 const TYPES = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
   avif: 'image/avif', svg: 'image/svg+xml', html: 'text/html; charset=utf-8',
+  mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/x-m4v', ogv: 'video/ogg',
 }
 const CSP = {
   html: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; sandbox allow-scripts",
+  boardHtml: "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: http: data: blob:; font-src data: https:; media-src https: http: data: blob:; connect-src https: http: ws: wss:; form-action 'none'; base-uri 'none'; sandbox allow-scripts allow-forms",
   image: "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+  video: "default-src 'none'; media-src 'self' data: blob:; sandbox",
 }
 
 // The app's look, offered to visuals as variables. Frame height follows the content.
@@ -28,7 +31,26 @@ body { margin: 0; }
 img, svg, canvas, video { max-width: 100%; }
 </style><script>(() => {
   const root = document.documentElement, post = (data) => parent.postMessage({ codeboard: true, ...data }, '*')
-  let last
+  let last, reqSeq = 0
+  const pending = new Map()
+  addEventListener('message', (e) => {
+    if (!e.data?.codeboardReply) return
+    const p = pending.get(e.data.id)
+    if (!p) return
+    pending.delete(e.data.id)
+    if (e.data.ok) p.resolve(e.data.value)
+    else p.reject(new Error(e.data.error || 'Request failed'))
+  })
+  window.codeboard = {
+    peek(targetId, label) { post({ peek: String(targetId || ''), label: label ? String(label) : '' }) },
+    fetch(url, opts = {}) {
+      const id = ++reqSeq
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject })
+        post({ proxyFetch: { id, url: String(url || ''), method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body } })
+      })
+    },
+  }
   const measure = () => {
     const height = Math.ceil(Math.max(root.getBoundingClientRect().height, (document.body?.scrollHeight ?? 0) + 16))
     if (height !== last) post({ height: last = height })
@@ -61,10 +83,11 @@ function boardAssetResponse(url) {
     const type = TYPES[name?.split('.').pop().toLowerCase()]
     if (!boardId || !type || !isBoardAsset(name)) return new Response(null, { status: 404 })
     const html = type.startsWith('text/html')
+    const video = type.startsWith('video/')
     const content = readBoardAsset(boardId, name)
     return new Response(html ? Buffer.concat([Buffer.from(BASE), content]) : content, {
       headers: {
-        'content-type': type, 'content-security-policy': CSP[html ? 'html' : 'image'],
+        'content-type': type, 'content-security-policy': CSP[html ? 'boardHtml' : video ? 'video' : 'image'],
         'x-content-type-options': 'nosniff', 'x-dns-prefetch-control': 'off', 'cache-control': 'no-store',
       },
     })

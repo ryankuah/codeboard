@@ -1,7 +1,8 @@
 // Seed board modeled from the latest Life project threads:
 // - Toddler Stage Event Chart, Toddler Stage Features, Rewrite Toddler Stage Stories, Audit Toddler Story Threads
 // - Verified against life/src/life/content/collections/toddler.json and tasks.json.
-import type { Board, CanvasElement, CanvasProject, QuestionThread } from './canvas-model'
+import { normalizeBoard } from './canvas-model.ts'
+import type { Board, CanvasElement, CanvasProject, QuestionThread } from './canvas-model.ts'
 
 export const LIFE_CODEBASE_DEFAULT = '/Users/ryankuah/.t3/projects/life'
 
@@ -528,7 +529,7 @@ export function createToddlerStageBoard(codebasePath?: string): Board {
     },
   ]
 
-  return {
+  return normalizeBoard({
     version: 1,
     id: 'life-toddler-stage',
     projectId: 'life',
@@ -539,5 +540,5 @@ export function createToddlerStageBoard(codebasePath?: string): Board {
     questions,
     createdAt: now,
     updatedAt: now,
-  }
+  })
 }

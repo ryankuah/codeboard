@@ -35,6 +35,11 @@ export const boardStore = {
   pathExists: (target: string) => callBoard<boolean>('pathExists', { target }),
   attachAsset: (boardId: string, name: string, bytes: Uint8Array) =>
     callBoard<{ filename: string }>('attachAsset', { boardId, name, bytes }),
+  proxyFetch: (req: { url: string; method?: string; headers?: Record<string, string>; body?: string }) =>
+    callBoard<{ ok: boolean; status: number; statusText: string; headers: Record<string, string>; text: string }>(
+      'proxyFetch',
+      req,
+    ),
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

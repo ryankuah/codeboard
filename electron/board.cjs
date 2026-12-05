@@ -6,9 +6,12 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 const SAFE_ID = /^[\w-]{1,80}$/
-const ASSET = /\.(png|jpe?g|gif|webp|avif|svg|html)$/i
+const ASSET = /\.(png|jpe?g|gif|webp|avif|svg|html|mp4|webm|mov|m4v|ogv)$/i
+const VIDEO_EXT = /\.(mp4|webm|mov|m4v|ogv)$/i
 const MAX_IMAGE = 10 * 1024 * 1024
+const MAX_VIDEO = 50 * 1024 * 1024
 const MAX_VISUAL = 512 * 1024
+const MAX_PROXY_BYTES = 2 * 1024 * 1024
 
 const boardsDir = () => path.join(app.getPath('userData'), 'boards')
 const projectsFile = () => path.join(app.getPath('userData'), 'canvas-projects.json')
@@ -93,7 +96,7 @@ const ops = {
           projectId: typeof parsed.projectId === 'string' ? parsed.projectId : undefined,
           name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : entry.name,
           updatedAt: Number(parsed.updatedAt) || 0,
-          elementCount: Array.isArray(parsed.elements) ? parsed.elements.length : 0,
+          elementCount: Array.isArray(parsed.elements) ? parsed.elements.filter((e) => !e?.archived).length : 0,
           codebasePath: typeof parsed.codebasePath === 'string' ? parsed.codebasePath : undefined,
         })
       } catch {
@@ -155,11 +158,18 @@ const ops = {
     const rawName = String(name || '')
     const ext = path.extname(rawName).toLowerCase()
     const base = safeSlug(path.basename(rawName, ext))
-    if (!ASSET.test(base + ext)) throw new Error('Only images and HTML files can be attached')
+    if (!ASSET.test(base + ext)) throw new Error('Only images, videos, and HTML files can be attached')
     const buf = Buffer.from(bytes)
-    const max = ext === '.html' ? MAX_VISUAL : MAX_IMAGE
+    const isVideo = VIDEO_EXT.test(ext)
+    const max = ext === '.html' ? MAX_VISUAL : isVideo ? MAX_VIDEO : MAX_IMAGE
     if (buf.byteLength === 0 || buf.byteLength > max) {
-      throw new Error(ext === '.html' ? 'HTML files can be up to 512 KB' : 'Images can be up to 10 MB')
+      throw new Error(
+        ext === '.html'
+          ? 'HTML files can be up to 512 KB'
+          : isVideo
+            ? 'Videos can be up to 50 MB'
+            : 'Images can be up to 10 MB',
+      )
     }
     const dir = assetsDirOf(boardId)
     fs.mkdirSync(dir, { recursive: true })
@@ -167,6 +177,51 @@ const ops = {
     for (let n = 2; fs.existsSync(path.join(dir, filename)); n++) filename = `${base}-${n}${ext}`
     fs.writeFileSync(path.join(dir, filename), buf, { flag: 'wx' })
     return { filename }
+  },
+  async proxyFetch({ url, method = 'GET', headers = {}, body } = {}) {
+    let parsed
+    try {
+      parsed = new URL(String(url || ''))
+    } catch {
+      throw new Error('Invalid URL')
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Live API fetch only supports http:// and https:// URLs')
+    }
+    const cleanMethod = String(method || 'GET').toUpperCase()
+    const cleanHeaders = {}
+    if (headers && typeof headers === 'object') {
+      for (const [k, v] of Object.entries(headers)) {
+        if (typeof k === 'string' && typeof v === 'string') cleanHeaders[k] = v
+      }
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15_000)
+    try {
+      const res = await fetch(parsed.toString(), {
+        method: cleanMethod,
+        headers: cleanHeaders,
+        body: cleanMethod === 'GET' || cleanMethod === 'HEAD' ? undefined : body,
+        signal: controller.signal,
+      })
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (buf.byteLength > MAX_PROXY_BYTES) {
+        throw new Error('API response exceeded 2 MB limit')
+      }
+      const outHeaders = {}
+      res.headers.forEach((v, k) => {
+        outHeaders[k] = v
+      })
+      return {
+        ok: res.ok,
+        status: res.status,
+        statusText: res.statusText,
+        headers: outHeaders,
+        text: buf.toString('utf8'),
+      }
+    } finally {
+      clearTimeout(timer)
+    }
   },
 }
 
