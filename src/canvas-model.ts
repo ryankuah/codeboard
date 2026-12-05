@@ -38,9 +38,24 @@ export type ViewportState = {
   scale: number
 }
 
+export type ProjectColor = 'indigo' | 'orange' | 'teal' | 'rose' | 'emerald' | 'sky'
+
+export const PROJECT_COLORS: ProjectColor[] = ['indigo', 'orange', 'teal', 'rose', 'emerald', 'sky']
+
+export type CanvasProject = {
+  id: string
+  name: string
+  color?: ProjectColor
+  codebasePath?: string
+  collapsed?: boolean
+  createdAt: number
+  updatedAt: number
+}
+
 export type Board = {
   version: 1
   id: string
+  projectId?: string
   name: string
   codebasePath?: string
   viewport?: ViewportState
@@ -52,10 +67,25 @@ export type Board = {
 
 export type BoardSummary = {
   id: string
+  projectId?: string
   name: string
   updatedAt: number
   elementCount: number
   codebasePath?: string
+}
+
+export function formatRelativeAge(ts: number, now = Date.now()): string {
+  if (!ts || !Number.isFinite(ts)) return ''
+  const diffSec = Math.max(0, Math.floor((now - ts) / 1000))
+  if (diffSec < 60) return 'now'
+  const mins = Math.floor(diffSec / 60)
+  if (mins < 60) return `${mins}m`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `${hours}h`
+  const days = Math.floor(hours / 24)
+  if (days < 30) return `${days}d`
+  const months = Math.floor(days / 30)
+  return `${months}mo`
 }
 
 export type ParsedCanvasLink = {
@@ -585,12 +615,14 @@ export function removeElementLinksFromBody(body: string, deletedId: string): str
   return next
 }
 
-export function createBlankBoard(name: string, id?: string): Board {
+export function createBlankBoard(name: string, id?: string, projectId?: string, codebasePath?: string): Board {
   const now = Date.now()
   return {
     version: 1,
     id: id || `${slugify(name)}-${now.toString(36).slice(-4)}`,
+    projectId,
     name: name.trim() || 'Untitled Board',
+    codebasePath,
     viewport: { x: 80, y: 60, scale: 1 },
     elements: [
       {

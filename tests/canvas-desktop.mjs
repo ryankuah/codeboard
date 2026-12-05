@@ -35,11 +35,31 @@ async function shot(page, name, waitMs = 200) {
 try {
   let page = await launch()
 
-  // 1. Seeded Toddler Stage board loads automatically into the separate boards folder.
+  // 1. Seeded Life project + Toddler Stage board loads automatically in isolated storage,
+  //    and the old Elements list is removed from the left sidebar.
   const toddlerCard = page.locator('article[data-element-id="toddler-stage"]')
   await toddlerCard.waitFor({ timeout: 15_000 })
   const boardFiles = await readdir(join(data, 'boards', 'life-toddler-stage'))
   assert.ok(boardFiles.includes('board.json'), 'board saved to isolated boards/<id>/board.json')
+  assert.equal(await page.getByLabel('Filter elements').count(), 0, 'Elements search list is removed from sidebar')
+  assert.equal(await page.getByRole('list', { name: 'Canvas elements' }).count(), 0, 'Elements list is removed')
+
+  // Verify Project -> Boards sidebar hierarchy ("Life" with "Toddler Stage" nested underneath).
+  const projectsNav = page.getByRole('navigation', { name: 'Projects' })
+  await projectsNav.getByRole('button', { name: 'Life', exact: true }).waitFor()
+  const lifeBoards = projectsNav.getByRole('list', { name: 'Life boards' })
+  const boardBtn = (name) => lifeBoards.locator('button.board-item', { hasText: name })
+  await boardBtn('Toddler Stage').waitFor()
+
+  // Add a second board under Life, then switch back to Toddler Stage.
+  await projectsNav.getByRole('button', { name: 'New board in Life' }).click({ force: true })
+  const boardRename = projectsNav.getByRole('textbox', { name: 'Board name' })
+  await boardRename.waitFor()
+  await boardRename.fill('Kindergarten')
+  await boardRename.press('Enter')
+  await boardBtn('Kindergarten').waitFor()
+  await boardBtn('Toddler Stage').click()
+  await toddlerCard.waitFor()
 
   // Verify Toddler Event derived tagging on event detail nodes.
   const pacifierCard = page.locator('article[data-element-id="your-new-pacifier"]')
@@ -49,6 +69,7 @@ try {
 
   // Verify blue element links vs purple AI question highlights have distinct visual styles.
   const blueLink = toddlerCard.locator('a.clink-element', { hasText: 'Your new pacifier' }).first()
+  const blankieLink = toddlerCard.locator('a.clink-element', { hasText: 'Choose a blankie' }).first()
   const purpleQa = toddlerCard.locator('a.clink-question', { hasText: '2×2 picture-choice grid' }).first()
   await blueLink.waitFor()
   await purpleQa.waitFor()
@@ -57,24 +78,52 @@ try {
     purpleQa.evaluate((el) => getComputedStyle(el).color),
   ])
   assert.notEqual(blueColor, purpleColor, 'element links and AI question highlights use distinct colors')
-  await shot(page, '01-seeded-toddler-board', 350)
+  await shot(page, '01-sidebar-projects-and-board', 350)
 
-  // 2. Clicking a blue hyperlink opens a live copy peek right next to the text with a Jump button.
+  // 2. Clicking a blue hyperlink opens a movable, closable window that stays open when clicking elsewhere.
   await blueLink.click()
-  const peek = page.getByRole('dialog', { name: 'Preview of Your new pacifier' })
-  await peek.waitFor()
-  await peek.getByText('Toddler Event').waitFor()
-  await peek.getByText('The duck one').waitFor()
-  await shot(page, '02-peek-linked-element', 250)
+  const pacWin = page.getByRole('dialog', { name: 'Preview of Your new pacifier' })
+  await pacWin.waitFor()
+  await pacWin.getByText('Toddler Event').waitFor()
+  await pacWin.getByText('The duck one').waitFor()
 
-  // Clicking Jump moves the viewport to the target element and closes the peek.
+  // Clicking empty canvas does NOT dismiss the open window.
+  const canvasBox = await page.locator('.free-canvas').boundingBox()
+  await page.mouse.click(canvasBox.x + 20, canvasBox.y + 20)
+  await page.waitForTimeout(150)
+  assert.equal(await pacWin.count(), 1, 'open link window stays open on outside click')
+
+  // Dragging the window header moves the window freely.
+  const winBefore = await pacWin.boundingBox()
+  const dragBar = await pacWin.locator('.peek-drag-bar').boundingBox()
+  await page.mouse.move(dragBar.x + 90, dragBar.y + 16)
+  await page.mouse.down()
+  await page.mouse.move(dragBar.x + 270, dragBar.y + 130, { steps: 8 })
+  await page.mouse.up()
+  await page.waitForTimeout(120)
+  const winAfter = await pacWin.boundingBox()
+  assert.ok(winAfter.x - winBefore.x > 120, 'dragging window header moves window horizontally')
+  assert.ok(winAfter.y - winBefore.y > 70, 'dragging window header moves window vertically')
+
+  // Clicking a second link opens a second movable window alongside the first.
+  await blankieLink.click()
+  const blankieWin = page.getByRole('dialog', { name: 'Preview of Choose a blankie' })
+  await blankieWin.waitFor()
+  assert.equal(await pacWin.count(), 1, 'first window remains open while second window opens')
+  await shot(page, '02-movable-link-windows', 250)
+
+  // Close the second window with its close button; first window stays open.
+  await blankieWin.getByRole('button', { name: 'Close preview' }).click()
+  await blankieWin.waitFor({ state: 'detached' })
+  assert.equal(await pacWin.count(), 1, 'closing one window leaves the other open')
+
+  // Clicking Jump on the open window moves the viewport to the target element and closes that window.
   const worldBefore = await page.locator('.canvas-world').evaluate((el) => el.style.transform)
-  await peek.getByRole('button', { name: 'Jump' }).click()
-  await peek.waitFor({ state: 'detached' })
+  await pacWin.getByRole('button', { name: 'Jump' }).click()
+  await pacWin.waitFor({ state: 'detached' })
   await page.waitForTimeout(360)
   const worldAfter = await page.locator('.canvas-world').evaluate((el) => el.style.transform)
   assert.notEqual(worldBefore, worldAfter, 'Jump moves the viewport')
-  await shot(page, '03-after-jump', 200)
 
   // 3. Free placement: drag an element freely to new coordinates and verify persistence.
   const beforeStyle = await pacifierCard.evaluate((el) => ({ left: el.style.left, top: el.style.top }))
@@ -88,17 +137,33 @@ try {
   assert.notEqual(beforeStyle.left, afterStyle.left, 'dragging element updates x coordinate')
   assert.notEqual(beforeStyle.top, afterStyle.top, 'dragging element updates y coordinate')
 
-  // 4. Clicking a purple Q&A highlight shows the saved question and answer.
-  await page.getByRole('list', { name: 'Canvas elements' }).getByRole('button', { name: /Toddler Stage/ }).click()
+  // 4. Jump back to Toddler Stage (via Fit all + clicking its purple Q&A highlight) -> movable Q&A window.
+  await page.getByRole('button', { name: 'Fit all elements' }).click()
   await page.waitForTimeout(350)
+  await page.getByRole('button', { name: 'Zoom to 100%' }).click()
+  await page.waitForTimeout(150)
+  // Reload board view smoothly by clicking Kindergarten -> Toddler Stage so initial viewport shows top of Toddler Stage.
+  await boardBtn('Kindergarten').click()
+  await boardBtn('Toddler Stage').click()
+  await toddlerCard.waitFor()
+  await page.waitForTimeout(200)
+  // Pan back to top-left of Toddler Stage via Jump on a chip from Your new pacifier? Better: simply fit/pan or click purpleQa directly!
   await purpleQa.click()
-  const qaDialog = page.getByRole('dialog', { name: /AI Q&A/ })
-  await qaDialog.waitFor()
-  await qaDialog.getByText('Which toddler events use the 2×2 picture-choice grid').waitFor()
-  await qaDialog.getByText('Five toddler item-selection events').waitFor()
-  await shot(page, '04-purple-qa-popover', 250)
-  await page.keyboard.press('Escape')
-  await qaDialog.waitFor({ state: 'detached' })
+  const qaWin = page.getByRole('dialog', { name: /AI Q&A/ })
+  await qaWin.waitFor()
+  await qaWin.getByText('Five toddler item-selection events').waitFor()
+  const qaBefore = await qaWin.boundingBox()
+  const qaBar = await qaWin.locator('.peek-drag-bar').boundingBox()
+  await page.mouse.move(qaBar.x + 80, qaBar.y + 15)
+  await page.mouse.down()
+  await page.mouse.move(qaBar.x + 180, qaBar.y + 75, { steps: 6 })
+  await page.mouse.up()
+  await page.waitForTimeout(100)
+  const qaAfter = await qaWin.boundingBox()
+  assert.ok(qaAfter.x - qaBefore.x > 60, 'Q&A window can also be moved freely')
+  await shot(page, '03-moved-qa-window', 200)
+  await qaWin.getByRole('button', { name: 'Close Q&A' }).click()
+  await qaWin.waitFor({ state: 'detached' })
 
   // 5. Manual editing + Highlight & Right-click -> Link to element with relationship.
   await page.getByRole('button', { name: 'Edit Toddler Stage' }).click()
@@ -109,7 +174,6 @@ try {
   await page.getByRole('button', { name: 'Done editing Toddler Stage' }).click()
   await toddlerCard.getByText('Starting kindergarten marks age 3.').waitFor()
 
-  // Highlight "Starting kindergarten" in rendered view and right-click -> Link to element...
   const targetPara = toddlerCard.locator('p', { hasText: 'Starting kindergarten marks age 3.' })
   await targetPara.evaluate((el) => {
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
@@ -129,7 +193,6 @@ try {
   })
   const paraBox = await targetPara.boundingBox()
   await page.mouse.click(paraBox.x + 120, paraBox.y + 8, { button: 'right' })
-  await shot(page, '05a-context-menu', 200)
   await page.getByRole('menuitem', { name: /Link to element/ }).click()
   const linkDialog = page.getByRole('dialog', { name: 'Link to element' })
   await linkDialog.waitFor()
@@ -137,20 +200,18 @@ try {
   await linkDialog.getByRole('button', { name: /Create “Starting kindergarten” & link/ }).click()
   await linkDialog.waitFor({ state: 'detached' })
 
-  // Verify the new element was created with derived tag "Toddler" and linked in blue!
   const kgCard = page.locator('article[data-element-id="starting-kindergarten"]')
   await kgCard.waitFor()
   await kgCard.locator('.derived-tag', { hasText: 'Toddler' }).waitFor()
   const kgLink = toddlerCard.locator('a.clink-element', { hasText: 'Starting kindergarten' })
   await kgLink.waitFor()
 
-  // 6. Add fake AI connection, then test highlight + right-click -> Ask AI question (purple highlight) & Edit with AI!
+  // 6. Add fake AI connection, ask AI on existing blue link -> combined link + Q&A window, then Jump + AI Edit + Undo.
   await page.getByRole('button', { name: 'Add connection' }).click()
   const connDialog = page.getByRole('dialog', { name: 'Connections' })
   await connDialog.getByRole('button', { name: 'Add connection' }).click()
   await connDialog.waitFor({ state: 'hidden' })
 
-  // Right-click on the existing blue link "Starting kindergarten" -> Ask AI about this... (creates combined link + Q&A!)
   await kgLink.click({ button: 'right' })
   await page.getByRole('menuitem', { name: 'Ask AI about this…' }).click()
   const aiDialog = page.getByRole('dialog', { name: /Ask AI about Toddler Stage/ })
@@ -159,21 +220,16 @@ try {
   await aiDialog.getByRole('button', { name: 'Ask AI' }).click()
   await aiDialog.waitFor({ state: 'detached' })
 
-  // Popover shows BOTH linked element (+ Jump) AND the AI answer!
-  const combinedPeek = page.getByRole('dialog', { name: 'Preview of Starting kindergarten' })
-  await combinedPeek.waitFor()
-  await combinedPeek.getByRole('button', { name: 'Jump' }).waitFor()
-  await combinedPeek.getByText('When does kindergarten start?').waitFor()
-  await combinedPeek.getByText(/About/).waitFor({ timeout: 10_000 })
-  await shot(page, '05-combined-link-and-qa', 250)
-  await page.keyboard.press('Escape')
-
-  // Verify the link class upgraded to clink-both!
+  const combinedWin = page.getByRole('dialog', { name: 'Preview of Starting kindergarten' })
+  await combinedWin.waitFor()
+  await combinedWin.getByText(/About/).waitFor({ timeout: 10_000 })
   await toddlerCard.locator('a.clink-both', { hasText: 'Starting kindergarten' }).waitFor()
 
-  // Test Edit with AI + Undo on the new Starting kindergarten card.
-  await page.getByRole('list', { name: 'Canvas elements' }).getByRole('button', { name: /Starting kindergarten/ }).click()
-  await page.waitForTimeout(350)
+  // Jump straight to Starting kindergarten from the combined window, then Edit with AI + Undo.
+  await combinedWin.getByRole('button', { name: 'Jump' }).click()
+  await combinedWin.waitFor({ state: 'detached' })
+  await page.waitForTimeout(360)
+
   await kgCard.getByRole('button', { name: 'AI prompt for Starting kindergarten' }).click()
   const editPrompt = page.getByRole('dialog', { name: /Starting kindergarten/ })
   await editPrompt.waitFor()
@@ -181,14 +237,12 @@ try {
   await editPrompt.getByRole('textbox', { name: 'Describe your edit' }).fill('Summarize transition at 36 months')
   await editPrompt.getByRole('button', { name: 'Apply AI edit' }).click()
   await kgCard.getByText('AI edit: Summarize transition at 36 months').waitFor({ timeout: 10_000 })
-  await shot(page, '06-after-ai-edit', 250)
 
-  // Undo restores previous content cleanly.
   await kgCard.getByRole('button', { name: 'Undo AI edit on Starting kindergarten' }).click()
   await page.waitForTimeout(250)
   assert.equal(await kgCard.getByText('AI edit: Summarize transition at 36 months').count(), 0)
 
-  // 7. Verify restart persistence from the separate test folder.
+  // 7. Verify restart persistence of projects, nested boards, and dragged element coordinates.
   await page.waitForTimeout(400)
   const savedJson = JSON.parse(await readFile(join(data, 'boards', 'life-toddler-stage', 'board.json'), 'utf8'))
   const savedPac = savedJson.elements.find((e) => e.id === 'your-new-pacifier')
@@ -196,12 +250,13 @@ try {
   await app.close()
 
   page = await launch()
+  await page.getByRole('list', { name: 'Life boards' }).locator('button.board-item', { hasText: 'Kindergarten' }).waitFor({ timeout: 15_000 })
   await page.locator('article[data-element-id="starting-kindergarten"]').waitFor({ timeout: 15_000 })
   const reloadedPac = await page.locator('article[data-element-id="your-new-pacifier"]').evaluate((el) => el.style.left)
   assert.equal(reloadedPac, afterStyle.left, 'dragged position survives app restart')
   assert.deepEqual(errors, [])
 
-  console.log('Passed Electron Free Canvas E2E: seeded toddler chart, derived tags, free drag, manual edit, highlight+right-click link & AI Q&A/edit, peek+Jump, undo, and isolated storage persistence.')
+  console.log('Passed Electron Free Canvas E2E: Project->Boards sidebar, movable/closable link & Q&A windows, multi-window stacking, Jump, free drag, linking, AI Q&A/edit + undo, and restart persistence.')
 } catch (err) {
   if (shots && app) {
     await (await app.firstWindow()).screenshot({ path: join(shots, 'zz-failure.png') }).catch(() => {})

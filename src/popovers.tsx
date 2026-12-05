@@ -1,14 +1,14 @@
-// Floating popovers anchored next to highlighted text or cursor:
+// Floating UI overlays:
 // 1. Context menu (Link to element, Ask AI, Edit with AI, etc.)
 // 2. Link picker (choose existing element or create new + optional relationship)
-// 3. Peek & Q&A popover (live copy of linked element + Jump button + AI Q&A thread)
+// 3. Movable, closable floating link/Q&A windows (PeekWindow — stays open until closed, draggable anywhere)
 // 4. Inline AI agent prompt box (Ask question vs Edit element)
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft,
   ArrowUpRight,
   Check,
   Copy,
+  GripVertical,
   Link2,
   Loader2,
   MessageCircleQuestion,
@@ -26,7 +26,7 @@ import type { CanvasElement, ElementGraphInfo, QuestionThread } from './canvas-m
 import { RichBody } from './rich-body'
 import type { LinkActivation } from './rich-body'
 
-function clampPosition(
+export function clampWindowPosition(
   anchor: { x: number; y: number; width?: number; height?: number },
   boxWidth: number,
   boxHeight: number,
@@ -69,14 +69,14 @@ function useAnchoredStyle(
   ref: React.RefObject<HTMLDivElement | null>,
 ) {
   const [pos, setPos] = useState<{ left: number; top: number }>(() =>
-    clampPosition(anchor, 360, 260, preferSide),
+    clampWindowPosition(anchor, 360, 260, preferSide),
   )
 
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
     const r = el.getBoundingClientRect()
-    setPos(clampPosition(anchor, r.width || 360, r.height || 260, preferSide))
+    setPos(clampWindowPosition(anchor, r.width || 360, r.height || 260, preferSide))
   }, [anchor.x, anchor.y, anchor.width, anchor.height, preferSide, ref])
 
   return pos
@@ -325,31 +325,36 @@ export function LinkPickerPopover({
   )
 }
 
-// ─── 3. Peek & Q&A Popover ──────────────────────────────────────────────────
+// ─── 3. Movable, Closable Link & Q&A Window ─────────────────────────────────
 
-export type PeekState = {
+export type PeekWindowState = {
+  id: string
   sourceElementId: string
   anchorIndex?: number
   label: string
   targetId?: string
   relationship?: string
   qaIds: string[]
-  rect: DOMRect
-  history?: Array<{ targetId?: string; relationship?: string; label: string; qaIds: string[] }>
+  x: number
+  y: number
+  width: number
+  z: number
 }
 
-export function PeekPopover({
+export function PeekWindow({
   boardId,
-  peek,
+  win,
   elementsById,
   graph,
   questions,
   hasConnection,
+  onFocus,
+  onMove,
+  onResize,
   onClose,
   onJump,
   onUpdateElement,
   onNestedActivate,
-  onBack,
   onAskFollowUp,
   onAttachQuestion,
   onEditLink,
@@ -360,19 +365,21 @@ export function PeekPopover({
   onManageConnections,
 }: {
   boardId: string
-  peek: PeekState
+  win: PeekWindowState
   elementsById: Map<string, CanvasElement>
   graph: Map<string, ElementGraphInfo>
   questions: Record<string, QuestionThread>
   hasConnection: boolean
+  onFocus: () => void
+  onMove: (x: number, y: number) => void
+  onResize: (width: number) => void
   onClose: () => void
   onJump: (targetId: string) => void
   onUpdateElement: (id: string, patch: Partial<Pick<CanvasElement, 'title' | 'body'>>) => void
   onNestedActivate: (act: LinkActivation) => void
-  onBack: () => void
   onAskFollowUp: (qaId: string, text: string) => void
-  onAttachQuestion: () => void
-  onEditLink: () => void
+  onAttachQuestion: (rect: DOMRect) => void
+  onEditLink: (rect: DOMRect) => void
   onUnlink: () => void
   onRemoveQuestion: (qaId: string) => void
   onInsertAnswer: (sourceElementId: string, answerText: string) => void
@@ -380,60 +387,115 @@ export function PeekPopover({
   onManageConnections: () => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  const pos = useAnchoredStyle(
-    { x: peek.rect.left, y: peek.rect.top, width: peek.rect.width, height: peek.rect.height },
-    'beside',
-    ref,
-  )
   const [editingCopy, setEditingCopy] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [resizing, setResizing] = useState(false)
   const [followUp, setFollowUp] = useState('')
   const [copiedId, setCopiedId] = useState('')
 
   useEffect(() => {
     setEditingCopy(false)
-  }, [peek.targetId])
+  }, [win.targetId])
 
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose()
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('mousedown', onDown, true)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('mousedown', onDown, true)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [onClose])
+  const startWindowDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    if ((e.target as HTMLElement).closest('button, input, textarea, select, a')) return
+    e.preventDefault()
+    e.stopPropagation()
+    onFocus()
+    const startX = e.clientX
+    const startY = e.clientY
+    const origX = win.x
+    const origY = win.y
+    const target = e.currentTarget
+    target.setPointerCapture(e.pointerId)
+    setDragging(true)
 
-  const targetEl = peek.targetId ? elementsById.get(peek.targetId) : undefined
+    const clampX = (nx: number) => Math.max(8, Math.min(window.innerWidth - 140, Math.round(nx)))
+    const clampY = (ny: number) => Math.max(8, Math.min(window.innerHeight - 48, Math.round(ny)))
+
+    const onMoveEvt = (ev: PointerEvent) => {
+      onMove(clampX(origX + (ev.clientX - startX)), clampY(origY + (ev.clientY - startY)))
+    }
+    const onUpEvt = (ev: PointerEvent) => {
+      target.releasePointerCapture(ev.pointerId)
+      window.removeEventListener('pointermove', onMoveEvt)
+      window.removeEventListener('pointerup', onUpEvt)
+      window.removeEventListener('pointercancel', onUpEvt)
+      setDragging(false)
+      onMove(clampX(origX + (ev.clientX - startX)), clampY(origY + (ev.clientY - startY)))
+    }
+    window.addEventListener('pointermove', onMoveEvt)
+    window.addEventListener('pointerup', onUpEvt)
+    window.addEventListener('pointercancel', onUpEvt)
+  }
+
+  const startWindowResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    onFocus()
+    const startX = e.clientX
+    const origW = win.width
+    const target = e.currentTarget
+    target.setPointerCapture(e.pointerId)
+    setResizing(true)
+
+    const clampW = (w: number) => Math.max(320, Math.min(760, Math.round(w)))
+    const onMoveEvt = (ev: PointerEvent) => onResize(clampW(origW + (ev.clientX - startX)))
+    const onUpEvt = (ev: PointerEvent) => {
+      target.releasePointerCapture(ev.pointerId)
+      window.removeEventListener('pointermove', onMoveEvt)
+      window.removeEventListener('pointerup', onUpEvt)
+      window.removeEventListener('pointercancel', onUpEvt)
+      setResizing(false)
+      onResize(clampW(origW + (ev.clientX - startX)))
+    }
+    window.addEventListener('pointermove', onMoveEvt)
+    window.addEventListener('pointerup', onUpEvt)
+    window.addEventListener('pointercancel', onUpEvt)
+  }
+
+  const targetEl = win.targetId ? elementsById.get(win.targetId) : undefined
   const targetGraph = targetEl ? graph.get(targetEl.id) : undefined
-  const qaThreads = peek.qaIds.map((id) => questions[id]).filter(Boolean)
+  const qaThreads = win.qaIds.map((id) => questions[id]).filter(Boolean)
   const activeQa = qaThreads[qaThreads.length - 1]
+  const windowRect = () => ref.current?.getBoundingClientRect() ?? new DOMRect(win.x, win.y, win.width, 40)
 
   return (
     <div
       ref={ref}
-      className={`popover peek-popover${targetEl && qaThreads.length ? ' has-both' : qaThreads.length ? ' qa-only' : ''}`}
+      className={[
+        'popover peek-popover peek-window',
+        targetEl && qaThreads.length ? 'has-both' : qaThreads.length ? 'qa-only' : '',
+        dragging ? 'dragging' : '',
+        resizing ? 'resizing' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
       role="dialog"
-      aria-label={targetEl ? `Preview of ${targetEl.title}` : `AI Q&A for ${peek.label}`}
-      style={{ left: pos.left, top: pos.top }}
-      onPointerDown={(e) => e.stopPropagation()}
+      data-peek-window={win.id}
+      aria-label={targetEl ? `Preview of ${targetEl.title}` : `AI Q&A for ${win.label}`}
+      style={{ left: win.x, top: win.y, width: win.width, zIndex: 100 + win.z }}
+      onPointerDown={(e) => {
+        e.stopPropagation()
+        onFocus()
+      }}
       onWheel={(e) => e.stopPropagation()}
     >
       {targetEl && (
         <div className="peek-element-pane">
-          <div className="popover-head peek-head">
+          <div
+            className="popover-head peek-head peek-drag-bar"
+            title="Drag header to move window"
+            onPointerDown={startWindowDrag}
+          >
             <div className="peek-title-wrap">
-              {(peek.history?.length ?? 0) > 0 && (
-                <button type="button" className="iconbtn" aria-label="Back" title="Back" onClick={onBack}>
-                  <ArrowLeft size={14} />
-                </button>
-              )}
+              <span className="ccard-grip" aria-hidden="true">
+                <GripVertical size={13} />
+              </span>
               <strong className="peek-title">{targetEl.title}</strong>
-              {peek.relationship && <span className="peek-rel-badge">{peek.relationship}</span>}
+              {win.relationship && <span className="peek-rel-badge">{win.relationship}</span>}
             </div>
             <div className="peek-head-actions">
               <button
@@ -448,7 +510,7 @@ export function PeekPopover({
               <button
                 type="button"
                 className={`iconbtn${editingCopy ? ' active' : ''}`}
-                title={editingCopy ? 'Done editing' : 'Edit element in preview'}
+                title={editingCopy ? 'Done editing' : 'Edit element in window'}
                 aria-label={editingCopy ? 'Done editing preview' : `Edit ${targetEl.title} in preview`}
                 onClick={() => setEditingCopy((v) => !v)}
               >
@@ -500,12 +562,12 @@ export function PeekPopover({
             )}
           </div>
 
-          {peek.anchorIndex !== undefined && (
+          {win.anchorIndex !== undefined && (
             <div className="peek-link-bar">
-              <button type="button" className="linkish" onClick={onEditLink}>
+              <button type="button" className="linkish" onClick={() => onEditLink(windowRect())}>
                 <Link2 size={12} /> Edit link
               </button>
-              <button type="button" className="linkish" onClick={onAttachQuestion}>
+              <button type="button" className="linkish" onClick={() => onAttachQuestion(windowRect())}>
                 <MessageCircleQuestion size={12} /> Ask AI
               </button>
               <button type="button" className="linkish danger-text" onClick={onUnlink}>
@@ -516,17 +578,24 @@ export function PeekPopover({
         </div>
       )}
 
-      {!targetEl && peek.targetId && (
+      {!targetEl && win.targetId && (
         <div className="peek-missing">
-          <div className="popover-head">
-            <span className="popover-title">Linked element removed ({peek.targetId})</span>
+          <div
+            className="popover-head peek-drag-bar"
+            title="Drag header to move window"
+            onPointerDown={startWindowDrag}
+          >
+            <span className="popover-title">
+              <GripVertical size={13} className="ccard-grip" />
+              Linked element removed ({win.targetId})
+            </span>
             <button type="button" className="iconbtn" aria-label="Close" onClick={onClose}>
               <X size={15} />
             </button>
           </div>
-          {peek.anchorIndex !== undefined && (
+          {win.anchorIndex !== undefined && (
             <div className="peek-link-bar">
-              <button type="button" className="linkish" onClick={onEditLink}>
+              <button type="button" className="linkish" onClick={() => onEditLink(windowRect())}>
                 <Link2 size={12} /> Relink
               </button>
               <button type="button" className="linkish danger-text" onClick={onUnlink}>
@@ -539,10 +608,15 @@ export function PeekPopover({
 
       {qaThreads.length > 0 && (
         <div className="peek-qa-pane">
-          <div className="popover-head qa-head">
+          <div
+            className={`popover-head qa-head${!targetEl ? ' peek-drag-bar' : ''}`}
+            title={!targetEl ? 'Drag header to move window' : undefined}
+            onPointerDown={!targetEl ? startWindowDrag : undefined}
+          >
             <span className="popover-title">
+              {!targetEl && <GripVertical size={13} className="ccard-grip" />}
               <MessageCircleQuestion size={14} className="accent-violet" />
-              AI Q&amp;A · “{peek.label.length > 36 ? peek.label.slice(0, 36) + '…' : peek.label}”
+              <span>AI Q&amp;A · “{win.label.length > 36 ? win.label.slice(0, 36) + '…' : win.label}”</span>
             </span>
             {!targetEl && (
               <button type="button" className="iconbtn" aria-label="Close Q&A" onClick={onClose}>
@@ -646,6 +720,14 @@ export function PeekPopover({
           )}
         </div>
       )}
+
+      <div
+        className="peek-resize"
+        role="separator"
+        aria-label="Resize preview window"
+        title="Drag to resize window"
+        onPointerDown={startWindowResize}
+      />
     </div>
   )
 }

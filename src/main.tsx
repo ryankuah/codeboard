@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
   Folder,
   FolderOpen,
   LayoutGrid,
@@ -9,7 +12,6 @@ import {
   MessageCircleQuestion,
   Pencil,
   Plus,
-  Search,
   Sparkles,
   Table2,
   Tag,
@@ -31,29 +33,39 @@ import {
   computeBoardGraph,
   createBlankBoard,
   findInlineLinks,
+  formatRelativeAge,
   mutateSelectionLink,
+  PROJECT_COLORS,
   removeElementLinksFromBody,
   removeQuestionFromBody,
+  slugify,
   uniqueElementId,
 } from './canvas-model'
 import type {
   Board,
   BoardSummary,
   CanvasElement,
+  CanvasProject,
   ElementKind,
   QuestionThread,
   SelectionTarget,
   ViewportState,
 } from './canvas-model'
-import { createToddlerStageBoard, LIFE_CODEBASE_DEFAULT } from './seed-toddler'
+import { createLifeProject, createToddlerStageBoard, LIFE_CODEBASE_DEFAULT } from './seed-toddler'
 import { boardStore, openExternalUrl } from './board-bridge'
 import { runCanvasEdit, runCanvasQuestion } from './canvas-ai'
 import { FreeCanvas } from './free-canvas'
 import type { FreeCanvasHandle } from './free-canvas'
 import type { ElementContextRequest } from './element-card'
 import type { LinkActivation } from './rich-body'
-import { AiPromptPopover, ContextMenu, LinkPickerPopover, PeekPopover } from './popovers'
-import type { ContextMenuItem, PeekState } from './popovers'
+import {
+  AiPromptPopover,
+  clampWindowPosition,
+  ContextMenu,
+  LinkPickerPopover,
+  PeekWindow,
+} from './popovers'
+import type { ContextMenuItem, PeekWindowState } from './popovers'
 import './style.css'
 
 const CONN_STORAGE_KEY = 'codeboard.canvas.connections.v1'
@@ -115,6 +127,11 @@ function folderBaseName(p?: string): string {
   return parts[parts.length - 1] || p
 }
 
+function projectInitial(name: string): string {
+  const ch = name.trim().charAt(0)
+  return ch ? ch.toUpperCase() : 'P'
+}
+
 function App() {
   const [connState, setConnState] = useState<SavedConnState>(loadConnections)
   const [providers, setProviders] = useState<ProviderStatus[]>([])
@@ -124,28 +141,30 @@ function App() {
   const setupId = useRef('')
   const connModal = useRef<HTMLDialogElement>(null)
 
+  const [projects, setProjects] = useState<CanvasProject[]>([])
   const [boards, setBoards] = useState<BoardSummary[]>([])
   const [board, setBoard] = useState<Board | null>(null)
   const [boardsDir, setBoardsDir] = useState('')
   const [loading, setLoading] = useState(true)
   const [statusError, setStatusError] = useState('')
   const [renamingBoard, setRenamingBoard] = useState<string>()
+  const [renamingProject, setRenamingProject] = useState<string>()
 
   const [selectedId, setSelectedId] = useState<string>()
   const [editingId, setEditingId] = useState<string>()
-  const [filterTag, setFilterTag] = useState<string>()
-  const [outlineQuery, setOutlineQuery] = useState('')
   const [busyElements, setBusyElements] = useState<Set<string>>(() => new Set())
   const [undoMap, setUndoMap] = useState<Record<string, string>>({})
 
   const [contextMenu, setContextMenu] = useState<ActiveContextMenu | null>(null)
   const [linkPicker, setLinkPicker] = useState<ActiveLinkPicker | null>(null)
-  const [peek, setPeek] = useState<PeekState | null>(null)
+  const [peekWindows, setPeekWindows] = useState<PeekWindowState[]>([])
   const [aiPrompt, setAiPrompt] = useState<ActiveAiPrompt | null>(null)
 
   const canvasRef = useRef<FreeCanvasHandle>(null)
   const boardRef = useRef<Board | null>(board)
   boardRef.current = board
+  const projectsRef = useRef<CanvasProject[]>(projects)
+  projectsRef.current = projects
   const connStateRef = useRef(connState)
   connStateRef.current = connState
   const saveTimer = useRef<number>(0)
@@ -176,6 +195,33 @@ function App() {
     }
   }, [connectionsOpen])
 
+  // Pressing Escape closes the topmost open link window when no transient menu/modal is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (contextMenu || linkPicker || aiPrompt || connectionsOpen) return
+      if ((e.target as HTMLElement)?.closest('input, textarea')) return
+      setPeekWindows((old) => {
+        if (!old.length) return old
+        const top = old.reduce((a, b) => (b.z > a.z ? b : a), old[0])
+        return old.filter((w) => w.id !== top.id)
+      })
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [contextMenu, linkPicker, aiPrompt, connectionsOpen])
+
+  const persistProjects = useCallback(async (nextProjects: CanvasProject[]) => {
+    setProjects(nextProjects)
+    projectsRef.current = nextProjects
+    if (!boardStore.available()) return
+    try {
+      await boardStore.saveProjects(nextProjects)
+    } catch (e) {
+      setStatusError(e instanceof Error ? e.message : String(e))
+    }
+  }, [])
+
   const persistBoardNow = useCallback(async (next: Board) => {
     window.clearTimeout(saveTimer.current)
     if (!boardStore.available()) return
@@ -184,6 +230,7 @@ function App() {
       setBoards((prev) => {
         const summary: BoardSummary = {
           id: next.id,
+          projectId: next.projectId,
           name: next.name,
           updatedAt: next.updatedAt,
           elementCount: next.elements.length,
@@ -214,29 +261,105 @@ function App() {
     [persistBoardNow],
   )
 
-  // Initial load from the isolated test boards folder; seeds Life Toddler Stage board on first run.
+  // Initial load from isolated test folder; seeds Life project + Toddler Stage board on first run.
   useEffect(() => {
     let cancelled = false
     async function init() {
       try {
         if (!boardStore.available()) {
+          const lifeProject = createLifeProject()
           const seeded = createToddlerStageBoard()
           if (!cancelled) {
+            setProjects([lifeProject])
             setBoard(seeded)
             setBoards([
-              { id: seeded.id, name: seeded.name, updatedAt: seeded.updatedAt, elementCount: seeded.elements.length },
+              {
+                id: seeded.id,
+                projectId: lifeProject.id,
+                name: seeded.name,
+                updatedAt: seeded.updatedAt,
+                elementCount: seeded.elements.length,
+              },
             ])
             setLoading(false)
           }
           return
         }
+
         const listed = await boardStore.list()
         if (cancelled) return
         setBoardsDir(listed.boardsDir)
-        let summaries = listed.boards
+
+        let projectList: CanvasProject[] = Array.isArray(listed.projects) ? [...listed.projects] : []
+        let summaries: BoardSummary[] = [...listed.boards]
         let loaded: Board | null = null
 
-        if (summaries.length) {
+        if (!summaries.length) {
+          if (listed.noSeed) {
+            const p: CanvasProject = {
+              id: 'project-1',
+              name: 'Project 1',
+              color: 'indigo',
+              collapsed: false,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            }
+            projectList = [p]
+            loaded = createBlankBoard('Board 1', 'board-1', p.id)
+          } else {
+            const hasLife = await boardStore.pathExists(LIFE_CODEBASE_DEFAULT).catch(() => false)
+            const lifeCodebase = hasLife ? LIFE_CODEBASE_DEFAULT : undefined
+            const lifeProject = createLifeProject(lifeCodebase)
+            projectList = [lifeProject]
+            loaded = createToddlerStageBoard(lifeCodebase)
+          }
+          await boardStore.saveProjects(projectList)
+          await boardStore.save(loaded)
+          summaries = [
+            {
+              id: loaded.id,
+              projectId: loaded.projectId,
+              name: loaded.name,
+              updatedAt: loaded.updatedAt,
+              elementCount: loaded.elements.length,
+              codebasePath: loaded.codebasePath,
+            },
+          ]
+        } else {
+          // Migrate legacy flat boards (created before projects existed) cleanly into projects.
+          let projectsDirty = false
+          if (!projectList.length) {
+            const lifeSummary = summaries.find((b) => b.id === 'life-toddler-stage')
+            const defaultProject: CanvasProject = lifeSummary
+              ? createLifeProject(lifeSummary.codebasePath)
+              : {
+                  id: 'general',
+                  name: 'Workspace',
+                  color: 'indigo',
+                  codebasePath: summaries[0]?.codebasePath,
+                  collapsed: false,
+                  createdAt: Date.now(),
+                  updatedAt: Date.now(),
+                }
+            projectList = [defaultProject]
+            projectsDirty = true
+          }
+
+          const fallbackProjectId = projectList[0].id
+          for (const s of summaries) {
+            if (!s.projectId || !projectList.some((p) => p.id === s.projectId)) {
+              s.projectId = fallbackProjectId
+              const full = await boardStore.read(s.id)
+              if (full) {
+                const cleanedName =
+                  s.id === 'life-toddler-stage' && full.name === 'Life — Toddler Stage' ? 'Toddler Stage' : full.name
+                s.name = cleanedName
+                await boardStore.save({ ...full, projectId: fallbackProjectId, name: cleanedName })
+              }
+            }
+          }
+          if (projectsDirty) await boardStore.saveProjects(projectList)
+
           let wantedId = ''
           try {
             wantedId = localStorage.getItem(ACTIVE_BOARD_KEY) || ''
@@ -247,26 +370,8 @@ function App() {
           loaded = await boardStore.read(targetId)
         }
 
-        if (!loaded) {
-          if (listed.noSeed) {
-            loaded = createBlankBoard('Project 1', 'project-1')
-          } else {
-            const hasLife = await boardStore.pathExists(LIFE_CODEBASE_DEFAULT).catch(() => false)
-            loaded = createToddlerStageBoard(hasLife ? LIFE_CODEBASE_DEFAULT : undefined)
-          }
-          await boardStore.save(loaded)
-          summaries = [
-            {
-              id: loaded.id,
-              name: loaded.name,
-              updatedAt: loaded.updatedAt,
-              elementCount: loaded.elements.length,
-              codebasePath: loaded.codebasePath,
-            },
-          ]
-        }
-
-        if (!cancelled) {
+        if (!cancelled && loaded) {
+          setProjects(projectList)
           setBoards(summaries)
           setBoard(loaded)
           setLoading(false)
@@ -311,8 +416,7 @@ function App() {
     setBoard(next)
     setSelectedId(undefined)
     setEditingId(undefined)
-    setFilterTag(undefined)
-    setPeek(null)
+    setPeekWindows([])
     setLinkPicker(null)
     setAiPrompt(null)
     setContextMenu(null)
@@ -324,21 +428,77 @@ function App() {
     }
   }
 
-  const createNewBoard = async () => {
+  const createProject = async () => {
     if (boardRef.current) await persistBoardNow(boardRef.current)
     let n = 1
-    while (boards.some((b) => b.name === `Board ${n}`)) n++
-    const next = createBlankBoard(`Board ${n}`)
+    while (projectsRef.current.some((p) => p.name === `Project ${n}`)) n++
+    const now = Date.now()
+    const id = uniqueElementId(
+      `Project ${n}`,
+      projectsRef.current.map((p) => p.id),
+    )
+    const color = PROJECT_COLORS[projectsRef.current.length % PROJECT_COLORS.length]
+    const project: CanvasProject = {
+      id,
+      name: `Project ${n}`,
+      color,
+      collapsed: false,
+      createdAt: now,
+      updatedAt: now,
+    }
+    const firstBoard = createBlankBoard('Board 1', `${slugify(id)}-board-1`, project.id)
+    await persistProjects([...projectsRef.current, project])
+    if (boardStore.available()) await boardStore.save(firstBoard)
+    setBoard(firstBoard)
+    setBoards((prev) => [
+      {
+        id: firstBoard.id,
+        projectId: project.id,
+        name: firstBoard.name,
+        updatedAt: firstBoard.updatedAt,
+        elementCount: firstBoard.elements.length,
+      },
+      ...prev,
+    ])
+    setSelectedId(firstBoard.elements[0]?.id)
+    setEditingId(undefined)
+    setPeekWindows([])
+    setRenamingProject(project.id)
+    try {
+      localStorage.setItem(ACTIVE_BOARD_KEY, firstBoard.id)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const createBoardInProject = async (projectId: string) => {
+    if (boardRef.current) await persistBoardNow(boardRef.current)
+    const proj = projectsRef.current.find((p) => p.id === projectId)
+    if (!proj) return
+    const existingNames = new Set(boards.filter((b) => b.projectId === projectId).map((b) => b.name))
+    let n = 1
+    while (existingNames.has(`Board ${n}`)) n++
+    const next = createBlankBoard(`Board ${n}`, undefined, projectId, proj.codebasePath)
+    if (proj.collapsed) {
+      await persistProjects(projectsRef.current.map((p) => (p.id === projectId ? { ...p, collapsed: false } : p)))
+    }
     if (boardStore.available()) await boardStore.save(next)
     setBoard(next)
     setBoards((prev) => [
-      { id: next.id, name: next.name, updatedAt: next.updatedAt, elementCount: next.elements.length },
+      {
+        id: next.id,
+        projectId,
+        name: next.name,
+        updatedAt: next.updatedAt,
+        elementCount: next.elements.length,
+        codebasePath: next.codebasePath,
+      },
       ...prev,
     ])
     setSelectedId(next.elements[0]?.id)
     setEditingId(undefined)
-    setFilterTag(undefined)
-    setPeek(null)
+    setPeekWindows([])
+    setRenamingBoard(next.id)
     try {
       localStorage.setItem(ACTIVE_BOARD_KEY, next.id)
     } catch {
@@ -353,43 +513,43 @@ function App() {
     setBoards(remaining)
     if (board?.id === id && remaining.length) {
       const next = boardStore.available() ? await boardStore.read(remaining[0].id) : null
-      if (next) setBoard(next)
+      if (next) {
+        setBoard(next)
+        setPeekWindows([])
+      }
     }
   }
 
-  // ─── Derived graph & indices ─────────────────────────────────────────────
+  const toggleProjectCollapsed = (projectId: string) => {
+    const next = projectsRef.current.map((p) => (p.id === projectId ? { ...p, collapsed: !p.collapsed } : p))
+    void persistProjects(next)
+  }
+
+  const pickProjectCodebase = async (projectId: string) => {
+    if (!boardStore.available()) return
+    const chosen = await boardStore.pickCodebase()
+    if (!chosen) return
+    const nextProjects = projectsRef.current.map((p) =>
+      p.id === projectId ? { ...p, codebasePath: chosen, updatedAt: Date.now() } : p,
+    )
+    await persistProjects(nextProjects)
+    if (boardRef.current?.projectId === projectId) {
+      mutateBoard((cur) => ({ ...cur, codebasePath: chosen }), true)
+    }
+  }
+
+  // ─── Derived graph & active codebase ─────────────────────────────────────
+
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === board?.projectId) ?? projects[0],
+    [projects, board?.projectId],
+  )
+  const effectiveCodebasePath = activeProject?.codebasePath || board?.codebasePath
 
   const elements = board?.elements ?? []
   const elementsById = useMemo(() => new Map(elements.map((e) => [e.id, e])), [elements])
   const graph = useMemo(() => computeBoardGraph(elements), [elements])
   const allRelationships = useMemo(() => collectBoardRelationships(elements), [elements])
-
-  const tagCounts = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const info of graph.values()) {
-      for (const tag of info.derivedTags) {
-        counts.set(tag, (counts.get(tag) ?? 0) + 1)
-      }
-    }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-  }, [graph])
-
-  const filteredOutline = useMemo(() => {
-    const q = outlineQuery.trim().toLowerCase()
-    return elements.filter((el) => {
-      const info = graph.get(el.id)
-      const tagOk =
-        !filterTag ||
-        info?.derivedTags.some((t) => t.toLowerCase() === filterTag.toLowerCase()) ||
-        info?.tagTokens.some((t) => t.toLowerCase() === filterTag.toLowerCase())
-      if (!tagOk) return false
-      if (!q) return true
-      return (
-        el.title.toLowerCase().includes(q) ||
-        (info?.derivedTags ?? []).some((t) => t.toLowerCase().includes(q))
-      )
-    })
-  }, [elements, graph, filterTag, outlineQuery])
 
   // ─── Connection management ───────────────────────────────────────────────
 
@@ -437,6 +597,101 @@ function App() {
   }
 
   const activeConn = activeConnectionOf(connState)
+
+  // ─── Floating Movable Link Windows ───────────────────────────────────────
+
+  const openPeekWindow = useCallback(
+    (opts: {
+      sourceElementId: string
+      anchorIndex?: number
+      label: string
+      targetId?: string
+      relationship?: string
+      qaIds: string[]
+      rect: DOMRect
+    }) => {
+      setContextMenu(null)
+      setLinkPicker(null)
+      setAiPrompt(null)
+      setPeekWindows((prev) => {
+        const topZ = prev.reduce((m, w) => Math.max(m, w.z), 0)
+        // If a window for the same target/qa link is already open, focus & refresh it instead of duplicating.
+        const qaKey = [...opts.qaIds].sort().join(',')
+        const existing = prev.find(
+          (w) =>
+            (opts.targetId && w.targetId === opts.targetId && [...w.qaIds].sort().join(',') === qaKey) ||
+            (!opts.targetId && qaKey && [...w.qaIds].sort().join(',') === qaKey),
+        )
+        if (existing) {
+          return prev.map((w) =>
+            w.id === existing.id
+              ? {
+                  ...w,
+                  sourceElementId: opts.sourceElementId,
+                  anchorIndex: opts.anchorIndex,
+                  relationship: opts.relationship ?? w.relationship,
+                  qaIds: opts.qaIds,
+                  z: topZ + 1,
+                }
+              : w,
+          )
+        }
+
+        const width = 430
+        const pos = clampWindowPosition(
+          { x: opts.rect.left, y: opts.rect.top, width: opts.rect.width, height: opts.rect.height },
+          width,
+          360,
+          'beside',
+        )
+        // Gently cascade if another open window sits at nearly the same top-left coordinate.
+        let x = pos.left
+        let y = pos.top
+        for (let step = 0; step < 8; step++) {
+          const overlaps = prev.some((w) => Math.abs(w.x - x) < 22 && Math.abs(w.y - y) < 22)
+          if (!overlaps) break
+          x = Math.min(window.innerWidth - width - 16, x + 28)
+          y = Math.min(window.innerHeight - 160, y + 28)
+        }
+        const win: PeekWindowState = {
+          id: 'win-' + crypto.randomUUID().slice(0, 8),
+          sourceElementId: opts.sourceElementId,
+          anchorIndex: opts.anchorIndex,
+          label: opts.label,
+          targetId: opts.targetId,
+          relationship: opts.relationship,
+          qaIds: opts.qaIds,
+          x,
+          y,
+          width,
+          z: topZ + 1,
+        }
+        return [...prev, win]
+      })
+    },
+    [],
+  )
+
+  const focusWindow = useCallback((id: string) => {
+    setPeekWindows((prev) => {
+      const topZ = prev.reduce((m, w) => Math.max(m, w.z), 0)
+      const target = prev.find((w) => w.id === id)
+      if (!target || target.z === topZ) return prev
+      return prev.map((w) => (w.id === id ? { ...w, z: topZ + 1 } : w))
+    })
+  }, [])
+
+  const moveWindow = useCallback((id: string, x: number, y: number) => {
+    setPeekWindows((prev) => prev.map((w) => (w.id === id ? { ...w, x, y } : w)))
+  }, [])
+
+  const resizeWindow = useCallback((id: string, width: number) => {
+    setPeekWindows((prev) => prev.map((w) => (w.id === id ? { ...w, width } : w)))
+  }, [])
+
+  const closeWindow = useCallback((id: string) => {
+    setPeekWindows((prev) => prev.filter((w) => w.id !== id))
+  }, [])
 
   // ─── Element CRUD & canvas operations ────────────────────────────────────
 
@@ -539,9 +794,9 @@ function App() {
       }, true)
       if (selectedId === id) setSelectedId(undefined)
       if (editingId === id) setEditingId(undefined)
-      if (peek?.targetId === id || peek?.sourceElementId === id) setPeek(null)
+      setPeekWindows((prev) => prev.filter((w) => w.targetId !== id && w.sourceElementId !== id))
     },
-    [mutateBoard, selectedId, editingId, peek],
+    [mutateBoard, selectedId, editingId],
   )
 
   const undoElementEdit = useCallback(
@@ -592,13 +847,11 @@ function App() {
   // ─── Inline Link & AI Question / Edit Actions ────────────────────────────
 
   const openLinkPicker = (req: ActiveLinkPicker) => {
-    setPeek(null)
     setAiPrompt(null)
     setLinkPicker(req)
   }
 
   const openAiPromptBox = (req: ActiveAiPrompt) => {
-    setPeek(null)
     setLinkPicker(null)
     setAiPrompt(req)
   }
@@ -649,7 +902,6 @@ function App() {
       )
     let x = Math.round((src?.x ?? 100) + (src?.width ?? 360) + 50)
     let y = Math.round(src?.y ?? 100)
-    // Walk to the nearest clear spot so new elements never pile on top of existing cards.
     if (collides(x, y)) {
       let found = false
       for (let ring = 0; ring < 12 && !found; ring++) {
@@ -699,7 +951,7 @@ function App() {
     window.getSelection()?.removeAllRanges()
   }
 
-  const unlinkAnchor = (elementId: string, anchorIndex: number) => {
+  const unlinkAnchor = (elementId: string, anchorIndex: number, winId?: string) => {
     mutateBoard(
       (cur) => ({
         ...cur,
@@ -715,7 +967,7 @@ function App() {
       }),
       true,
     )
-    setPeek(null)
+    if (winId) closeWindow(winId)
   }
 
   const removeQuestion = (qaId: string) => {
@@ -731,12 +983,11 @@ function App() {
       },
       true,
     )
-    setPeek((old) => {
-      if (!old) return null
-      const remaining = old.qaIds.filter((id) => id !== qaId)
-      if (!old.targetId && !remaining.length) return null
-      return { ...old, qaIds: remaining }
-    })
+    setPeekWindows((prev) =>
+      prev
+        .map((w) => ({ ...w, qaIds: w.qaIds.filter((id) => id !== qaId) }))
+        .filter((w) => Boolean(w.targetId) || w.qaIds.length > 0),
+    )
   }
 
   const submitAiQuestion = async ({
@@ -793,7 +1044,6 @@ function App() {
             return { ...item, body: res.body, updatedAt: now }
           }
         }
-        // Fallback when asking about the whole element without a text selection: add a compact purple Q&A tag at the bottom.
         const snippetLabel = questionText.length > 52 ? questionText.slice(0, 52) + '…' : questionText
         const appended = (item.body.trimEnd() ? item.body.trimEnd() + '\n\n' : '') + `> [${snippetLabel}](qa:${qaId})`
         return { ...item, body: appended, updatedAt: now }
@@ -807,7 +1057,7 @@ function App() {
 
     setAiPrompt(null)
     window.getSelection()?.removeAllRanges()
-    setPeek({
+    openPeekWindow({
       sourceElementId: elementId,
       anchorIndex: linkedAnchorIndex,
       label: cleanQuote,
@@ -818,7 +1068,10 @@ function App() {
     })
 
     try {
-      const latestBoard = boardRef.current ?? curBoard
+      const latestBoard = {
+        ...(boardRef.current ?? curBoard),
+        codebasePath: effectiveCodebasePath,
+      }
       const latestEl = latestBoard.elements.find((e) => e.id === elementId) ?? el
       const answer = await runCanvasQuestion({
         connection: conn,
@@ -891,7 +1144,7 @@ function App() {
     try {
       const answer = await runCanvasQuestion({
         connection: conn,
-        board: curBoard,
+        board: { ...curBoard, codebasePath: effectiveCodebasePath },
         element: el,
         graph: computeBoardGraph(curBoard.elements),
         selectedText: thread.selectedText,
@@ -953,7 +1206,7 @@ function App() {
     try {
       const nextBody = await runCanvasEdit({
         connection: conn,
-        board: curBoard,
+        board: { ...curBoard, codebasePath: effectiveCodebasePath },
         element: el,
         graph: computeBoardGraph(curBoard.elements),
         selectedText,
@@ -983,25 +1236,23 @@ function App() {
 
   // ─── Context Menu Builders ───────────────────────────────────────────────
 
-  const handleActivateLink = useCallback((act: LinkActivation) => {
-    setContextMenu(null)
-    setLinkPicker(null)
-    setAiPrompt(null)
-    setPeek({
-      sourceElementId: act.elementId,
-      anchorIndex: act.anchorIndex,
-      label: act.label,
-      targetId: act.parsed.targetId,
-      relationship: act.parsed.relationship,
-      qaIds: act.parsed.qaIds,
-      rect: act.rect,
-      history: [],
-    })
-  }, [])
+  const handleActivateLink = useCallback(
+    (act: LinkActivation) => {
+      openPeekWindow({
+        sourceElementId: act.elementId,
+        anchorIndex: act.anchorIndex,
+        label: act.label,
+        targetId: act.parsed.targetId,
+        relationship: act.parsed.relationship,
+        qaIds: act.parsed.qaIds,
+        rect: act.rect,
+      })
+    },
+    [openPeekWindow],
+  )
 
   const handleElementContextMenu = useCallback(
     (req: ElementContextRequest) => {
-      setPeek(null)
       setLinkPicker(null)
       setAiPrompt(null)
       const el = boardRef.current?.elements.find((e) => e.id === req.elementId)
@@ -1063,7 +1314,7 @@ function App() {
         if (anchor) {
           items.push({
             id: 'open-peek',
-            label: anchor.parsed.targetId ? 'Preview linked element' : 'Open AI Q&A',
+            label: anchor.parsed.targetId ? 'Open preview window' : 'Open AI Q&A window',
             icon: <ArrowUpRight size={14} />,
             onSelect: () =>
               handleActivateLink({
@@ -1180,7 +1431,6 @@ function App() {
 
   const handleCanvasContextMenu = useCallback(
     (at: { clientX: number; clientY: number; worldX: number; worldY: number }) => {
-      setPeek(null)
       setLinkPicker(null)
       setAiPrompt(null)
       setContextMenu({
@@ -1218,14 +1468,6 @@ function App() {
     [createElementAt],
   )
 
-  const pickCodebaseFolder = async () => {
-    if (!boardStore.available()) return
-    const chosen = await boardStore.pickCodebase()
-    if (chosen) {
-      mutateBoard((cur) => ({ ...cur, codebasePath: chosen }), true)
-    }
-  }
-
   return (
     <div className="shell">
       <aside className="side">
@@ -1239,178 +1481,182 @@ function App() {
         </div>
 
         <div className="navtitle">
-          <span>Boards</span>
+          <span>Projects</span>
           <button
             type="button"
             className="iconbtn"
-            aria-label="New board"
-            title="New board"
-            onClick={() => void createNewBoard()}
+            aria-label="New project"
+            title="New project"
+            onClick={() => void createProject()}
           >
             <Plus size={15} />
           </button>
         </div>
 
-        <nav className="boards-nav" aria-label="Boards">
-          {boards.map((b) => {
-            const active = board?.id === b.id
+        <nav className="projects-tree" aria-label="Projects">
+          {projects.map((proj) => {
+            const projBoards = boards.filter((b) => (b.projectId || projects[0]?.id) === proj.id)
+            const collapsed = Boolean(proj.collapsed)
             return (
-              <div key={b.id} className="project-row">
-                {renamingBoard === b.id ? (
-                  <input
-                    autoFocus
-                    aria-label="Board name"
-                    className="project chosen"
-                    defaultValue={b.name}
-                    maxLength={64}
-                    onFocus={(e) => e.target.select()}
-                    onBlur={(e) => {
-                      const clean = e.target.value.trim()
-                      setRenamingBoard(undefined)
-                      if (clean && board?.id === b.id && clean !== board.name) {
-                        mutateBoard((cur) => ({ ...cur, name: clean }), true)
+              <section key={proj.id} className="proj-group" aria-label={proj.name}>
+                <div className="proj-head-row">
+                  {renamingProject === proj.id ? (
+                    <div className="proj-rename-wrap">
+                      <span className={`proj-monogram c-${proj.color || 'indigo'}`} aria-hidden="true">
+                        {projectInitial(proj.name)}
+                      </span>
+                      <input
+                        autoFocus
+                        aria-label="Project name"
+                        className="proj-rename-input"
+                        defaultValue={proj.name}
+                        maxLength={48}
+                        onFocus={(e) => e.target.select()}
+                        onBlur={(e) => {
+                          const clean = e.target.value.trim()
+                          setRenamingProject(undefined)
+                          if (clean && clean !== proj.name) {
+                            void persistProjects(
+                              projectsRef.current.map((p) =>
+                                p.id === proj.id ? { ...p, name: clean, updatedAt: Date.now() } : p,
+                              ),
+                            )
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') e.currentTarget.blur()
+                          if (e.key === 'Escape') {
+                            e.currentTarget.value = proj.name
+                            e.currentTarget.blur()
+                          }
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="proj-head-btn"
+                      aria-expanded={!collapsed}
+                      title="Click to collapse · Double-click to rename"
+                      onClick={() => toggleProjectCollapsed(proj.id)}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation()
+                        setRenamingProject(proj.id)
+                      }}
+                    >
+                      <span className={`proj-monogram c-${proj.color || 'indigo'}`} aria-hidden="true">
+                        {projectInitial(proj.name)}
+                      </span>
+                      <span className="proj-name">{proj.name}</span>
+                      <span className="proj-chevron" aria-hidden="true">
+                        {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                      </span>
+                    </button>
+                  )}
+
+                  <div className="proj-head-actions">
+                    <button
+                      type="button"
+                      className={`iconbtn${proj.codebasePath ? ' linked-repo' : ''}`}
+                      aria-label={`Link codebase folder for ${proj.name}`}
+                      title={
+                        proj.codebasePath
+                          ? `Linked codebase: ${proj.codebasePath} (click to change)`
+                          : `Link codebase folder to ${proj.name}`
                       }
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') e.currentTarget.blur()
-                      if (e.key === 'Escape') {
-                        e.currentTarget.value = b.name
-                        e.currentTarget.blur()
-                      }
-                    }}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    className={`project${active ? ' chosen' : ''}`}
-                    title="Double-click to rename board"
-                    onDoubleClick={() => {
-                      if (active) setRenamingBoard(b.id)
-                    }}
-                    onClick={() => void openBoard(b.id)}
-                  >
-                    <LayoutGrid size={14} />
-                    <span>{b.name}</span>
-                  </button>
+                      onClick={() => void pickProjectCodebase(proj.id)}
+                    >
+                      <Folder size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      aria-label={`New board in ${proj.name}`}
+                      title={`New board in ${proj.name}`}
+                      onClick={() => void createBoardInProject(proj.id)}
+                    >
+                      <Plus size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                {!collapsed && (
+                  <div className="proj-boards" role="list" aria-label={`${proj.name} boards`}>
+                    {projBoards.map((b) => {
+                      const active = board?.id === b.id
+                      const age = formatRelativeAge(b.updatedAt)
+                      return (
+                        <div key={b.id} role="listitem" className={`board-row-wrap${active ? ' active' : ''}`}>
+                          {renamingBoard === b.id ? (
+                            <input
+                              autoFocus
+                              aria-label="Board name"
+                              className="board-rename-input"
+                              defaultValue={b.name}
+                              maxLength={64}
+                              onFocus={(e) => e.target.select()}
+                              onBlur={(e) => {
+                                const clean = e.target.value.trim()
+                                setRenamingBoard(undefined)
+                                if (clean && board?.id === b.id && clean !== board.name) {
+                                  mutateBoard((cur) => ({ ...cur, name: clean }), true)
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') e.currentTarget.blur()
+                                if (e.key === 'Escape') {
+                                  e.currentTarget.value = b.name
+                                  e.currentTarget.blur()
+                                }
+                              }}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              className={`board-item${active ? ' active' : ''}`}
+                              title="Click to open · Double-click to rename"
+                              onDoubleClick={() => {
+                                if (active) setRenamingBoard(b.id)
+                              }}
+                              onClick={() => void openBoard(b.id)}
+                            >
+                              <span className="board-item-name">{b.name}</span>
+                              {active ? (
+                                <Check size={14} className="board-item-check" aria-hidden="true" />
+                              ) : (
+                                age && <span className="board-item-age">{age}</span>
+                              )}
+                            </button>
+                          )}
+                          {boards.length > 1 && renamingBoard !== b.id && (
+                            <button
+                              type="button"
+                              className="iconbtn board-del"
+                              aria-label={`Delete ${b.name}`}
+                              title="Delete board"
+                              onClick={() => void deleteBoard(b.id)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                    {!projBoards.length && (
+                      <button
+                        type="button"
+                        className="board-empty-add"
+                        onClick={() => void createBoardInProject(proj.id)}
+                      >
+                        <Plus size={12} /> New board
+                      </button>
+                    )}
+                  </div>
                 )}
-                {boards.length > 1 && (
-                  <button
-                    type="button"
-                    className="iconbtn board-del"
-                    aria-label={`Delete ${b.name}`}
-                    title="Delete board"
-                    onClick={() => void deleteBoard(b.id)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                )}
-              </div>
+              </section>
             )
           })}
         </nav>
-
-        {board && (
-          <div className="side-section">
-            <div className="navtitle side-subtitle">
-              <span>Codebase</span>
-              <button
-                type="button"
-                className="iconbtn"
-                title={board.codebasePath ? 'Change linked codebase folder' : 'Link codebase folder for AI context'}
-                aria-label="Link codebase folder"
-                onClick={() => void pickCodebaseFolder()}
-              >
-                <FolderOpen size={14} />
-              </button>
-            </div>
-            <div className="codebase-row">
-              {board.codebasePath ? (
-                <>
-                  <span className="codebase-path" title={board.codebasePath}>
-                    <Folder size={13} />
-                    {folderBaseName(board.codebasePath)}
-                  </span>
-                  <button
-                    type="button"
-                    className="iconbtn"
-                    title="Unlink codebase folder"
-                    aria-label="Unlink codebase"
-                    onClick={() => mutateBoard((cur) => ({ ...cur, codebasePath: undefined }), true)}
-                  >
-                    <X size={12} />
-                  </button>
-                </>
-              ) : (
-                <button type="button" className="linkish" onClick={() => void pickCodebaseFolder()}>
-                  Link repo folder (read-only)…
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {board && (
-          <div className="side-outline">
-            <div className="navtitle side-subtitle">
-              <span>Elements ({elements.length})</span>
-              {filterTag && (
-                <button type="button" className="clear-filter" onClick={() => setFilterTag(undefined)}>
-                  Clear tag
-                </button>
-              )}
-            </div>
-
-            {tagCounts.length > 0 && (
-              <div className="side-tags" aria-label="Derived tags">
-                {tagCounts.map(([tag, count]) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={`side-tag-chip${filterTag === tag ? ' on' : ''}`}
-                    onClick={() => setFilterTag((cur) => (cur === tag ? undefined : tag))}
-                  >
-                    <Tag size={10} />
-                    <span>{tag}</span>
-                    <small>{count}</small>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="outline-search">
-              <Search size={12} />
-              <input
-                aria-label="Filter elements"
-                placeholder="Jump to element…"
-                value={outlineQuery}
-                onChange={(e) => setOutlineQuery(e.target.value)}
-              />
-              {outlineQuery && (
-                <button type="button" className="iconbtn" aria-label="Clear search" onClick={() => setOutlineQuery('')}>
-                  <X size={11} />
-                </button>
-              )}
-            </div>
-
-            <div className="outline-list" role="list" aria-label="Canvas elements">
-              {filteredOutline.map((el) => {
-                const tags = graph.get(el.id)?.derivedTags ?? []
-                return (
-                  <div key={el.id} role="listitem">
-                    <button
-                      type="button"
-                      className={`outline-row${selectedId === el.id ? ' on' : ''}`}
-                      onClick={() => canvasRef.current?.jumpTo(el.id)}
-                    >
-                      <span className="outline-row-title">{el.title}</span>
-                      {tags.length > 0 && <small className="outline-row-tag">{tags[0]}</small>}
-                    </button>
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-        )}
 
         <div className="sidefoot">
           {boardsDir && (
@@ -1461,7 +1707,6 @@ function App() {
               initialViewport={board.viewport}
               selectedId={selectedId}
               editingId={editingId}
-              filterTag={filterTag}
               busyElements={busyElements}
               undoMap={undoMap}
               onViewportChange={(vp: ViewportState) => mutateBoard((cur) => ({ ...cur, viewport: vp }))}
@@ -1491,18 +1736,14 @@ function App() {
               onOpenExternal={(url) => void openExternalUrl(url)}
               onAttachFiles={(id, files) => void attachFilesToElement(id, files)}
               onPeekElement={(sourceId, targetId, rect, rel) => {
-                setContextMenu(null)
-                setLinkPicker(null)
-                setAiPrompt(null)
                 const target = elementsById.get(targetId)
-                setPeek({
+                openPeekWindow({
                   sourceElementId: sourceId,
                   label: target?.title || targetId,
                   targetId,
                   relationship: rel,
                   qaIds: [],
                   rect,
-                  history: [],
                 })
               }}
             />
@@ -1538,97 +1779,63 @@ function App() {
         />
       )}
 
-      {peek && board && (
-        <PeekPopover
-          boardId={board.id}
-          peek={peek}
-          elementsById={elementsById}
-          graph={graph}
-          questions={board.questions}
-          hasConnection={Boolean(activeConn)}
-          onClose={() => setPeek(null)}
-          onJump={(targetId) => {
-            setPeek(null)
-            canvasRef.current?.jumpTo(targetId)
-          }}
-          onUpdateElement={updateElement}
-          onNestedActivate={(act) => {
-            setPeek((old) =>
-              old
-                ? {
-                    ...old,
-                    history: [
-                      ...(old.history ?? []),
-                      {
-                        targetId: old.targetId,
-                        relationship: old.relationship,
-                        label: old.label,
-                        qaIds: old.qaIds,
-                      },
-                    ],
-                    sourceElementId: act.elementId,
-                    anchorIndex: act.anchorIndex,
-                    label: act.label,
-                    targetId: act.parsed.targetId,
-                    relationship: act.parsed.relationship,
-                    qaIds: act.parsed.qaIds,
-                  }
-                : null,
-            )
-          }}
-          onBack={() => {
-            setPeek((old) => {
-              if (!old?.history?.length) return old
-              const prev = old.history[old.history.length - 1]
-              return {
-                ...old,
-                targetId: prev.targetId,
-                relationship: prev.relationship,
-                label: prev.label,
-                qaIds: prev.qaIds,
-                history: old.history.slice(0, -1),
-              }
-            })
-          }}
-          onAskFollowUp={(qaId, text) => void askFollowUp(qaId, text)}
-          onAttachQuestion={() => {
-            if (peek.anchorIndex === undefined) return
-            const rect = peek.rect
-            openAiPromptBox({
-              elementId: peek.sourceElementId,
-              selection: { mode: 'anchor', anchorIndex: peek.anchorIndex, text: peek.label },
-              selectedText: peek.label,
-              anchor: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-              initialMode: 'question',
-            })
-          }}
-          onEditLink={() => {
-            if (peek.anchorIndex === undefined) return
-            const rect = peek.rect
-            openLinkPicker({
-              elementId: peek.sourceElementId,
-              selection: { mode: 'anchor', anchorIndex: peek.anchorIndex, text: peek.label },
-              selectedText: peek.label,
-              anchor: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-              initialTargetId: peek.targetId,
-              initialRelationship: peek.relationship,
-            })
-          }}
-          onUnlink={() => {
-            if (peek.anchorIndex !== undefined) unlinkAnchor(peek.sourceElementId, peek.anchorIndex)
-          }}
-          onRemoveQuestion={removeQuestion}
-          onInsertAnswer={(elId, answerText) => {
-            const target = elementsById.get(elId)
-            if (!target) return
-            updateElement(elId, {
-              body: (target.body.trimEnd() ? target.body.trimEnd() + '\n\n' : '') + answerText,
-            })
-          }}
-          onOpenExternal={(url) => void openExternalUrl(url)}
-          onManageConnections={() => setConnectionsOpen(true)}
-        />
-      )}
+      {board &&
+        peekWindows.map((win) => (
+          <PeekWindow
+            key={win.id}
+            boardId={board.id}
+            win={win}
+            elementsById={elementsById}
+            graph={graph}
+            questions={board.questions}
+            hasConnection={Boolean(activeConn)}
+            onFocus={() => focusWindow(win.id)}
+            onMove={(x, y) => moveWindow(win.id, x, y)}
+            onResize={(w) => resizeWindow(win.id, w)}
+            onClose={() => closeWindow(win.id)}
+            onJump={(targetId) => {
+              closeWindow(win.id)
+              canvasRef.current?.jumpTo(targetId)
+            }}
+            onUpdateElement={updateElement}
+            onNestedActivate={handleActivateLink}
+            onAskFollowUp={(qaId, text) => void askFollowUp(qaId, text)}
+            onAttachQuestion={(rect) => {
+              if (win.anchorIndex === undefined) return
+              openAiPromptBox({
+                elementId: win.sourceElementId,
+                selection: { mode: 'anchor', anchorIndex: win.anchorIndex, text: win.label },
+                selectedText: win.label,
+                anchor: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+                initialMode: 'question',
+              })
+            }}
+            onEditLink={(rect) => {
+              if (win.anchorIndex === undefined) return
+              openLinkPicker({
+                elementId: win.sourceElementId,
+                selection: { mode: 'anchor', anchorIndex: win.anchorIndex, text: win.label },
+                selectedText: win.label,
+                anchor: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+                initialTargetId: win.targetId,
+                initialRelationship: win.relationship,
+              })
+            }}
+            onUnlink={() => {
+              if (win.anchorIndex !== undefined) unlinkAnchor(win.sourceElementId, win.anchorIndex, win.id)
+            }}
+            onRemoveQuestion={removeQuestion}
+            onInsertAnswer={(elId, answerText) => {
+              const target = elementsById.get(elId)
+              if (!target) return
+              updateElement(elId, {
+                body: (target.body.trimEnd() ? target.body.trimEnd() + '\n\n' : '') + answerText,
+              })
+            }}
+            onOpenExternal={(url) => void openExternalUrl(url)}
+            onManageConnections={() => setConnectionsOpen(true)}
+          />
+        ))}
 
       {aiPrompt && board && (
         <AiPromptPopover
@@ -1636,7 +1843,7 @@ function App() {
           elementTitle={elementsById.get(aiPrompt.elementId)?.title || 'Element'}
           derivedTags={graph.get(aiPrompt.elementId)?.derivedTags ?? []}
           selectedText={aiPrompt.selectedText}
-          codebaseName={folderBaseName(board.codebasePath)}
+          codebaseName={folderBaseName(effectiveCodebasePath)}
           initialMode={aiPrompt.initialMode}
           hasConnection={Boolean(activeConn)}
           onSubmit={(mode, promptText) => {

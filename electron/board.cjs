@@ -11,6 +11,16 @@ const MAX_IMAGE = 10 * 1024 * 1024
 const MAX_VISUAL = 512 * 1024
 
 const boardsDir = () => path.join(app.getPath('userData'), 'boards')
+const projectsFile = () => path.join(app.getPath('userData'), 'canvas-projects.json')
+
+function readProjects() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(projectsFile(), 'utf8'))
+    return Array.isArray(parsed) ? parsed.filter((p) => p && typeof p === 'object' && typeof p.id === 'string') : []
+  } catch {
+    return []
+  }
+}
 
 function boardDirOf(id) {
   const clean = String(id || '')
@@ -80,6 +90,7 @@ const ops = {
         if (!parsed || typeof parsed !== 'object') continue
         items.push({
           id: typeof parsed.id === 'string' ? parsed.id : entry.name,
+          projectId: typeof parsed.projectId === 'string' ? parsed.projectId : undefined,
           name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : entry.name,
           updatedAt: Number(parsed.updatedAt) || 0,
           elementCount: Array.isArray(parsed.elements) ? parsed.elements.length : 0,
@@ -94,8 +105,14 @@ const ops = {
       userData: app.getPath('userData'),
       boardsDir: dir,
       noSeed: process.env.CODEBOARD_NO_SEED === '1',
+      projects: readProjects(),
       boards: items,
     }
+  },
+  saveProjects({ projects }) {
+    if (!Array.isArray(projects)) throw new Error('Invalid projects payload')
+    writeAtomic(projectsFile(), JSON.stringify(projects, null, 2) + '\n')
+    return { savedAt: Date.now() }
   },
   read({ id }) {
     const file = boardFileOf(id)

@@ -29,9 +29,12 @@ test('board storage writes, lists, reads, attaches assets, and deletes inside us
   delete require.cache[boardModulePath]
   try {
     const { ops, readBoardAsset } = require('../electron/board.cjs')
+    const projects = [{ id: 'life', name: 'Life', color: 'indigo', createdAt: 1, updatedAt: 1 }]
+    ops.saveProjects({ projects })
     const sample = {
       version: 1,
       id: 'sample-board',
+      projectId: 'life',
       name: 'Sample Board',
       elements: [{ id: 'n1', title: 'N1', body: 'Hello', x: 10, y: 20, width: 320, updatedAt: 1 }],
       questions: {},
@@ -43,8 +46,11 @@ test('board storage writes, lists, reads, attaches assets, and deletes inside us
     assert.deepEqual(ops.read({ id: 'sample-board' }), sample)
 
     const listed = ops.list()
+    assert.equal(listed.projects.length, 1)
+    assert.equal(listed.projects[0].id, 'life')
     assert.equal(listed.boards.length, 1)
     assert.equal(listed.boards[0].id, 'sample-board')
+    assert.equal(listed.boards[0].projectId, 'life')
     assert.equal(listed.boards[0].elementCount, 1)
 
     const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])

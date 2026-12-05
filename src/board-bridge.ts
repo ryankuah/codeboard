@@ -1,5 +1,5 @@
 // Typed IPC bridge to the Electron board store (saved in a separate test userData folder).
-import type { Board, BoardSummary } from './canvas-model'
+import type { Board, BoardSummary, CanvasProject } from './canvas-model'
 
 type IpcReply<T = unknown> = { ok: boolean; value?: T; error?: string }
 type RawBridge = { call: (op: string, args?: Record<string, unknown>) => Promise<IpcReply> }
@@ -19,12 +19,14 @@ export type BoardListResult = {
   userData: string
   boardsDir: string
   noSeed: boolean
+  projects: CanvasProject[]
   boards: BoardSummary[]
 }
 
 export const boardStore = {
   available: () => Boolean(rawBoard()),
   list: () => callBoard<BoardListResult>('list'),
+  saveProjects: (projects: CanvasProject[]) => callBoard<{ savedAt: number }>('saveProjects', { projects }),
   read: (id: string) => callBoard<Board | null>('read', { id }),
   save: (board: Board) => callBoard<{ dir: string; file: string; savedAt: number }>('save', { board }),
   delete: (id: string) => callBoard<boolean>('delete', { id }),
