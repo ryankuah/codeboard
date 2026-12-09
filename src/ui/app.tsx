@@ -43,6 +43,7 @@ import {
 import { browserTitleFromUrl, getCardCore, normalizeBrowserUrl } from '../core/cards'
 import { activeConnectionOf, reconcileConnections, savedConnections } from '../core/connections'
 import type { Connection, ProviderStatus, ThinkingLevel } from '../core/connections'
+import { elementContentHash, parseElementManifest } from '../core/manifest'
 import type { Board, Card, CardKind, MessageRef, Project } from '../core/model'
 import {
   archivedCards,
@@ -644,17 +645,28 @@ export function App() {
     (card: Card, command: string, args?: string[]): Promise<boolean> => {
       const latest = store.board(projectId)
       const cur = (latest && cardOf(latest, card.id)) ?? card
-      if (cur.allowExec) return Promise.resolve(true)
+      const contentHash = elementContentHash(cur.body || '')
+      if (cur.approvedHash && cur.approvedHash === contentHash) return Promise.resolve(true)
+      const manifest = parseElementManifest(cur.body || '')
       const fullCmd = args?.length ? `${command} ${args.join(' ')}` : command
+      const manifestSummary = manifest.hasManifest
+        ? {
+            exec: manifest.exec.map((e) => (e.argsPrefix?.length ? `${e.command} ${e.argsPrefix.join(' ')}` : e.command)),
+            hosts: manifest.hosts,
+            secrets: manifest.secrets.map((s) => `${s.name} → ${s.host}`),
+          }
+        : undefined
       return new Promise((resolve) => {
         setDialog({
           kind: 'exec-approve',
           elementTitle: cur.title,
           command: fullCmd,
           cwd: store.project(projectId)?.codebasePath || '.',
+          manifestSummary,
+          contentHash,
           onApprove: (always) => {
             if (always) {
-              store.commit(projectId, (b) => patchCard(b, cur.id, (a) => ({ ...a, allowExec: true })))
+              store.commit(projectId, (b) => patchCard(b, cur.id, (a) => ({ ...a, approvedHash: contentHash, allowExec: true })))
             }
             resolve(true)
           },
@@ -761,6 +773,8 @@ export function App() {
     send: (threadId, text, quote, refs) => ensureConnection() && runner.send(projectId, threadId, text, quote, refs),
     retry: (threadId, replyId) => ensureConnection() && runner.retry(projectId, threadId, replyId),
     cancel: (threadId, replyId) => runner.cancel(projectId, threadId, replyId),
+    respondRequest: (threadId, replyId, requestId, response) =>
+      runner.respondRequest(projectId, threadId, replyId, requestId, response),
     fork: (threadId, messageId, quote) => {
       let id: string | undefined
       commit((b) => {
@@ -1258,7 +1272,7 @@ export function App() {
       {menu && <Menu state={menu} onClose={() => setMenu(null)} />}
       {dialog && <Dialog state={dialog} onClose={() => setDialog(null)} />}
 
-      <dialog ref={connModal} className="modal" aria-label="Settings" onClose={closeConnections} onCancel={closeConnections}>
+      <dialog ref={connModal} className="modal settings-modal" aria-label="Settings" onClose={closeConnections} onCancel={closeConnections}>
         <div className="modalhead">
           <span>Settings</span>
           <button type="button" className="iconbtn" aria-label="Close" onClick={closeConnections}>
@@ -1272,8 +1286,24 @@ export function App() {
             providers={providers}
             connecting={connecting}
             error={connectionError}
+            projectId={projectId}
             onSelect={(id) => setConnState((s) => ({ ...s, activeConnection: id }))}
             onAdd={(c) => void connectProvider(c)}
+            onUpdate={(id, patch) =>
+              setConnState((s) => ({
+                ...s,
+                connections: s.connections.map((x) => (x.id === id ? { ...x, ...patch } : x)),
+              }))
+            }
+            onRefresh={async () => {
+              if (!agent?.probe) return
+              const commands: Record<string, string> = {}
+              for (const c of connState.connections) {
+                if (c.command) commands[c.provider] = c.command
+              }
+              const res = await agent.probe(commands).catch(() => null)
+              if (res?.providers) setProviders(res.providers)
+            }}
             onRemove={(id) =>
               setConnState((s) => {
                 const connections = s.connections.filter((c) => c.id !== id)

@@ -1,6 +1,10 @@
-// Scripted stand-in for the agent runtimes, used by desktop tests and `CODEBOARD_AGENT=fake npm start`.
-// Uses per-thread Codeboard MCP tools (card_create, card_read, card_update, browser_*) and streams events.
+// Scripted stand-in for the agent runtimes (Codex, Claude Code, Antigravity ACP),
+// used by desktop tests and `CODEBOARD_AGENT=fake npm start`.
+// Emits full structured TraceItems (reasoning, plan, tools, fileChange, approval/question requests,
+// notices, streaming text, usage), supports MCP tools, native forks, and NDJSON log replay!
 const crypto = require('node:crypto')
+const fs = require('node:fs')
+const { createThreadLogger } = require('../electron/agents/runtime-utils.cjs')
 
 const FAKE_MODELS = {
   codex: [
@@ -13,25 +17,71 @@ const FAKE_MODELS = {
     { id: 'sonnet', name: 'Sonnet 5.5' },
     { id: 'haiku', name: 'Haiku 5.5' },
   ],
+  antigravity: [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', isDefault: true },
+    { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+  ],
 }
 
-const labels = { codex: 'Codex', claude: 'Claude Code' }
+const META = {
+  codex: {
+    label: 'Codex',
+    command: 'codex',
+    version: '0.172.0',
+    capabilities: { nativeFork: true, midTurnSteer: false, fullModelCatalog: true },
+  },
+  claude: {
+    label: 'Claude Code',
+    command: 'claude',
+    version: '2.1.332',
+    capabilities: { nativeFork: true, midTurnSteer: true, fullModelCatalog: true },
+  },
+  antigravity: {
+    label: 'Antigravity',
+    command: 'agy',
+    version: '1.5.22',
+    capabilities: { nativeFork: false, midTurnSteer: true, fullModelCatalog: true },
+  },
+}
+
 const providers = Object.entries(FAKE_MODELS).map(([id, modelOptions]) => ({
   id,
-  label: labels[id],
-  command: id,
+  label: META[id].label,
+  command: META[id].command,
+  version: META[id].version,
   installed: true,
+  signedIn: true,
+  statusKey: 'ready',
+  statusDetail: id === 'antigravity' ? 'Ready · mid-turn steering' : 'Authenticated',
+  capabilities: META[id].capabilities,
   live: true,
   defaultModel: modelOptions[0].id,
   models: modelOptions.map((model) => model.id),
   modelOptions,
 }))
 
+/** Parse recorded NDJSON trace log into replayable events. */
+function parseNdjsonLog(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return []
+  const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean)
+  const out = []
+  for (const line of lines) {
+    try {
+      const rec = JSON.parse(line)
+      if (rec && typeof rec === 'object') out.push(rec)
+    } catch {
+      /* ignore malformed line */
+    }
+  }
+  return out
+}
+
 function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
-  const RUN_MS = Number(process.env.CODEBOARD_AGENT_RUN_MS || 220)
+  const RUN_MS = Number(process.env.CODEBOARD_AGENT_RUN_MS || 200)
   const threads = new Map()
   const setups = []
   const forks = []
+  const pendingRequests = new Map() // requestId -> { resolve }
   let lastConnection = null
   const scripted = process.env.CODEBOARD_FAKE_SCRIPT ? require(process.env.CODEBOARD_FAKE_SCRIPT) : undefined
 
@@ -98,7 +148,7 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
     return summary.join('\n')
   }
 
-  function finishTurn(th, runId, reply, provider, changedFiles = []) {
+  function finishTurn(th, runId, reply, provider, model, changedFiles = [], usage) {
     if (th.activeRunId !== runId) return
     const msgId = `fake-msg-${th.id}-${th.runs}`
     const turnId = `fake-turn-${th.id}-${th.runs}`
@@ -106,6 +156,7 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
     th.messages.push({ role: 'assistant', runId, text: reply })
     th.activeRunId = null
     th.status = 'completed'
+    const finishedAt = Date.now()
     emitAgentEvent?.({
       type: 'completed',
       threadId: th.id,
@@ -113,21 +164,34 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
       text: reply,
       sessionId: th.sessionId,
       provider,
+      model,
       providerMessageId: msgId,
       providerTurnId: turnId,
       changedFiles,
+      usage: usage || { inputTokens: 1240, outputTokens: 210, cachedInputTokens: 640 },
+      finishedAt,
     })
   }
 
   const queueRun = (th, message, connection, ctx) => {
     lastConnection = connection || null
     const provider = connection?.provider || 'codex'
+    const model = connection?.model || FAKE_MODELS[provider]?.[0]?.id || 'gpt-6.2-sol'
     const ordinal = ++th.runs
     const runId = `run:thread:${th.id}:ordinal:${ordinal}`
     th.latestRunId = runId
     th.activeRunId = runId
     th.status = 'running'
     th.messages.push({ role: 'user', runId, text: message })
+
+    const logger = createThreadLogger(ctx.codebasePath, ctx.threadId || th.id, provider)
+    logger.write('out', { message, provider, model })
+
+    const emitItem = (item, mode = 'upsert') => {
+      if (th.activeRunId !== runId) return
+      logger.write('in', { type: 'item', item, mode })
+      emitAgentEvent?.({ type: 'item', threadId: th.id, runId, item, mode })
+    }
 
     const custom = scripted?.(message)
     const parsed = parseCleanPrompt(message)
@@ -137,27 +201,178 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
 
     const execute = async () => {
       if (th.activeRunId !== runId) return
+
+      // Optional recorded NDJSON log replay mode
+      const replayPath = process.env.CODEBOARD_FAKE_REPLAY
+      if (replayPath && fs.existsSync(replayPath)) {
+        const records = parseNdjsonLog(replayPath)
+        let lastText = ''
+        for (const rec of records) {
+          if (th.activeRunId !== runId) return
+          if (rec.dir === 'in' && rec.payload?.type === 'item' && rec.payload.item) {
+            emitItem(rec.payload.item, rec.payload.mode || 'upsert')
+            if (rec.payload.item.kind === 'text' && rec.payload.item.text) lastText = rec.payload.item.text
+          }
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        finishTurn(th, runId, lastText || 'Replayed trace.', provider, model)
+        return
+      }
+
       if (custom?.raw || custom?.reply) {
-        finishTurn(th, runId, custom.raw ?? custom.reply, provider)
+        finishTurn(th, runId, custom.raw ?? custom.reply, provider, model)
         return
       }
       if (/\bmcp\b/i.test(userMsg) && hasMcp) {
         try {
           const reply = await runMcpBrowserFlow(ctx, userMsg)
-          finishTurn(th, runId, reply, provider)
+          finishTurn(th, runId, reply, provider, model)
         } catch (err) {
-          finishTurn(th, runId, `MCP error: ${err.message}`, provider)
+          finishTurn(th, runId, `MCP error: ${err.message}`, provider, model)
         }
         return
       }
 
-      // If references were attached via <codeboard_context>, read the first referenced card via MCP when available.
       const refNote = parsed.refs.length
         ? `Using ${parsed.refs.length} referenced item(s) (${parsed.refs.map((r) => r.title || r.id).join(', ')}). `
         : ''
       const about = parsed.quote ? `About “${parsed.quote.slice(0, 40)}”: ` : ''
 
-      // Check for HTML widget / script runner creation via MCP card_create.
+      // Interactive approval + tool trace test flow
+      if (/\bapprove\b/i.test(userMsg)) {
+        emitItem({ id: 'reason-1', kind: 'reasoning', title: 'Thinking', text: 'Checking whether to run the requested command.', streaming: false })
+        const reqId = `req-${crypto.randomUUID().slice(0, 8)}`
+        emitItem({
+          id: `request:${reqId}`,
+          kind: 'request',
+          requestId: reqId,
+          requestKind: 'approval',
+          toolCategory: 'command',
+          title: 'Approve command',
+          command: 'npm test -- --watch=false',
+          reason: 'Run test suite in workspace',
+          options: [
+            { id: 'accept', label: 'Approve', decision: 'accept' },
+            { id: 'acceptForSession', label: 'Always allow', decision: 'acceptForSession' },
+            { id: 'decline', label: 'Decline', decision: 'decline' },
+          ],
+          status: 'pending',
+          at: Date.now(),
+        })
+        const resp = await new Promise((resolve) => pendingRequests.set(reqId, { resolve }))
+        if (th.activeRunId !== runId) return
+        if (resp?.decision === 'accept' || resp?.decision === 'acceptForSession') {
+          emitItem({
+            id: 'tool-cmd-1',
+            kind: 'tool',
+            category: 'command',
+            name: 'npm test',
+            title: 'npm test -- --watch=false',
+            input: 'npm test -- --watch=false',
+            output: 'PASS 12/12 tests passed in 0.4s',
+            exitCode: 0,
+            status: 'completed',
+            at: Date.now(),
+          })
+          const reply = 'Command approved and executed cleanly (12/12 tests passed).'
+          emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+          finishTurn(th, runId, reply, provider, model)
+        } else {
+          const reply = 'Command was declined by the user.'
+          emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+          finishTurn(th, runId, reply, provider, model)
+        }
+        return
+      }
+
+      // Interactive user question test flow
+      if (/\bask question\b/i.test(userMsg)) {
+        const reqId = `req-${crypto.randomUUID().slice(0, 8)}`
+        emitItem({
+          id: `request:${reqId}`,
+          kind: 'request',
+          requestId: reqId,
+          requestKind: 'question',
+          title: 'Target framework',
+          detail: 'Which styling system should we use?',
+          questions: [
+            {
+              id: 'q1',
+              header: 'Styling',
+              question: 'Which styling system should we use?',
+              options: [
+                { label: 'Plain CSS', description: 'Use existing CSS custom properties' },
+                { label: 'Tailwind', description: 'Utility classes' },
+              ],
+              allowCustomAnswer: true,
+            },
+          ],
+          status: 'pending',
+          at: Date.now(),
+        })
+        const resp = await new Promise((resolve) => pendingRequests.set(reqId, { resolve }))
+        if (th.activeRunId !== runId) return
+        const chosen = resp?.answers?.q1 || 'Plain CSS'
+        const reply = `Got it — proceeding with **${Array.isArray(chosen) ? chosen.join(', ') : chosen}**.`
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
+        return
+      }
+
+      // Full trace demo flow (thinking + plan + read + edit/diff + command + compaction notice)
+      if (/\btrace\b|\binspect\b/i.test(userMsg)) {
+        emitItem({ id: 'reason-1', kind: 'reasoning', title: 'Thinking', text: 'Inspecting `src/plop.ts` to plan the landing ring adjustment.', streaming: false })
+        emitItem({
+          id: 'plan-1',
+          kind: 'plan',
+          title: 'Tasks',
+          tasks: [
+            { id: 't1', text: 'Read throw arc physics', status: 'completed' },
+            { id: 't2', text: 'Add landing ring indicator', status: 'running' },
+            { id: 't3', text: 'Verify unit tests', status: 'pending' },
+          ],
+          at: Date.now(),
+        })
+        emitItem({
+          id: 'tool-read-1',
+          kind: 'tool',
+          category: 'read',
+          name: 'Read',
+          title: 'Read src/plop.ts',
+          filePath: 'src/plop.ts',
+          input: 'src/plop.ts',
+          output: 'export function arcLanding(v: number) { return v * 0.85 }',
+          status: 'completed',
+          at: Date.now(),
+        })
+        emitItem({
+          id: 'fc-1',
+          kind: 'fileChange',
+          path: 'src/plop.ts',
+          operation: 'edit',
+          patch: '--- a/src/plop.ts\n+++ b/src/plop.ts\n@@ -1,2 +1,3 @@\n export function arcLanding(v: number) {\n+  drawLandingRing(v * 0.85)\n   return v * 0.85\n }',
+          additions: 1,
+          deletions: 0,
+          status: 'completed',
+          at: Date.now(),
+        })
+        emitItem({
+          id: 'plan-1',
+          kind: 'plan',
+          title: 'Tasks',
+          tasks: [
+            { id: 't1', text: 'Read throw arc physics', status: 'completed' },
+            { id: 't2', text: 'Add landing ring indicator', status: 'completed' },
+            { id: 't3', text: 'Verify unit tests', status: 'completed' },
+          ],
+          at: Date.now(),
+        })
+        const reply = 'Added the landing ring indicator in src/plop.ts:2 and verified all checks.'
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model, ['src/plop.ts'])
+        return
+      }
+
       if (WANTS_HTML.test(userMsg) && hasMcp) {
         const htmlBody = fakeScriptRunnerHtml()
         const created = await callMcpTool(ctx, 'card_create', {
@@ -166,12 +381,11 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
           content: htmlBody,
         })
         const reply = `${refNote}Built an interactive **Script Runner** subcard (\`${created.id}\`).`
-        emitAgentEvent?.({ type: 'delta', threadId: th.id, runId, delta: reply })
-        finishTurn(th, runId, reply, provider)
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
         return
       }
 
-      // Check for doc/plan creation or update via MCP.
       if (WANTS_DOC.test(userMsg) && hasMcp) {
         const refDoc = parsed.refs.find((r) => r.kind === 'doc')
         if (refDoc && CHANGE.test(userMsg)) {
@@ -179,8 +393,8 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
           const updatedContent = `${existing.content || ''}\n\n## ${topicOf(userMsg)}\n\nCovers ${userMsg.replace(/[?.!]+$/, '').toLowerCase()}.`
           await callMcpTool(ctx, 'card_update', { id: refDoc.id, content: updatedContent })
           const reply = `${about}${refNote}Updated **${refDoc.title || refDoc.id}** with a section on ${topicOf(userMsg).toLowerCase()}.`
-          emitAgentEvent?.({ type: 'delta', threadId: th.id, runId, delta: reply })
-          finishTurn(th, runId, reply, provider)
+          emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+          finishTurn(th, runId, reply, provider, model)
           return
         }
         const title = `${topicOf(userMsg)} plan`
@@ -191,39 +405,48 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
           content: md,
         })
         const reply = `${refNote}Here's a plan to work from (created subcard **${created.title || title}**).`
-        emitAgentEvent?.({ type: 'delta', threadId: th.id, runId, delta: reply })
-        finishTurn(th, runId, reply, provider)
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
         return
       }
 
       const reply = fakePlainReply(parsed, userMsg, about, refNote, th.forkedFrom)
-      // Emit streaming delta chunks before completion
+      emitItem({ id: 'reason-1', kind: 'reasoning', title: 'Thinking', text: `Considering "${userMsg.slice(0, 60)}"…`, streaming: false })
       const mid = Math.max(1, Math.floor(reply.length / 2))
-      emitAgentEvent?.({ type: 'delta', threadId: th.id, runId, delta: reply.slice(0, mid) })
+      emitItem({ id: 'text-main', kind: 'text', text: reply.slice(0, mid), streaming: true }, 'append_text')
       setTimeout(() => {
         if (th.activeRunId !== runId) return
-        emitAgentEvent?.({ type: 'delta', threadId: th.id, runId, delta: reply.slice(mid) })
-        finishTurn(th, runId, reply, provider)
+        emitItem({ id: 'text-main', kind: 'text', text: reply.slice(mid), streaming: false }, 'append_text')
+        finishTurn(th, runId, reply, provider, model)
       }, Math.max(30, Math.floor(delay / 2)))
     }
 
     th.timer = setTimeout(() => {
       void execute().catch((err) => {
-        finishTurn(th, runId, `Error: ${err.message}`, provider)
+        finishTurn(th, runId, `Error: ${err.message}`, provider, model)
       })
-    }, Math.max(40, Math.floor(delay / 2)))
+    }, Math.max(35, Math.floor(delay / 2)))
 
     return { threadId: th.id, runId }
   }
 
   return {
     async handle(op, args = {}) {
-      if (op === 'detect') return { ok: true, value: { mode: 'fake', providers, lastConnection, setups, forks } }
+      if (op === 'detect' || op === 'probe') return { ok: true, value: { mode: 'fake', providers, lastConnection, setups, forks } }
       if (op === 'connect') {
         setups.push(args.connection.provider)
         return { ok: true, value: providers.find((p) => p.id === args.connection.provider) }
       }
       if (op === 'cancelConnect') return { ok: true }
+      if (op === 'respondRequest') {
+        const req = pendingRequests.get(String(args.requestId || ''))
+        if (req) {
+          pendingRequests.delete(String(args.requestId || ''))
+          req.resolve(args)
+          return { ok: true, value: true }
+        }
+        return { ok: true, value: false }
+      }
       if (op === 'fork') {
         const sessionId = 'fake-fork-' + crypto.randomUUID().slice(0, 8)
         forks.push({
@@ -289,6 +512,8 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
     },
     close() {
       for (const thread of threads.values()) clearTimeout(thread.timer)
+      for (const [, req] of pendingRequests) req.resolve({ decision: 'cancel', cancelled: true })
+      pendingRequests.clear()
     },
   }
 }
@@ -358,11 +583,11 @@ function fakeScriptRunnerHtml() {
       const res = await window.codeboard.exec('echo', ['hello-from-codeboard']);
       out.textContent = (res.stdout || '').trim();
       await window.codeboard.state.set({ lastRun: out.textContent });
-      window.codeboard.setStatus?.({ label: 'OK', tone: 'success' });
+      window.codeboard.setStatus?.({ label: 'OK', tone: 'ok' });
       window.codeboard.setContext({ tool: 'Script Runner', lastRun: out.textContent });
     } catch (e) {
       out.textContent = 'Error: ' + e.message;
-      window.codeboard.setStatus?.({ label: 'Error', tone: 'danger' });
+      window.codeboard.setStatus?.({ label: 'Error', tone: 'error' });
     }
   });
 </script>`
@@ -396,4 +621,4 @@ A satisfying plop.`
 It's handled in src/plop.ts:30.`
 }
 
-module.exports = { createFakeRunner }
+module.exports = { createFakeRunner, parseNdjsonLog }

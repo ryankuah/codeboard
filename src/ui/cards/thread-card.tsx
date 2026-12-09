@@ -55,6 +55,7 @@ function ThreadCardBody({
     send: (text, q, refs) => actions.send(card.id, text, q, refs),
     retry: (rid) => actions.retry(card.id, rid),
     cancel: (rid) => actions.cancel(card.id, rid),
+    respondRequest: (rid, reqId, resp) => actions.respondRequest?.(card.id, rid, reqId, resp),
     onRightClickFork: (m: Message, passage: string, point) =>
       setPrompt({ threadId: card.id, messageId: m.id, quote: passage, x: point.x, y: point.y }),
     dropBlock: (_m, quote, point) => actions.dropChatBlock?.(quote, point),

@@ -7,18 +7,23 @@ import {
   finishReplyDetailed,
   patchThreadProps,
   recordReplyFileChange,
+  resolveReplyRequest,
   retryReply,
   sendMessage,
   settled,
+  updateReplyUsage,
+  upsertReplyItem,
 } from './board.ts'
 import type { BrowserContextSnapshot, TerminalContextSnapshot } from './cards.ts'
 import type { Connection, ProviderKind, Show, Started } from './connections.ts'
-import type { Board, MessageRef } from './model.ts'
+import type { Board, MessageRef, TraceItem, TurnUsage } from './model.ts'
 import { cardOf, isThreadCard, refCardKind, threadPropsOf } from './model.ts'
 import { formatUserTurnMessage, transcript } from './prompts.ts'
 
 export type AgentEvent =
   | { type: 'delta'; threadId: string; runId?: string; delta: string }
+  | { type: 'item'; threadId: string; runId?: string; item: TraceItem; mode?: 'upsert' | 'append_text' | 'append_output' }
+  | { type: 'usage'; threadId: string; runId?: string; usage: TurnUsage; model?: string }
   | { type: 'file_change'; threadId: string; runId?: string; file: string }
   | {
       type: 'completed'
@@ -27,9 +32,12 @@ export type AgentEvent =
       text: string
       sessionId?: string
       provider?: ProviderKind
+      model?: string
       providerMessageId?: string
       providerTurnId?: string
       changedFiles?: string[]
+      usage?: TurnUsage
+      finishedAt?: number
     }
   | { type: 'failed'; threadId: string; runId?: string; error: string; sessionId?: string }
   | { type: 'cancelled'; threadId: string; runId?: string }
@@ -69,6 +77,13 @@ export type AgentApi = {
     projectId?: string
     cardThreadId?: string
   }): Promise<{ sessionId: string; threadId?: string }>
+  respondRequest?(a: {
+    thread: string
+    requestId: string
+    decision?: string
+    answers?: Record<string, string | string[]>
+    feedback?: string
+  }): Promise<unknown>
   show(a: { thread: string; messages?: number }): Promise<Show>
   cancel(thread: string): Promise<unknown>
   onEvent?(cb: (event: AgentEvent) => void): () => void
@@ -165,6 +180,46 @@ export class Runner {
     this.host.commit(projectId, (b) => cancelReply(b, threadId, replyId))
   }
 
+  respondRequest(
+    projectId: string,
+    threadId: string,
+    replyId: string,
+    requestId: string,
+    response: { decision?: string; answers?: Record<string, string | string[]>; feedback?: string; label?: string },
+  ): void {
+    const a = this.active.get(replyId)
+    const resolution =
+      response.label ||
+      (response.decision
+        ? response.decision === 'accept'
+          ? 'Approved'
+          : response.decision === 'acceptForSession'
+            ? 'Approved for thread'
+            : response.decision === 'decline'
+              ? 'Declined'
+              : 'Cancelled'
+        : response.answers
+          ? Object.values(response.answers)
+              .map((v) => (Array.isArray(v) ? v.join(', ') : v))
+              .filter(Boolean)
+              .join(' · ') || 'Answered'
+          : 'Responded')
+    const status = response.decision === 'cancel' ? 'cancelled' : 'resolved'
+    this.host.commit(projectId, (b) => resolveReplyRequest(b, threadId, replyId, requestId, resolution, status))
+    if (a?.agentThread) {
+      void this.host
+        .agent()
+        ?.respondRequest?.({
+          thread: a.agentThread,
+          requestId,
+          decision: response.decision,
+          answers: response.answers,
+          feedback: response.feedback,
+        })
+        .catch(() => {})
+    }
+  }
+
   private ensureEventSubscription(agent: AgentApi): boolean {
     if (!agent.onEvent) return false
     if (this.subscribedAgent === agent && this.unsubEvents) return true
@@ -185,6 +240,14 @@ export class Runner {
       }
       return
     }
+    if (ev.type === 'item') {
+      this.host.commit(a.projectId, (b) => upsertReplyItem(b, a.threadId, a.replyId, ev.item, ev.mode ?? 'upsert'))
+      return
+    }
+    if (ev.type === 'usage') {
+      this.host.commit(a.projectId, (b) => updateReplyUsage(b, a.threadId, a.replyId, ev.usage, ev.model))
+      return
+    }
     if (ev.type === 'file_change') {
       if (ev.file) {
         a.changedFiles.add(ev.file)
@@ -198,6 +261,9 @@ export class Runner {
         providerMessageId: ev.providerMessageId,
         providerTurnId: ev.providerTurnId,
         changedFiles: files,
+        usage: ev.usage,
+        model: ev.model,
+        finishedAt: ev.finishedAt,
       })
       return
     }
@@ -452,7 +518,14 @@ export class Runner {
     error?: string,
     sessionId?: string,
     provider?: ProviderKind,
-    meta?: { providerMessageId?: string; providerTurnId?: string; changedFiles?: string[] },
+    meta?: {
+      providerMessageId?: string
+      providerTurnId?: string
+      changedFiles?: string[]
+      usage?: TurnUsage
+      model?: string
+      finishedAt?: number
+    },
   ) {
     if (!this.active.has(a.replyId)) return
     this.active.delete(a.replyId)

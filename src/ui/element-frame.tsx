@@ -1,7 +1,8 @@
 // Sandboxed iframe runner for agent-authored HTML elements stored in .codeboard/elements/<id>/index.html.
 // Bridges window.codeboard.{state, fs, exec, fetch, setContext, peek} over postMessage.
 import React, { useEffect, useRef } from 'react'
-import type { Card } from '../core/model'
+import { isExecAllowedByManifest, parseElementManifest } from '../core/manifest'
+import type { Card, CardStatusBadge } from '../core/model'
 import { boardStore } from './bridge'
 
 const FALLBACK_PREAMBLE = `<!doctype html><meta charset="utf-8"><style>
@@ -27,6 +28,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   window.codeboard = {
     peek(targetId, label) { post({ peek: String(targetId || ''), label: label ? String(label) : '' }); },
     setContext(context) { post({ context }); },
+    setStatus(status) { post({ status }); },
+    askAgent(prompt) { post({ askAgent: typeof prompt === 'string' ? prompt : '' }); },
     fetch(url, opts = {}) { return rpc('fetch', { url: String(url || ''), method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body }); },
     state: { get() { return rpc('state:get', {}); }, set(value) { return rpc('state:set', { state: value }); } },
     fs: {
@@ -47,6 +50,8 @@ export type ElementFrameProps = {
   reloadToken?: number
   className?: string
   onContextUpdate?(context: string): void
+  onStatusUpdate?(status: CardStatusBadge | null): void
+  onAskAgent?(prompt: string): void
   onRequestExec(artifact: Card, command: string, args?: string[]): Promise<boolean>
   onOpenTarget?(targetId: string): void
 }
@@ -58,12 +63,14 @@ export function ElementFrame({
   reloadToken = 0,
   className = '',
   onContextUpdate,
+  onStatusUpdate,
+  onAskAgent,
   onRequestExec,
   onOpenTarget,
 }: ElementFrameProps) {
   const frameRef = useRef<HTMLIFrameElement>(null)
-  const latestRef = useRef({ artifact, onContextUpdate, onRequestExec, onOpenTarget })
-  latestRef.current = { artifact, onContextUpdate, onRequestExec, onOpenTarget }
+  const latestRef = useRef({ artifact, onContextUpdate, onStatusUpdate, onAskAgent, onRequestExec, onOpenTarget })
+  latestRef.current = { artifact, onContextUpdate, onStatusUpdate, onAskAgent, onRequestExec, onOpenTarget }
 
   useEffect(() => {
     function onMsg(event: MessageEvent) {
@@ -81,18 +88,53 @@ export function ElementFrame({
         cur.onContextUpdate?.(text.slice(0, 6000))
       }
 
+      if ('status' in event.data) {
+        const s = event.data.status
+        if (s === null) {
+          cur.onStatusUpdate?.(null)
+        } else if (typeof s === 'string' && s.trim()) {
+          cur.onStatusUpdate?.({ label: s.trim().slice(0, 40), tone: 'neutral' })
+        } else if (s && typeof s === 'object' && typeof s.label === 'string' && s.label.trim()) {
+          const rawTone = String(s.tone || 'neutral').toLowerCase()
+          const tone: CardStatusBadge['tone'] =
+            rawTone === 'ok' || rawTone === 'success'
+              ? 'ok'
+              : rawTone === 'warn' || rawTone === 'warning'
+                ? 'warn'
+                : rawTone === 'error' || rawTone === 'danger'
+                  ? 'error'
+                  : 'neutral'
+          cur.onStatusUpdate?.({ label: s.label.trim().slice(0, 40), tone })
+        }
+      }
+
+      if ('askAgent' in event.data && typeof event.data.askAgent === 'string') {
+        cur.onAskAgent?.(event.data.askAgent)
+      }
+
       const rpc = event.data.rpc
       if (rpc && typeof rpc.id === 'number' && typeof rpc.kind === 'string') {
         const reply = (data: Record<string, unknown>) => win.postMessage({ codeboardReply: true, id: rpc.id, ...data }, '*')
         void (async () => {
           try {
             const p = rpc.payload && typeof rpc.payload === 'object' ? rpc.payload : {}
+            const manifest = parseElementManifest(cur.artifact.body || '')
             if (rpc.kind === 'fetch') {
               if (!boardStore.available()) {
                 const res = await fetch(p.url, { method: p.method, headers: p.headers, body: p.method === 'GET' || p.method === 'HEAD' ? undefined : p.body })
                 reply({ ok: true, value: { ok: res.ok, status: res.status, statusText: res.statusText, headers: {}, text: await res.text() } })
               } else {
-                reply({ ok: true, value: await boardStore.proxyFetch({ url: p.url, method: p.method, headers: p.headers, body: p.body }) })
+                reply({
+                  ok: true,
+                  value: await boardStore.proxyFetch({
+                    url: p.url,
+                    method: p.method,
+                    headers: p.headers,
+                    body: p.body,
+                    projectId,
+                    allowedHosts: manifest.hosts.length ? manifest.hosts : undefined,
+                  }),
+                })
               }
               return
             }
@@ -126,13 +168,17 @@ export function ElementFrame({
               if (!boardStore.available()) throw new Error('Script execution requires the desktop app')
               const cmd = String(p.command || '').trim()
               if (!cmd) throw new Error('Command is required')
-              const args = Array.isArray(p.args) ? p.args.map(String) : undefined
-              const approved = await cur.onRequestExec(cur.artifact, cmd, args)
+              const args = Array.isArray(p.args) ? p.args.map(String) : []
+              if (manifest.hasManifest && !isExecAllowedByManifest(manifest, cmd, args)) {
+                reply({ ok: false, error: `Command "${cmd}" is not declared in this element's manifest.` })
+                return
+              }
+              const approved = await cur.onRequestExec(cur.artifact, cmd, args.length ? args : undefined)
               if (!approved) {
                 reply({ ok: false, error: 'Command execution was denied.' })
                 return
               }
-              const value = await boardStore.elementExec({ projectId, command: cmd, args })
+              const value = await boardStore.elementExec({ projectId, command: cmd, args: args.length ? args : undefined })
               reply({ ok: true, value })
               return
             }

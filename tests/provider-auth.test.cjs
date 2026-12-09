@@ -59,7 +59,7 @@ test('provider detection stays passive and only explicit setup can initiate logi
   for (const key of credentialKeys) delete process.env[key]
   const priorPath = process.env.PATH
   process.env.PATH = dir + path.delimiter + priorPath
-  for (const name of ['codex', 'claude']) providerStub(path.join(dir, name))
+  for (const name of ['codex', 'claude', 'agy']) providerStub(path.join(dir, name))
   const agent = createAgentBridge()
   t.after(() => {
     agent.close()
@@ -75,7 +75,7 @@ test('provider detection stays passive and only explicit setup can initiate logi
   const detect = () => agent.handle('detect', { refresh: true })
   const connect = (provider, command) => agent.handle('connect', { connection: { provider, command } })
   const detected = await detect()
-  assert.deepEqual(detected.value.providers.map(p => p.id), ['codex', 'claude'])
+  assert.deepEqual(detected.value.providers.map(p => p.id), ['codex', 'claude', 'antigravity'])
   assert.ok(detected.value.providers.every(p => p.installed))
   assert.deepEqual(calls(), [])
   assert.equal((await agent.handle('start', { message: 'no connection', planDir: dir })).ok, false)

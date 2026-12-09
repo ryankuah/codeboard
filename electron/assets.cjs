@@ -52,6 +52,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   window.codeboard = {
     peek(targetId, label) { post({ peek: String(targetId || ''), label: label ? String(label) : '' }) },
     setContext(context) { post({ context }) },
+    setStatus(status) { post({ status }) },
+    askAgent(prompt) { post({ askAgent: typeof prompt === 'string' ? prompt : '' }) },
     fetch(url, opts = {}) {
       return rpc('fetch', { url: String(url || ''), method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body })
     },

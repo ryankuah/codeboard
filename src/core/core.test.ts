@@ -19,6 +19,7 @@ import {
   removeDrawings,
   renameCard,
   resizeCard,
+  resolveReplyRequest,
   restoreCard,
   selectCardChild,
   sendMessage,
@@ -27,6 +28,8 @@ import {
   undoDrawing,
   updateCardContent,
   updateDrawing,
+  updateReplyUsage,
+  upsertReplyItem,
 } from './board.ts'
 import { browserPropsOf, browserTitleFromUrl, isLocalhostUrl, normalizeBrowserUrl, registerCardCore } from './cards.ts'
 import { elementContentHash, isExecAllowedByManifest, isUrlAllowedByHosts, parseElementManifest } from './manifest.ts'
@@ -368,4 +371,38 @@ test('browser & terminal card specs, parseReply, drawings, and custom card regis
   })
   const added = addCard(emptyBoard('p'), { kind: 'custom-note', title: 'Hi', body: 'World', x: 0, y: 0 })
   assert.equal(cardNodeWidth(cardOf(added.board, added.id)!), 420)
+})
+
+test('structured trace items upsert, append deltas, resolve requests, track usage, and settle on finish', () => {
+  let { board: b, id } = addThread(emptyBoard('p'), { x: 0, y: 0 }, 1000)
+  const sent = sendMessage(b, id, 'Inspect code', undefined, undefined, 1000)
+  b = sent.board
+  const rid = sent.replyId
+  assert.equal(threadPropsOf(cardOf(b, id)!).messages[1].startedAt, 1000)
+
+  b = upsertReplyItem(b, id, rid, { id: 'r1', kind: 'reasoning', text: 'First ', streaming: true }, 'append_text')
+  b = upsertReplyItem(b, id, rid, { id: 'r1', kind: 'reasoning', text: 'thought.', streaming: true }, 'append_text')
+  b = upsertReplyItem(b, id, rid, { id: 't1', kind: 'tool', category: 'command', name: 'npm test', status: 'running', output: 'line1\n' })
+  b = upsertReplyItem(b, id, rid, { id: 't1', kind: 'tool', category: 'command', name: 'npm test', status: 'running', output: 'line2' }, 'append_output')
+  b = upsertReplyItem(b, id, rid, {
+    id: 'req:1',
+    kind: 'request',
+    requestId: 'req-1',
+    requestKind: 'approval',
+    title: 'Run test',
+    status: 'pending',
+  })
+  b = resolveReplyRequest(b, id, rid, 'req-1', 'Approved', 'resolved')
+  b = updateReplyUsage(b, id, rid, { inputTokens: 500, outputTokens: 120 }, 'opus')
+  b = finishReplyDetailed(b, id, rid, 'Done.', 5000, { model: 'opus', usage: { inputTokens: 500, outputTokens: 120 } }).board
+
+  const msg = threadPropsOf(cardOf(b, id)!).messages[1]
+  assert.equal(msg.finishedAt, 5000)
+  assert.equal(msg.model, 'opus')
+  assert.equal(msg.usage?.outputTokens, 120)
+  assert.equal((msg.items![0] as { text: string }).text, 'First thought.')
+  assert.equal((msg.items![0] as { streaming?: boolean }).streaming, false)
+  assert.equal((msg.items![1] as { output?: string }).output, 'line1\nline2')
+  assert.equal((msg.items![1] as { status: string }).status, 'failed', 'unfinished tool settles as failed')
+  assert.equal((msg.items![2] as { status: string }).status, 'resolved')
 })

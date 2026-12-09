@@ -1,7 +1,7 @@
 // Local file store. Projects are listed in <userData>/canvas-projects.json; each project's board lives
 // inside its repository folder at <codebasePath>/.codeboard/ (board.json, assets/, elements/<id>/),
 // falling back to <userData>/boards/<projectId>/ for legacy projects without a folder.
-const { app, dialog, ipcMain } = require('electron')
+const { app, dialog, ipcMain, safeStorage } = require('electron')
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
@@ -9,6 +9,8 @@ const os = require('node:os')
 const path = require('node:path')
 
 const SAFE_ID = /^[\w-]{1,80}$/
+const SAFE_SECRET_NAME = /^[A-Z0-9_]{1,64}$/
+const SHELL_META_RE = /[;&|`$<>()\n\r]/
 const ASSET = /\.(png|jpe?g|gif|webp|avif|svg|html|mp4|webm|mov|m4v|ogv)$/i
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|svg)$/i
 const VIDEO_EXT = /\.(mp4|webm|mov|m4v|ogv)$/i
@@ -18,7 +20,61 @@ const MAX_EXEC_BYTES = 512 * 1024
 const EXEC_TIMEOUT_MS = 60_000
 
 const boardsDir = () => path.join(app.getPath('userData'), 'boards')
+const secretsDir = () => path.join(app.getPath('userData'), 'secrets')
 const projectsFile = () => path.join(app.getPath('userData'), 'canvas-projects.json')
+
+function hostMatchesPattern(hostname, pattern) {
+  const h = String(hostname || '').trim().toLowerCase()
+  const p = String(pattern || '').trim().toLowerCase()
+  if (!h || !p) return false
+  if (h === p) return true
+  if (p.startsWith('*.')) {
+    const suffix = p.slice(1)
+    return h.endsWith(suffix) && h.length > suffix.length
+  }
+  return false
+}
+
+function secretsFileOf(projectId) {
+  const clean = String(projectId || '')
+  if (!SAFE_ID.test(clean)) throw new Error('Bad project id')
+  return path.join(secretsDir(), `${clean}.json`)
+}
+
+function readSecretsMap(projectId) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(secretsFileOf(projectId), 'utf8'))
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeSecretsMap(projectId, map) {
+  writeAtomic(secretsFileOf(projectId), JSON.stringify(map, null, 2) + '\n')
+}
+
+function decryptSecretEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  if (entry.encrypted && safeStorage?.isEncryptionAvailable?.()) {
+    return safeStorage.decryptString(Buffer.from(String(entry.value || ''), 'base64'))
+  }
+  return typeof entry.value === 'string' ? entry.value : null
+}
+
+function substituteSecrets(input, targetHost, secretsMap) {
+  if (typeof input !== 'string' || !input.includes('{{secret:')) return input
+  return input.replace(/\{\{secret:([A-Z0-9_]{1,64})\}\}/g, (_m, name) => {
+    const entry = secretsMap[name]
+    if (!entry) throw new Error(`Secret "${name}" is not configured for this project.`)
+    if (!hostMatchesPattern(targetHost, entry.host)) {
+      throw new Error(`Secret "${name}" is bound to "${entry.host}" and cannot be sent to "${targetHost}".`)
+    }
+    const val = decryptSecretEntry(entry)
+    if (val === null) throw new Error(`Unable to decrypt secret "${name}".`)
+    return val
+  })
+}
 
 function readProjects() {
   try {
@@ -338,14 +394,25 @@ const ops = {
     if (!proj?.codebasePath || !fs.existsSync(proj.codebasePath)) {
       throw new Error('Project has no linked folder')
     }
-    const cmd = String(command || '').trim()
-    if (!cmd) throw new Error('Command is required')
-    const useArgs = Array.isArray(args) ? args.map(String) : null
+    const rawCmd = String(command || '').trim()
+    if (!rawCmd) throw new Error('Command is required')
+    let bin = rawCmd
+    let argv = []
+    if (Array.isArray(args)) {
+      argv = args.map(String)
+    } else {
+      // Argv-only execution (shell: false): reject shell metacharacters instead of invoking a shell.
+      if (SHELL_META_RE.test(rawCmd)) {
+        throw new Error('Shell operators are not allowed in element exec. Pass an explicit command and args array.')
+      }
+      const parts = rawCmd.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []
+      bin = (parts[0] || '').replace(/^["']|["']$/g, '')
+      argv = parts.slice(1).map((p) => p.replace(/^["']|["']$/g, ''))
+    }
+    if (!bin) throw new Error('Command is required')
     const started = Date.now()
     return new Promise((resolve, reject) => {
-      const child = useArgs
-        ? spawn(cmd, useArgs, { cwd: proj.codebasePath, env: buildExecEnv(), shell: false })
-        : spawn(cmd, { cwd: proj.codebasePath, env: buildExecEnv(), shell: true })
+      const child = spawn(bin, argv, { cwd: proj.codebasePath, env: buildExecEnv(), shell: false })
       let stdout = ''
       let stderr = ''
       let killed = false
@@ -375,8 +442,43 @@ const ops = {
       })
     })
   },
-  /** Live widgets in replies fetch through here. */
-  async proxyFetch({ url, method = 'GET', headers = {}, body } = {}) {
+  secretsList({ projectId }) {
+    const map = readSecretsMap(projectId)
+    return Object.entries(map).map(([name, entry]) => ({
+      name,
+      host: String(entry.host || ''),
+      updatedAt: Number(entry.updatedAt || 0),
+    }))
+  },
+  secretsSet({ projectId, name, value, host }) {
+    const cleanName = String(name || '').trim().toUpperCase()
+    const cleanHost = String(host || '').trim().toLowerCase()
+    const cleanVal = String(value ?? '')
+    if (!SAFE_SECRET_NAME.test(cleanName)) throw new Error('Secret name must be A-Z, 0-9, or _')
+    if (!cleanHost) throw new Error('Allowed host is required')
+    if (!cleanVal) throw new Error('Secret value is required')
+    const map = readSecretsMap(projectId)
+    const canEncrypt = Boolean(safeStorage?.isEncryptionAvailable?.())
+    map[cleanName] = {
+      host: cleanHost,
+      encrypted: canEncrypt,
+      value: canEncrypt ? safeStorage.encryptString(cleanVal).toString('base64') : cleanVal,
+      updatedAt: Date.now(),
+    }
+    writeSecretsMap(projectId, map)
+    return { ok: true }
+  },
+  secretsDelete({ projectId, name }) {
+    const cleanName = String(name || '').trim().toUpperCase()
+    const map = readSecretsMap(projectId)
+    if (cleanName in map) {
+      delete map[cleanName]
+      writeSecretsMap(projectId, map)
+    }
+    return { ok: true }
+  },
+  /** Live widgets fetch through here with host allowlist & host-locked {{secret:NAME}} substitution. */
+  async proxyFetch({ url, method = 'GET', headers = {}, body, projectId, allowedHosts } = {}) {
     let parsed
     try {
       parsed = new URL(String(url || ''))
@@ -384,18 +486,30 @@ const ops = {
       throw new Error('Invalid URL')
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Only http:// and https:// URLs can be fetched')
+    if (Array.isArray(allowedHosts) && allowedHosts.length > 0) {
+      const okHost = allowedHosts.some((p) => hostMatchesPattern(parsed.hostname, p))
+      if (!okHost) throw new Error(`Host "${parsed.hostname}" is not declared in the panel manifest.`)
+    }
+    const secretsMap = projectId ? readSecretsMap(projectId) : {}
+    const resolvedUrl = substituteSecrets(parsed.toString(), parsed.hostname, secretsMap)
     const cleanMethod = String(method || 'GET').toUpperCase()
     const cleanHeaders = {}
     for (const [k, v] of Object.entries(headers && typeof headers === 'object' ? headers : {})) {
-      if (typeof v === 'string') cleanHeaders[k] = v
+      if (typeof v === 'string') cleanHeaders[k] = substituteSecrets(v, parsed.hostname, secretsMap)
     }
+    const cleanBody =
+      cleanMethod === 'GET' || cleanMethod === 'HEAD'
+        ? undefined
+        : typeof body === 'string'
+          ? substituteSecrets(body, parsed.hostname, secretsMap)
+          : body
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 15_000)
     try {
-      const res = await fetch(parsed.toString(), {
+      const res = await fetch(resolvedUrl, {
         method: cleanMethod,
         headers: cleanHeaders,
-        body: cleanMethod === 'GET' || cleanMethod === 'HEAD' ? undefined : body,
+        body: cleanBody,
         signal: controller.signal,
       })
       const buf = Buffer.from(await res.arrayBuffer())

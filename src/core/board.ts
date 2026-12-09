@@ -2,7 +2,7 @@
 // locked DevTools sidecards, media), attached subcards, forks, chat drag-out cards, and drawings.
 import { getCardCore } from './cards.ts'
 import type { CardCreateSpec } from './cards.ts'
-import type { Board, Card, DrawingShape, Message, MessageRef, ThreadProps } from './model.ts'
+import type { Board, Card, DrawingShape, Message, MessageRef, ThreadProps, TraceItem, TurnUsage } from './model.ts'
 import {
   cardKind,
   cardNodeWidth,
@@ -434,7 +434,7 @@ export function sendMessage(
         messages: [
           ...tp.messages,
           { id: newId('m'), role: 'user', text: text.trim(), at: now, ...(quote ? { quote } : {}), ...(cleanRefs ? { refs: cleanRefs } : {}) },
-          { id: replyId, role: 'agent', text: '', at: now, status: 'running' },
+          { id: replyId, role: 'agent', text: '', at: now, startedAt: now, status: 'running', items: [] },
         ],
       }
       return { ...c, title: nextTitle, props: nextProps as unknown as Record<string, unknown>, updatedAt: now }
@@ -599,13 +599,42 @@ export function finishReply(b: Board, threadId: string, replyId: string, raw: st
   return finishReplyDetailed(b, threadId, replyId, raw, now).board
 }
 
+function settleTraceItems(items: TraceItem[] | undefined, terminal: 'completed' | 'failed' | 'interrupted'): TraceItem[] | undefined {
+  if (!items?.length) return items
+  return items.map((it) => {
+    if (it.kind === 'text' || it.kind === 'reasoning') {
+      return it.streaming ? { ...it, streaming: false } : it
+    }
+    if (it.kind === 'tool' || it.kind === 'fileChange') {
+      if (it.status === 'pending' || it.status === 'running') {
+        return { ...it, status: terminal === 'completed' ? 'failed' : terminal }
+      }
+      return it
+    }
+    if (it.kind === 'request' && it.status === 'pending') {
+      return { ...it, status: 'cancelled' }
+    }
+    if (it.kind === 'notice' && (it.status === 'pending' || it.status === 'running')) {
+      return { ...it, status: terminal }
+    }
+    return it
+  })
+}
+
 export function finishReplyDetailed(
   b: Board,
   threadId: string,
   replyId: string,
   raw: string,
   now = Date.now(),
-  meta?: { providerMessageId?: string; providerTurnId?: string; changedFiles?: string[] },
+  meta?: {
+    providerMessageId?: string
+    providerTurnId?: string
+    changedFiles?: string[]
+    usage?: TurnUsage
+    model?: string
+    finishedAt?: number
+  },
 ): { board: Board; writtenHtml?: { id: string; html: string }; writtenCardId?: string } {
   const t = cardOf(b, threadId)
   if (!t || !isThreadCard(t)) return { board: b }
@@ -619,7 +648,6 @@ export function finishReplyDetailed(
   if (reply.artifact) {
     wrote = true
     wroteKind = reply.artifact.kind
-    // Check if thread already has a matching subcard with same kind+title, else create as a new subcard of this thread!
     const kids = childrenOf(board, t.parentId ? rootOfCard(board, t).id : t.id).filter((k) => cardKind(k) === reply.artifact!.kind)
     const wantTitle = reply.artifact.title.trim().toLowerCase()
     const existing = kids.find((k) => k.title.trim().toLowerCase() === wantTitle) ?? (kids.length === 1 ? kids[0] : undefined)
@@ -636,7 +664,9 @@ export function finishReplyDetailed(
     }
   }
 
+  const curMsg = threadPropsOf(cardOf(board, threadId)!).messages.find((m) => m.id === replyId)
   const text = reply.text || (wrote ? `Wrote **${reply.artifact!.title}**.` : 'The agent returned nothing.')
+  const settledItems = settleTraceItems(curMsg?.items, 'completed')
   board = patchMessage(
     board,
     threadId,
@@ -646,14 +676,128 @@ export function finishReplyDetailed(
       status: undefined,
       error: undefined,
       at: now,
+      finishedAt: meta?.finishedAt ?? now,
+      ...(settledItems ? { items: settledItems } : {}),
       ...(wrote ? { wroteArtifact: true, wroteArtifactKind: wroteKind } : {}),
       ...(meta?.providerMessageId ? { providerMessageId: meta.providerMessageId } : {}),
       ...(meta?.providerTurnId ? { providerTurnId: meta.providerTurnId } : {}),
       ...(meta?.changedFiles?.length ? { changedFiles: meta.changedFiles } : {}),
+      ...(meta?.usage ? { usage: meta.usage } : {}),
+      ...(meta?.model ? { model: meta.model } : {}),
     },
     now,
   )
   return { board, writtenHtml, writtenCardId }
+}
+
+/** Create-or-replace a structured TraceItem by item.id on an in-flight reply. */
+export function upsertReplyItem(
+  b: Board,
+  threadId: string,
+  replyId: string,
+  item: TraceItem,
+  mode: 'upsert' | 'append_text' | 'append_output' = 'upsert',
+): Board {
+  const t = cardOf(b, threadId)
+  if (!t || !isThreadCard(t)) return b
+  const tp = threadPropsOf(t)
+  const msg = tp.messages.find((m) => m.id === replyId)
+  if (!msg) return b
+  const curItems = msg.items ?? []
+  const idx = curItems.findIndex((x) => x.id === item.id)
+  let nextItems: TraceItem[]
+  if (idx < 0) {
+    nextItems = [...curItems, item]
+  } else {
+    const prev = curItems[idx]
+    let merged: TraceItem = item
+    if (mode === 'append_text' && (prev.kind === 'text' || prev.kind === 'reasoning') && prev.kind === item.kind) {
+      merged = { ...prev, ...item, text: (prev.text || '') + (item.text || '') } as TraceItem
+    } else if (mode === 'append_output' && prev.kind === 'tool' && item.kind === 'tool') {
+      merged = { ...prev, ...item, output: (prev.output || '') + (item.output || '') }
+    } else if (prev.kind === 'tool' && item.kind === 'tool') {
+      merged = {
+        ...prev,
+        ...item,
+        input: item.input !== undefined ? item.input : prev.input,
+        output: item.output !== undefined ? item.output : prev.output,
+        exitCode: item.exitCode !== undefined ? item.exitCode : prev.exitCode,
+        filePath: item.filePath !== undefined ? item.filePath : prev.filePath,
+        title: item.title !== undefined ? item.title : prev.title,
+      }
+    } else if (prev.kind === 'fileChange' && item.kind === 'fileChange') {
+      merged = {
+        ...prev,
+        ...item,
+        patch: item.patch !== undefined ? item.patch : prev.patch,
+        additions: item.additions !== undefined ? item.additions : prev.additions,
+        deletions: item.deletions !== undefined ? item.deletions : prev.deletions,
+      }
+    }
+    nextItems = curItems.map((x, i) => (i === idx ? merged : x))
+  }
+  const textItems = nextItems.filter((x): x is Extract<TraceItem, { kind: 'text' }> => x.kind === 'text')
+  const latestText = textItems.length ? textItems.map((x) => x.text).join('\n\n') : msg.text
+  const nextChangedFiles =
+    item.kind === 'fileChange' && item.path
+      ? [...new Set([...(msg.changedFiles ?? []), item.path])]
+      : msg.changedFiles
+  return patchMessage(
+    b,
+    threadId,
+    replyId,
+    {
+      items: nextItems,
+      ...(latestText !== msg.text ? { text: latestText } : {}),
+      ...(nextChangedFiles !== msg.changedFiles ? { changedFiles: nextChangedFiles } : {}),
+    },
+    b.updatedAt,
+  )
+}
+
+/** Update token usage and/or active model on an in-flight reply. */
+export function updateReplyUsage(b: Board, threadId: string, replyId: string, usage?: TurnUsage, model?: string): Board {
+  const t = cardOf(b, threadId)
+  if (!t || !isThreadCard(t)) return b
+  const tp = threadPropsOf(t)
+  const msg = tp.messages.find((m) => m.id === replyId)
+  if (!msg) return b
+  return patchMessage(
+    b,
+    threadId,
+    replyId,
+    {
+      ...(usage ? { usage: { ...(msg.usage ?? {}), ...usage } } : {}),
+      ...(model ? { model } : {}),
+    },
+    b.updatedAt,
+  )
+}
+
+/** Mark an inline approval or user-question trace item as resolved or cancelled. */
+export function resolveReplyRequest(
+  b: Board,
+  threadId: string,
+  replyId: string,
+  requestId: string,
+  resolution: string,
+  status: 'resolved' | 'cancelled' = 'resolved',
+): Board {
+  const t = cardOf(b, threadId)
+  if (!t || !isThreadCard(t)) return b
+  const tp = threadPropsOf(t)
+  const msg = tp.messages.find((m) => m.id === replyId)
+  if (!msg?.items?.length) return b
+  let changed = false
+  const nextItems = msg.items.map((it) => {
+    if (it.kind === 'request' && it.requestId === requestId) {
+      changed = true
+      return { ...it, status, resolution }
+    }
+    return it
+  })
+  if (!changed) return b
+  return patchMessage(b, threadId, replyId, { items: nextItems }, Date.now())
 }
 
 /** Append a streamed text delta to an in-flight reply. */
@@ -680,11 +824,25 @@ export function recordReplyFileChange(b: Board, threadId: string, replyId: strin
   return patchMessage(b, threadId, replyId, { changedFiles: [...existing, file] }, b.updatedAt)
 }
 
-export const failReply = (b: Board, threadId: string, replyId: string, error: string, now = Date.now()) =>
-  patchMessage(b, threadId, replyId, { status: 'failed', error }, now)
+export const failReply = (b: Board, threadId: string, replyId: string, error: string, now = Date.now()) => {
+  const t = cardOf(b, threadId)
+  const curMsg = t && isThreadCard(t) ? threadPropsOf(t).messages.find((m) => m.id === replyId) : undefined
+  const settledItems = settleTraceItems(curMsg?.items, 'failed')
+  return patchMessage(b, threadId, replyId, { status: 'failed', error, finishedAt: now, ...(settledItems ? { items: settledItems } : {}) }, now)
+}
 
-export const cancelReply = (b: Board, threadId: string, replyId: string, now = Date.now()) =>
-  patchMessage(b, threadId, replyId, { status: 'cancelled' }, now)
+export const cancelReply = (b: Board, threadId: string, replyId: string, now = Date.now()) => {
+  const t = cardOf(b, threadId)
+  const curMsg = t && isThreadCard(t) ? threadPropsOf(t).messages.find((m) => m.id === replyId) : undefined
+  const settledItems = settleTraceItems(curMsg?.items, 'interrupted')
+  return patchMessage(b, threadId, replyId, { status: 'cancelled', finishedAt: now, ...(settledItems ? { items: settledItems } : {}) }, now)
+}
 
 export const retryReply = (b: Board, threadId: string, replyId: string, now = Date.now()) =>
-  patchMessage(b, threadId, replyId, { status: 'running', error: undefined, text: '' }, now)
+  patchMessage(
+    b,
+    threadId,
+    replyId,
+    { status: 'running', error: undefined, text: '', items: [], startedAt: now, finishedAt: undefined, usage: undefined },
+    now,
+  )

@@ -14,6 +14,12 @@ export type DialogState =
       elementTitle: string
       command: string
       cwd: string
+      manifestSummary?: {
+        exec: string[]
+        hosts: string[]
+        secrets: string[]
+      }
+      contentHash?: string
       onApprove(always: boolean): void
       onDeny(): void
     }
@@ -276,7 +282,7 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
               <div className="exec-warn">
                 <ShieldAlert size={16} />
                 <span>
-                  <strong>{state.elementTitle}</strong> wants to run a shell command in your project folder.
+                  <strong>{state.elementTitle}</strong> wants to run a command in your project folder.
                 </span>
               </div>
               <div className="exec-cmd">
@@ -286,9 +292,30 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
               <div className="path-preview">
                 Working directory: <code>{state.cwd}</code>
               </div>
+              {state.manifestSummary && (
+                <div className="manifest-summary">
+                  {state.manifestSummary.exec.length > 0 && (
+                    <div>
+                      <strong>Declared commands:</strong> <code>{state.manifestSummary.exec.join(', ')}</code>
+                    </div>
+                  )}
+                  {state.manifestSummary.hosts.length > 0 && (
+                    <div>
+                      <strong>Allowed hosts:</strong> <code>{state.manifestSummary.hosts.join(', ')}</code>
+                    </div>
+                  )}
+                  {state.manifestSummary.secrets.length > 0 && (
+                    <div>
+                      <strong>Host-bound secrets:</strong> <code>{state.manifestSummary.secrets.join(', ')}</code>
+                    </div>
+                  )}
+                </div>
+              )}
               <label className="check-row">
                 <input type="checkbox" checked={alwaysAllow} onChange={(e) => setAlwaysAllow(e.target.checked)} />
-                <span>Always allow commands from this element</span>
+                <span>
+                  Always allow this exact version{state.contentHash ? ` (${state.contentHash.slice(0, 8)})` : ''} — re-prompts if edited
+                </span>
               </label>
             </>
           )}

@@ -60,6 +60,102 @@ export type MessageRef = {
   summary?: string
 }
 
+export type ToolCategory = 'read' | 'edit' | 'command' | 'search' | 'web' | 'mcp' | 'subagent'
+export type TraceItemStatus = 'pending' | 'running' | 'completed' | 'failed' | 'interrupted' | 'declined'
+
+export type PlanTask = {
+  id: string
+  text: string
+  status: 'pending' | 'running' | 'completed'
+}
+
+export type ApprovalOption = {
+  id: string
+  label: string
+  decision: 'accept' | 'acceptForSession' | 'decline' | 'cancel'
+  warning?: string
+}
+
+export type UserQuestionOption = {
+  id?: string
+  label: string
+  description?: string
+}
+
+export type UserQuestion = {
+  id: string
+  header?: string
+  question: string
+  options?: UserQuestionOption[]
+  multiSelect?: boolean
+  allowCustomAnswer?: boolean
+}
+
+export type TraceItem =
+  | { id: string; kind: 'text'; text: string; streaming?: boolean; at?: number }
+  | { id: string; kind: 'reasoning'; title?: string; text: string; streaming?: boolean; at?: number }
+  | {
+      id: string
+      kind: 'tool'
+      category: ToolCategory
+      name: string
+      title?: string
+      status: TraceItemStatus
+      input?: string
+      output?: string
+      exitCode?: number
+      filePath?: string
+      at?: number
+    }
+  | { id: string; kind: 'plan'; title?: string; tasks: PlanTask[]; explanation?: string; at?: number }
+  | {
+      id: string
+      kind: 'fileChange'
+      path: string
+      operation?: 'add' | 'edit' | 'delete' | 'move'
+      patch?: string
+      additions?: number
+      deletions?: number
+      status: TraceItemStatus
+      at?: number
+    }
+  | {
+      id: string
+      kind: 'request'
+      requestId: string
+      requestKind: 'approval' | 'question'
+      toolCategory?: ToolCategory
+      title: string
+      detail?: string
+      command?: string
+      reason?: string
+      options?: ApprovalOption[]
+      questions?: UserQuestion[]
+      status: 'pending' | 'resolved' | 'cancelled'
+      resolution?: string
+      at?: number
+    }
+  | {
+      id: string
+      kind: 'notice'
+      noticeKind: 'compaction' | 'retry' | 'rate_limit' | 'info' | 'warning'
+      title: string
+      detail?: string
+      status?: TraceItemStatus
+      beforeTokens?: number
+      afterTokens?: number
+      at?: number
+    }
+
+export type TurnUsage = {
+  inputTokens?: number
+  cachedInputTokens?: number
+  cacheCreationTokens?: number
+  outputTokens?: number
+  reasoningTokens?: number
+  contextWindow?: number
+}
+
 export type Message = {
   id: string
   role: 'user' | 'agent'
@@ -69,6 +165,13 @@ export type Message = {
   /** Agent replies only. Unset once the reply is in. */
   status?: 'running' | 'failed' | 'cancelled'
   error?: string
+  /** Structured trace items (text, reasoning, tool, plan, fileChange, request, notice). */
+  items?: TraceItem[]
+  /** Turn timing and model/token telemetry. */
+  startedAt?: number
+  finishedAt?: number
+  usage?: TurnUsage
+  model?: string
   /** A user message about a passage of a document or reply. */
   quote?: string
   /** Cards or drawings referenced by this message. */
@@ -101,7 +204,7 @@ export type ThreadProps = {
   agentThread?: string
   agentSession?: string
   /** Provider kind that created `agentSession` (so forks use the right provider API). */
-  agentProvider?: 'codex' | 'claude'
+  agentProvider?: 'codex' | 'claude' | 'antigravity'
   /** Set on forks: where it came from, and optional fallback context for legacy pre-SDK messages. */
   forkOf?: Fork
   context?: string

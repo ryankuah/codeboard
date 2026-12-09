@@ -11,6 +11,8 @@ import { renderCardIcon } from './card-registry'
 import { ComposerAgentControls } from './connections'
 import type { AgentControlProps } from './connections'
 import { RichBody } from './rich'
+import { MessageTrace } from './trace'
+import type { RequestResponseHandler } from './trace'
 
 export function Markdown({ text, boardId, codebasePath, className = '' }: { text: string; boardId: string; codebasePath?: string; className?: string }) {
   const html = useMemo(() => markdownToHtml(text), [text])
@@ -159,6 +161,7 @@ export type ChatActions = {
   send(text: string, quote?: string, refs?: MessageRef[]): void
   retry(replyId: string): void
   cancel(replyId: string): void
+  respondRequest?: RequestResponseHandler
   /** Right-click on a reply: asks for the fork's first message at `point` (nothing is created until Enter). */
   onRightClickFork?(message: Message, passage: string, point: { x: number; y: number }): void
   /** Picked blocks of a reply were dragged out and let go over empty board at this screen point. */
@@ -233,28 +236,32 @@ function Reply({
 
   if (m.status === 'running') {
     return (
-      <div className="msg agent running" role="status">
+      <div className="msg agent running" role="status" data-msg-id={m.id}>
+        <MessageTrace
+          message={m}
+          boardId={boardId}
+          codebasePath={codebasePath}
+          onCancel={() => actions.cancel(m.id)}
+          onRespondRequest={actions.respondRequest}
+        />
         {m.text && (
           <div className="msg-body streaming">
             <RichBody boardId={boardId} codebasePath={codebasePath} html={html} exists={() => false} titleOf={() => undefined} onOpenExternal={(u) => void openExternalUrl(u)} />
           </div>
         )}
-        <div className="running-row">
-          <Loader2 size={14} className="spin" /> {m.text ? 'Streaming…' : 'Thinking…'}
-          <button type="button" className="linkish" onClick={() => actions.cancel(m.id)}>
-            Stop
-          </button>
-        </div>
       </div>
     )
   }
   if (m.status) {
     return (
-      <div className="msg agent failed">
-        <span>{m.status === 'cancelled' ? 'Stopped.' : m.error || 'The agent failed.'}</span>
-        <button type="button" className="linkish" onClick={() => actions.retry(m.id)}>
-          Retry
-        </button>
+      <div className="msg agent failed" data-msg-id={m.id}>
+        <MessageTrace message={m} boardId={boardId} codebasePath={codebasePath} onRespondRequest={actions.respondRequest} />
+        <div className="failed-row">
+          <span>{m.status === 'cancelled' ? 'Stopped.' : m.error || 'The agent failed.'}</span>
+          <button type="button" className="linkish" onClick={() => actions.retry(m.id)}>
+            Retry
+          </button>
+        </div>
       </div>
     )
   }
@@ -276,6 +283,7 @@ function Reply({
 
   return (
     <div className="msg agent" data-msg-id={m.id}>
+      <MessageTrace message={m} boardId={boardId} codebasePath={codebasePath} onRespondRequest={actions.respondRequest} />
       <div
         ref={ref}
         className="msg-body"

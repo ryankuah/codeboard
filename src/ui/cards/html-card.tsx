@@ -1,22 +1,33 @@
 // Built-in HTML Element card: sandboxed live mini-app with window.codeboard API and inline code editor.
 import React, { useEffect, useState } from 'react'
-import { Code2, Eye, Save } from 'lucide-react'
+import { Code2, Eye, MessageSquarePlus, Save } from 'lucide-react'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
 import { ElementFrame } from '../element-frame'
 
-function HtmlHeaderActions({ card, showCode, onToggleCode }: CardHeaderProps) {
+function HtmlHeaderActions({ card, showCode, onToggleCode, actions }: CardHeaderProps) {
   return (
-    <button
-      type="button"
-      className="rf-pill-btn"
-      aria-label={showCode ? 'Show live preview' : 'Show HTML code'}
-      title={showCode ? 'Back to the live element' : 'Edit the HTML'}
-      onClick={() => onToggleCode(card.id, !showCode)}
-    >
-      {showCode ? <Eye size={11} /> : <Code2 size={11} />}
-      <span>{showCode ? 'Live' : 'Code'}</span>
-    </button>
+    <>
+      <button
+        type="button"
+        className="iconbtn"
+        aria-label={`Ask agent about ${card.title}`}
+        title="Ask an agent about this panel"
+        onClick={() => actions.askAboutCard?.(card.id)}
+      >
+        <MessageSquarePlus size={13} />
+      </button>
+      <button
+        type="button"
+        className="rf-pill-btn"
+        aria-label={showCode ? 'Show live preview' : 'Show HTML code'}
+        title={showCode ? 'Back to the live element' : 'Edit the HTML'}
+        onClick={() => onToggleCode(card.id, !showCode)}
+      >
+        {showCode ? <Eye size={11} /> : <Code2 size={11} />}
+        <span>{showCode ? 'Live' : 'Code'}</span>
+      </button>
+    </>
   )
 }
 
@@ -65,6 +76,8 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
             reloadToken={reload}
             className="el-iframe-full"
             onContextUpdate={(ctx) => actions.updateLiveContext(card.id, ctx)}
+            onStatusUpdate={(st) => actions.updateCardStatus?.(card.id, st)}
+            onAskAgent={() => actions.askAboutCard?.(card.id)}
             onRequestExec={actions.requestExec}
           />
         </div>

@@ -7,7 +7,10 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { createClaudeRuntime, createCodexAppServerRuntime } = require('./runtimes.cjs')
+const { createClaudeRuntime } = require('./agents/claude.cjs')
+const { createCodexAppServerRuntime } = require('./agents/codex.cjs')
+const { createAcpRuntime } = require('./agents/acp.cjs')
+const { parseSemver, gteSemver, PINNED_VERSIONS } = require('./agents/runtime-utils.cjs')
 
 const EXTRA_PATHS = [
   path.join(os.homedir(), '.local', 'bin'),
@@ -31,6 +34,12 @@ const PROVIDERS = [
       { id: 'sonnet', name: 'Sonnet' },
       { id: 'haiku', name: 'Haiku' },
     ],
+  },
+  {
+    id: 'antigravity',
+    label: 'Antigravity',
+    binaries: ['agy', 'antigravity'],
+    fallbackModels: [],
   },
 ]
 
@@ -329,25 +338,139 @@ function discoverClaudeModels(bin, env, signal) {
   })
 }
 
-function providerStatus(p, bin, catalog) {
+function providerStatus(p, bin, catalog, extra = {}) {
   const modelOptions = catalog.length ? catalog : p.fallbackModels
-  const preferred = modelOptions.find(model => model.isDefault) ?? modelOptions[0]
+  const preferred = modelOptions.find((model) => model.isDefault) ?? modelOptions[0]
+  const installed = Boolean(bin)
+  const defaultStatusKey = !installed ? 'warning' : extra.signedIn === false ? 'warning' : extra.signedIn === true ? 'ready' : 'neutral'
+  const defaultDetail = !installed
+    ? `CLI (${p.binaries[0]}) not found on PATH`
+    : extra.signedIn === true
+      ? 'Authenticated'
+      : extra.signedIn === false
+        ? 'Not signed in'
+        : p.id === 'antigravity'
+          ? 'Installed · uses existing agy login'
+          : 'Installed'
   return {
-    id: p.id, label: p.label, installed: Boolean(bin), command: bin || p.binaries[0],
-    defaultModel: preferred?.id || '', models: modelOptions.map(m => m.id), modelOptions,
+    id: p.id,
+    label: p.label,
+    installed,
+    command: bin || p.binaries[0],
+    version: extra.version,
+    signedIn: extra.signedIn,
+    accountLabel: extra.accountLabel,
+    statusKey: extra.statusKey || defaultStatusKey,
+    statusDetail: extra.statusDetail || defaultDetail,
+    capabilities: extra.capabilities || {
+      nativeFork: p.id === 'claude' || p.id === 'codex',
+      midTurnSteer: p.id === 'claude',
+      fullModelCatalog: true,
+    },
+    defaultModel: preferred?.id || '',
+    models: modelOptions.map((m) => m.id),
+    modelOptions,
     live: catalog.length > 0,
   }
 }
 
 // Safe to call on every launch. Only inspect executable paths and the local model cache.
 function detectProviders() {
-  return PROVIDERS.map(p => {
+  return PROVIDERS.map((p) => {
     const bin = findBinary(p.binaries)
     return providerStatus(p, bin, p.id === 'codex' ? readCodexModelsCache(buildEnv()) : [])
   })
 }
 
+async function probeCliVersion(bin, env) {
+  try {
+    const res = await exec(bin, ['--version'], {
+      env: { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+      cwd: os.tmpdir(),
+      timeout: 5000,
+    })
+    const out = `${res.stdout || ''} ${res.stderr || ''}`.trim()
+    const parsed = parseSemver(out)
+    return parsed?.raw || out.split(/\r?\n/)[0]?.slice(0, 40) || undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function probeProviderLiveStatus(p, customCommand) {
+  const env = buildEnv()
+  const bin = customCommand && customCommand.trim() ? findBinary([customCommand.trim()]) || '' : findBinary(p.binaries)
+  if (!bin) {
+    return providerStatus(p, '', [], { statusKey: 'warning', statusDetail: `CLI (${p.binaries[0]}) not found` })
+  }
+  const version = await probeCliVersion(bin, env)
+  const verObj = parseSemver(version || '')
+  let signedIn
+  let statusDetail
+  let capabilities = {
+    nativeFork: p.id === 'claude' || p.id === 'codex',
+    midTurnSteer: p.id === 'claude',
+    fullModelCatalog: true,
+  }
+
+  if (p.id === 'codex') {
+    if (env.CODEX_API_KEY) {
+      signedIn = true
+      statusDetail = 'API key configured'
+    } else {
+      try {
+        await exec(bin, ['login', 'status'], { env, cwd: os.tmpdir(), timeout: 5000 })
+        signedIn = true
+        statusDetail = 'Authenticated'
+      } catch {
+        signedIn = false
+        statusDetail = 'Not signed in'
+      }
+    }
+    const catalog = readCodexModelsCache(env)
+    return providerStatus(p, bin, catalog, { version, signedIn, statusDetail, capabilities })
+  }
+
+  if (p.id === 'claude') {
+    if (env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.CLAUDE_CODE_OAUTH_TOKEN) {
+      signedIn = true
+      statusDetail = 'API key / token configured'
+    } else {
+      try {
+        const res = await exec(bin, ['auth', 'status'], { env, cwd: os.tmpdir(), timeout: 5000 })
+        const st = JSON.parse(res.stdout || '{}')
+        signedIn = Boolean(st.loggedIn)
+        statusDetail = signedIn ? (st.email ? `Signed in as ${st.email}` : 'Authenticated') : 'Not signed in'
+      } catch {
+        signedIn = false
+        statusDetail = 'Not signed in'
+      }
+    }
+    return providerStatus(p, bin, [], { version, signedIn, statusDetail, capabilities })
+  }
+
+  // Antigravity (`agy acp`): passive check only (expects agy installed & signed in already)
+  capabilities = {
+    midTurnSteer: verObj ? gteSemver(verObj, PINNED_VERSIONS.antigravitySteerMin) : false,
+    fullModelCatalog: verObj ? gteSemver(verObj, PINNED_VERSIONS.antigravityFullModelsMin) : false,
+    nativeFork: false,
+  }
+  statusDetail = version
+    ? capabilities.midTurnSteer
+      ? 'Ready · mid-turn steering'
+      : 'Ready · queued turns (1.4)'
+    : 'Installed · uses existing agy login'
+  return providerStatus(p, bin, [], {
+    version,
+    signedIn: true,
+    statusKey: 'ready',
+    statusDetail,
+    capabilities,
+  })
+}
+
 async function ensureCliLogin(provider, bin, env, signal) {
+  if (provider === 'antigravity') return
   const codex = provider === 'codex'
   // Non-interactive CLIs can be configured independently of an OAuth account.
   if (codex && env.CODEX_API_KEY) return
@@ -380,16 +503,94 @@ async function ensureCliLogin(provider, bin, env, signal) {
   }
 }
 
+async function discoverAntigravityModels(bin, env, signal) {
+  return new Promise((resolve) => {
+    let settled = false
+    let child
+    const done = (models) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try { child?.kill('SIGTERM') } catch { /* ignore */ }
+      resolve(normalizeModelOptions(models))
+    }
+    try {
+      child = spawn(bin, ['acp'], {
+        env: { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true', PYTHONUNBUFFERED: '1' },
+        signal,
+        cwd: os.tmpdir(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch {
+      resolve([])
+      return
+    }
+    const timer = setTimeout(() => done([]), PROBE_TIMEOUT_MS)
+    let buf = ''
+    child.stdout.on('data', (chunk) => {
+      buf += String(chunk)
+      let nl
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line.startsWith('{')) continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id === 1 && msg.result) {
+            child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: os.tmpdir(), mcpServers: [] } }) + '\n')
+          } else if (msg.id === 2 && msg.result) {
+            const opts = Array.isArray(msg.result.configOptions) ? msg.result.configOptions : []
+            const modelOpt = opts.find((o) => o.id === 'model' || o.category === 'model')
+            const list = Array.isArray(modelOpt?.options)
+              ? modelOpt.options.map((m) => ({
+                  id: String(m.value || m.id || ''),
+                  name: String(m.name || m.label || m.value || ''),
+                  isDefault: modelOpt.currentValue === (m.value || m.id),
+                }))
+              : []
+            done(list)
+            return
+          }
+        } catch { /* ignore */ }
+      }
+    })
+    child.on('error', () => done([]))
+    child.on('close', () => done([]))
+    try {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: 2,
+            clientInfo: { name: 'codeboard', title: 'Codeboard', version: '0.4.0' },
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          },
+        }) + '\n',
+      )
+    } catch {
+      done([])
+    }
+  })
+}
+
 async function connectProvider(connection, signal) {
-  const p = PROVIDERS.find(p => p.id === connection?.provider)
+  const p = PROVIDERS.find((p) => p.id === connection?.provider)
   if (!p) throw new Error('Choose a provider to connect.')
   const env = buildEnv()
   const bin = resolveCommand(p.id, connection.command)
   await ensureCliLogin(p.id, bin, env, signal)
   signal.throwIfAborted()
-  const models = p.id === 'codex' ? await discoverCodexModels(bin, env, signal) : await discoverClaudeModels(bin, env, signal)
+  const models =
+    p.id === 'codex'
+      ? await discoverCodexModels(bin, env, signal)
+      : p.id === 'claude'
+        ? await discoverClaudeModels(bin, env, signal)
+        : await discoverAntigravityModels(bin, env, signal)
   signal.throwIfAborted()
-  return providerStatus(p, bin, models)
+  const version = p.id === 'antigravity' ? await probeCliVersion(bin, env) : undefined
+  return providerStatus(p, bin, models, { signedIn: true, version })
 }
 
 // ─── Turn output parsers & runners ───────────────────────────────────────────
@@ -582,8 +783,13 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
   let setup
   const claudeRuntime = createClaudeRuntime({ resolveCommand, envForCli: buildEnv })
   const codexRuntime = createCodexAppServerRuntime({ resolveCommand, envForCli: buildEnv })
+  const acpRuntime = createAcpRuntime({ resolveCommand, envForCli: buildEnv, providerId: 'antigravity', defaultArgs: ['acp'] })
 
-  const runtimeFor = (provider) => (provider === 'claude' ? claudeRuntime : codexRuntime)
+  const runtimeFor = (provider) => {
+    if (provider === 'claude') return claudeRuntime
+    if (provider === 'antigravity') return acpRuntime
+    return codexRuntime
+  }
 
   // Finished threads are read once by the renderer; drop them after a while so the map stays small.
   const evict = () => {
@@ -625,6 +831,7 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
       .runTurn({
         message,
         planDir: th.planDir,
+        cardThreadId: th.cardThreadId || th.id,
         sessionId: th.sessionId,
         model: conn.model || '',
         effort: conn.effort || '',
@@ -632,6 +839,26 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
         command: conn.command || '',
         mcpConfig,
         signal: abortController.signal,
+        onItem: (item, mode) => {
+          if (th.activeRunId !== runId) return
+          emitAgentEvent?.({
+            type: 'item',
+            threadId: th.id,
+            runId,
+            item,
+            mode: mode || 'upsert',
+          })
+        },
+        onUsage: (usage, model) => {
+          if (th.activeRunId !== runId) return
+          emitAgentEvent?.({
+            type: 'usage',
+            threadId: th.id,
+            runId,
+            usage,
+            model,
+          })
+        },
         onDelta: (delta) => {
           if (th.activeRunId !== runId) return
           emitAgentEvent?.({
@@ -665,9 +892,12 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
           text: res.text,
           sessionId: th.sessionId || undefined,
           provider: conn.provider,
+          model: res.model || conn.model || undefined,
           providerMessageId: res.providerMessageId,
           providerTurnId: res.providerTurnId,
           changedFiles: res.changedFiles || [],
+          usage: res.usage,
+          finishedAt: th.finishedAt,
         })
       })
       .catch((err) => {
@@ -695,6 +925,11 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
         if (op === 'detect') {
           return { ok: true, value: { mode: 'live', providers: detectProviders() } }
         }
+        if (op === 'probe') {
+          const overrides = args.commands && typeof args.commands === 'object' ? args.commands : {}
+          const probed = await Promise.all(PROVIDERS.map((p) => probeProviderLiveStatus(p, overrides[p.id])))
+          return { ok: true, value: { mode: 'live', providers: probed } }
+        }
         if (op === 'cancelConnect') {
           setup?.abort()
           return { ok: true }
@@ -708,6 +943,14 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
           } finally {
             setup = undefined
           }
+        }
+        if (op === 'respondRequest') {
+          const reqId = String(args.requestId || '')
+          const ok =
+            claudeRuntime.respondRequest(reqId, args) ||
+            codexRuntime.respondRequest(reqId, args) ||
+            acpRuntime.respondRequest(reqId, args)
+          return { ok: true, value: ok }
         }
         if (op === 'fork') {
           const conn = args.connection
@@ -723,6 +966,7 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
             upToMessageId: args.upToMessageId ? String(args.upToMessageId) : undefined,
             lastTurnId: args.lastTurnId ? String(args.lastTurnId) : undefined,
             planDir: String(args.planDir || ''),
+            cardThreadId: String(args.cardThreadId || ''),
             readOnly: Boolean(args.readOnly),
             model: conn?.model || '',
             command: conn?.command || '',
@@ -845,6 +1089,7 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
       threads.clear()
       claudeRuntime.close()
       codexRuntime.close()
+      acpRuntime.close()
     },
   }
 }

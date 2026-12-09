@@ -15,7 +15,7 @@
     "dist:mac": "sh scripts/dist-mac.sh"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.337",
+    "@anthropic-ai/claude-agent-sdk": "0.3.337",
     "@xyflow/react": "^13.0.3",
     "electron-updater": "^6.8.11"
   },

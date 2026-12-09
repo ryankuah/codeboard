@@ -104,6 +104,7 @@ export const boardStore = {
 
 export type AgentBridge = AgentApi & {
   detect(): Promise<DetectResult>
+  probe?(commands?: Partial<Record<string, string>>): Promise<DetectResult>
   connect(connection: Connection): Promise<ProviderStatus>
   cancelConnect(): Promise<void>
 }
@@ -112,11 +113,13 @@ export function agentBridge(): AgentBridge | undefined {
   if (!raw('agent')) return undefined
   return {
     detect: () => call('agent', 'detect'),
+    probe: (commands) => call('agent', 'probe', { commands }),
     connect: (connection) => call('agent', 'connect', { connection }),
     cancelConnect: () => call('agent', 'cancelConnect'),
     start: (a) => call<Started>('agent', 'start', a),
     send: (a) => call<Started>('agent', 'send', a),
     fork: (a) => call<{ sessionId: string; threadId?: string }>('agent', 'fork', a),
+    respondRequest: (a) => call('agent', 'respondRequest', a),
     show: (a) => call<Show>('agent', 'show', a),
     cancel: (thread) => call('agent', 'cancel', { thread }),
     onEvent: (cb) => {

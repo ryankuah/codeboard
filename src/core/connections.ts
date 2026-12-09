@@ -1,6 +1,6 @@
-// Agent connections (Codex / Claude Code CLIs) and the provider catalog reported by the main process.
+// Agent connections (Codex, Claude Code, Antigravity ACP) and the provider catalog reported by the main process.
 
-export type ProviderKind = 'codex' | 'claude'
+export type ProviderKind = 'codex' | 'claude' | 'antigravity'
 
 export type ThinkingLevel = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
@@ -19,6 +19,12 @@ export const THINKING_OPTIONS: Record<ProviderKind, Array<{ id: ThinkingLevel; l
     { id: 'high', label: 'High' },
     { id: 'max', label: 'Max' },
   ],
+  antigravity: [
+    { id: '', label: 'Default' },
+    { id: 'low', label: 'Low' },
+    { id: 'medium', label: 'Medium' },
+    { id: 'high', label: 'High' },
+  ],
 }
 
 export type Connection = {
@@ -28,12 +34,17 @@ export type Connection = {
   model: string
   effort?: ThinkingLevel
   command?: string
+  /** Whether this provider is enabled in the composer picker (defaults to true). */
+  enabled?: boolean
+  /** Model IDs hidden from the composer picker. */
+  hiddenModels?: string[]
   catalog?: { id: string; name: string; isDefault?: boolean }[]
 }
 
-export const PROVIDER_DEFAULTS: Record<ProviderKind, { label: string; defaultModel: string; models: string[] }> = {
-  codex: { label: 'Codex', defaultModel: '', models: [] },
-  claude: { label: 'Claude Code', defaultModel: 'opus', models: ['opus', 'sonnet', 'haiku'] },
+export const PROVIDER_DEFAULTS: Record<ProviderKind, { label: string; defaultModel: string; models: string[]; binary: string }> = {
+  codex: { label: 'Codex', defaultModel: '', models: [], binary: 'codex' },
+  claude: { label: 'Claude Code', defaultModel: 'opus', models: ['opus', 'sonnet', 'haiku'], binary: 'claude' },
+  antigravity: { label: 'Antigravity', defaultModel: '', models: [], binary: 'agy' },
 }
 
 /** Filters out legacy un-added presets and removed providers. */
@@ -44,7 +55,8 @@ export function savedConnections(connections?: Connection[]): Connection[] {
 }
 
 export function activeConnectionOf(ws: { connections: Connection[]; activeConnection: string }): Connection | undefined {
-  return ws.connections.find(c => c.id === ws.activeConnection)
+  const enabled = ws.connections.filter((c) => c.enabled !== false)
+  return enabled.find((c) => c.id === ws.activeConnection) ?? enabled[0] ?? ws.connections.find((c) => c.id === ws.activeConnection)
 }
 
 /** Upgrades empty or stale models on saved connections once live provider catalogs are discovered. */
@@ -76,11 +88,23 @@ export type ProviderModel = {
   isDefault?: boolean
 }
 
+export type ProviderCapabilities = {
+  midTurnSteer?: boolean
+  fullModelCatalog?: boolean
+  nativeFork?: boolean
+}
+
 export type ProviderStatus = {
   id: ProviderKind
   label: string
   installed: boolean
   command: string
+  version?: string
+  signedIn?: boolean
+  accountLabel?: string
+  statusKey?: 'ready' | 'neutral' | 'warning' | 'error' | 'disabled'
+  statusDetail?: string
+  capabilities?: ProviderCapabilities
   defaultModel: string
   models: string[]
   modelOptions?: ProviderModel[]

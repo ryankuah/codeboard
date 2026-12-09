@@ -1,0 +1,567 @@
+// Structured turn trace UI modeled on T3 Code's ChatView work log:
+// - Live "Working for Xs" timer that folds into "Worked for Xs" / "Stopped after Xs" when settled
+// - Collapsible thinking/reasoning rows
+// - Compact expandable "Tasks X/Y" plan bar
+// - One-line expandable tool & fileChange rows (command output, colored unified diffs, read/search/web/mcp/subagent)
+// - Inline Approval & User-Question cards inside the thread
+import React, { useEffect, useMemo, useState } from 'react'
+import {
+  AlertTriangle,
+  Bot,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  CircleDot,
+  Eye,
+  Globe,
+  Hammer,
+  Loader2,
+  Minimize2,
+  Search,
+  Shield,
+  SquarePen,
+  Terminal,
+  XCircle,
+} from 'lucide-react'
+import { markdownToHtml } from '../core/html'
+import type { Message, PlanTask, ToolCategory, TraceItem } from '../core/model'
+import { openExternalUrl } from './bridge'
+import { RichBody } from './rich'
+
+export type RequestResponseHandler = (
+  replyId: string,
+  requestId: string,
+  response: { decision?: string; answers?: Record<string, string | string[]>; feedback?: string; label?: string },
+) => void
+
+export function formatDurationMs(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  if (sec < 60) return `${sec}s`
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return s ? `${m}m ${s}s` : `${m}m`
+}
+
+function LiveElapsed({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [])
+  return <span className="trace-tabular">{formatDurationMs(now - startedAt)}</span>
+}
+
+function categoryIcon(cat: ToolCategory, size = 13) {
+  switch (cat) {
+    case 'command':
+      return <Terminal size={size} />
+    case 'edit':
+      return <SquarePen size={size} />
+    case 'read':
+      return <Eye size={size} />
+    case 'search':
+      return <Search size={size} />
+    case 'web':
+      return <Globe size={size} />
+    case 'subagent':
+      return <Bot size={size} />
+    default:
+      return <Hammer size={size} />
+  }
+}
+
+function ReasoningRow({ item, boardId, codebasePath }: { item: Extract<TraceItem, { kind: 'reasoning' }>; boardId: string; codebasePath?: string }) {
+  const [open, setOpen] = useState(false)
+  const preview = item.text.replace(/\s+/g, ' ').trim()
+  const html = useMemo(() => (open ? markdownToHtml(item.text) : ''), [open, item.text])
+  return (
+    <div className="trace-row">
+      <button type="button" className="trace-line" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span className="trace-icon">
+          <Brain size={13} />
+        </span>
+        <span className={`trace-label${item.streaming ? ' shimmer' : ''}`}>
+          {open ? (item.streaming ? 'Thinking' : 'Thought') : preview || 'Thinking…'}
+        </span>
+        <span className="trace-chevron">{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>
+      </button>
+      {open && (
+        <div className="trace-details trace-reasoning-body nodrag nowheel">
+          <RichBody
+            boardId={boardId}
+            codebasePath={codebasePath}
+            html={html}
+            exists={() => false}
+            titleOf={() => undefined}
+            onOpenExternal={(u) => void openExternalUrl(u)}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
+  const [open, setOpen] = useState(false)
+  const expandable = Boolean(item.input || item.output || item.exitCode !== undefined)
+  const isError = item.status === 'failed' || item.status === 'declined' || (typeof item.exitCode === 'number' && item.exitCode !== 0)
+  const isBusy = item.status === 'running' || item.status === 'pending'
+  const summary = item.title || item.input?.split('\n')[0] || item.name
+  return (
+    <div className={`trace-row${isError ? ' err' : ''}`}>
+      <button
+        type="button"
+        className="trace-line"
+        aria-expanded={expandable ? open : undefined}
+        disabled={!expandable}
+        onClick={() => expandable && setOpen((v) => !v)}
+      >
+        <span className="trace-icon">{isBusy ? <Loader2 size={13} className="spin" /> : categoryIcon(item.category)}</span>
+        <span className="trace-label">{summary}</span>
+        {typeof item.exitCode === 'number' && item.exitCode !== 0 && <span className="trace-exit-badge">exit {item.exitCode}</span>}
+        {isError && item.exitCode === undefined && <XCircle size={12} className="trace-err-icon" />}
+        {expandable && <span className="trace-chevron">{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>}
+      </button>
+      {open && expandable && (
+        <div className="trace-details trace-tool-body nodrag nowheel">
+          {item.input && <pre className="trace-code-in">{item.input}</pre>}
+          {item.output && <pre className="trace-code-out">{item.output}</pre>}
+          {!item.output && isBusy && <span className="trace-muted">Running…</span>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function FileChangeRow({ item }: { item: Extract<TraceItem, { kind: 'fileChange' }> }) {
+  const [open, setOpen] = useState(false)
+  const expandable = Boolean(item.patch)
+  const isBusy = item.status === 'running' || item.status === 'pending'
+  const isError = item.status === 'failed'
+  return (
+    <div className={`trace-row${isError ? ' err' : ''}`}>
+      <button
+        type="button"
+        className="trace-line"
+        aria-expanded={expandable ? open : undefined}
+        disabled={!expandable}
+        onClick={() => expandable && setOpen((v) => !v)}
+      >
+        <span className="trace-icon">{isBusy ? <Loader2 size={13} className="spin" /> : <SquarePen size={13} />}</span>
+        <span className="trace-label mono">{item.path}</span>
+        {(item.additions || item.deletions) ? (
+          <span className="trace-diff-stats">
+            {item.additions ? <span className="add">+{item.additions}</span> : null}
+            {item.deletions ? <span className="del">-{item.deletions}</span> : null}
+          </span>
+        ) : null}
+        {expandable && <span className="trace-chevron">{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>}
+      </button>
+      {open && item.patch && (
+        <pre className="trace-details trace-diff-body nodrag nowheel">
+          {item.patch.split('\n').map((line, i) => {
+            const cls =
+              line.startsWith('+') && !line.startsWith('+++')
+                ? 'diff-add'
+                : line.startsWith('-') && !line.startsWith('---')
+                  ? 'diff-del'
+                  : line.startsWith('@@')
+                    ? 'diff-hunk'
+                    : ''
+            return (
+              <div key={i} className={cls}>
+                {line}
+              </div>
+            )
+          })}
+        </pre>
+      )}
+    </div>
+  )
+}
+
+function NoticeRow({ item }: { item: Extract<TraceItem, { kind: 'notice' }> }) {
+  const [open, setOpen] = useState(false)
+  const isCompact = item.noticeKind === 'compaction'
+  const tokenText =
+    isCompact && item.beforeTokens && item.afterTokens
+      ? ` (${Math.round(item.beforeTokens / 1000)}k → ${Math.round(item.afterTokens / 1000)}k)`
+      : ''
+  const expandable = Boolean(item.detail)
+  return (
+    <div className={`trace-row notice-${item.noticeKind}`}>
+      <button
+        type="button"
+        className="trace-line"
+        disabled={!expandable}
+        aria-expanded={expandable ? open : undefined}
+        onClick={() => expandable && setOpen((v) => !v)}
+      >
+        <span className="trace-icon">
+          {item.status === 'running' ? <Loader2 size={13} className="spin" /> : isCompact ? <Minimize2 size={13} /> : <AlertTriangle size={13} />}
+        </span>
+        <span className="trace-label">
+          {item.title}
+          {tokenText}
+        </span>
+        {expandable && <span className="trace-chevron">{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>}
+      </button>
+      {open && item.detail && <pre className="trace-details trace-code-out nodrag nowheel">{item.detail}</pre>}
+    </div>
+  )
+}
+
+function ApprovalRequestCard({
+  item,
+  replyId,
+  onRespond,
+}: {
+  item: Extract<TraceItem, { kind: 'request' }>
+  replyId: string
+  onRespond?: RequestResponseHandler
+}) {
+  const [busy, setBusy] = useState(false)
+  if (item.status !== 'pending') {
+    return (
+      <div className="trace-row">
+        <div className="trace-line">
+          <span className="trace-icon">
+            <Shield size={13} />
+          </span>
+          <span className="trace-label">
+            {item.title} · <strong>{item.resolution || (item.status === 'cancelled' ? 'Cancelled' : 'Resolved')}</strong>
+          </span>
+        </div>
+      </div>
+    )
+  }
+
+  const opts = item.options?.length
+    ? item.options
+    : [
+        { id: 'accept', label: 'Approve', decision: 'accept' as const },
+        { id: 'acceptForSession', label: 'Always allow', decision: 'acceptForSession' as const },
+        { id: 'decline', label: 'Decline', decision: 'decline' as const },
+      ]
+  const warnings = opts.map((o) => o.warning).filter(Boolean)
+
+  return (
+    <div className="trace-request-card approval nodrag" role="group" aria-label={item.title}>
+      <div className="trace-request-head">
+        <Shield size={13} className="warn-icon" />
+        <span>Waiting for approval · {item.title}</span>
+      </div>
+      {(item.command || item.detail) && <pre className="trace-request-code">{item.command || item.detail}</pre>}
+      {item.reason && <div className="trace-request-reason">{item.reason}</div>}
+      {warnings.map((w, i) => (
+        <div key={i} className="trace-request-warn">
+          <AlertTriangle size={12} /> {w}
+        </div>
+      ))}
+      <div className="trace-request-actions">
+        {opts.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            disabled={busy}
+            className={`trace-req-btn${opt.decision === 'accept' ? ' primary' : opt.decision === 'decline' || opt.decision === 'cancel' ? ' subtle' : ''}`}
+            onClick={() => {
+              setBusy(true)
+              onRespond?.(replyId, item.requestId, { decision: opt.decision, label: opt.label })
+            }}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function QuestionRequestCard({
+  item,
+  replyId,
+  onRespond,
+}: {
+  item: Extract<TraceItem, { kind: 'request' }>
+  replyId: string
+  onRespond?: RequestResponseHandler
+}) {
+  const questions = item.questions ?? []
+  const [selected, setSelected] = useState<Record<string, string[]>>({})
+  const [custom, setCustom] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState(false)
+
+  if (item.status !== 'pending') {
+    return (
+      <div className="trace-row">
+        <div className="trace-line">
+          <span className="trace-icon">
+            <Check size={13} />
+          </span>
+          <span className="trace-label">
+            {item.title} · <strong>{item.resolution || 'Answered'}</strong>
+          </span>
+        </div>
+      </div>
+    )
+  }
+
+  const toggle = (qId: string, label: string, multi: boolean) => {
+    setSelected((prev) => {
+      const cur = prev[qId] ?? []
+      if (multi) {
+        return { ...prev, [qId]: cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label] }
+      }
+      return { ...prev, [qId]: [label] }
+    })
+  }
+
+  const submit = () => {
+    const answers: Record<string, string | string[]> = {}
+    const summaryParts: string[] = []
+    for (const q of questions) {
+      const text = (custom[q.id] || '').trim()
+      const picks = selected[q.id] ?? []
+      if (q.multiSelect) {
+        const all = text ? [...picks, text] : picks
+        answers[q.id] = all
+        if (all.length) summaryParts.push(all.join(', '))
+      } else {
+        const val = text || picks[0] || ''
+        answers[q.id] = val
+        if (val) summaryParts.push(val)
+      }
+    }
+    setBusy(true)
+    onRespond?.(replyId, item.requestId, { answers, label: summaryParts.join(' · ') || 'Submitted' })
+  }
+
+  return (
+    <div className="trace-request-card question nodrag" role="group" aria-label={item.title}>
+      {questions.map((q) => (
+        <div key={q.id} className="trace-q-block">
+          {q.header && <div className="trace-q-head">{q.header}</div>}
+          <div className="trace-q-text">{q.question}</div>
+          {q.options && q.options.length > 0 && (
+            <div className="trace-q-opts">
+              {q.options.map((opt) => {
+                const picked = (selected[q.id] ?? []).includes(opt.label)
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    className={`trace-q-opt${picked ? ' on' : ''}`}
+                    onClick={() => toggle(q.id, opt.label, Boolean(q.multiSelect))}
+                  >
+                    <span className="trace-q-dot">{picked ? <Check size={11} /> : <Circle size={11} />}</span>
+                    <span className="trace-q-opt-body">
+                      <strong>{opt.label}</strong>
+                      {opt.description && <small>{opt.description}</small>}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+          {q.allowCustomAnswer !== false && (
+            <input
+              type="text"
+              className="trace-q-input"
+              placeholder="Or type your own answer…"
+              value={custom[q.id] || ''}
+              onChange={(e) => setCustom((prev) => ({ ...prev, [q.id]: e.target.value }))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  submit()
+                }
+              }}
+            />
+          )}
+        </div>
+      ))}
+      <div className="trace-request-actions">
+        <button type="button" className="trace-req-btn primary" disabled={busy} onClick={submit}>
+          Submit answer
+        </button>
+        <button
+          type="button"
+          className="trace-req-btn subtle"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true)
+            onRespond?.(replyId, item.requestId, { decision: 'cancel', label: 'Dismissed' })
+          }}
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/** Compact expandable "Tasks X/Y" plan bar pinned at the top of a thread or turn. */
+export function TasksPlanBar({ tasks }: { tasks: PlanTask[] }) {
+  const [expanded, setExpanded] = useState(false)
+  if (!tasks.length) return null
+  const done = tasks.filter((t) => t.status === 'completed').length
+  const total = tasks.length
+  const allDone = done === total
+  const current = tasks.find((t) => t.status === 'running') ?? tasks.find((t) => t.status === 'pending')
+  return (
+    <div className="tasks-bar nodrag" aria-label={`Tasks ${done}/${total}`}>
+      <button type="button" className="tasks-bar-head" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+        <span className="tasks-bar-title">Tasks</span>
+        <span className="tasks-bar-cur">{allDone ? 'All done' : current?.text || ''}</span>
+        <span className={`tasks-bar-count${allDone ? ' done' : ''}`}>
+          {done}/{total}
+        </span>
+        <span className="trace-chevron">{expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>
+      </button>
+      {expanded && (
+        <ul className="tasks-bar-list">
+          {tasks.map((t) => (
+            <li key={t.id} className={`task-step ${t.status}`}>
+              <span className="task-step-icon">
+                {t.status === 'completed' ? (
+                  <Check size={12} />
+                ) : t.status === 'running' ? (
+                  <CircleDot size={12} />
+                ) : (
+                  <Circle size={12} />
+                )}
+              </span>
+              <span>{t.text}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Renders the structured work log of an agent Message:
+ * - While running: shows live "Working for Xs" header + live items + inline pending requests
+ * - When settled: folds intermediate work (reasoning/tools/fileChanges/notices) under "Worked for Xs"
+ *   (or "Stopped after Xs"), while keeping pending requests always visible.
+ */
+export function MessageTrace({
+  message,
+  boardId,
+  codebasePath,
+  onCancel,
+  onRespondRequest,
+}: {
+  message: Message
+  boardId: string
+  codebasePath?: string
+  onCancel?(): void
+  onRespondRequest?: RequestResponseHandler
+}) {
+  const running = message.status === 'running'
+  const items = message.items ?? []
+  const workItems = useMemo(
+    () => items.filter((it) => it.kind !== 'text' && it.kind !== 'plan' && !(it.kind === 'request' && it.status === 'pending')),
+    [items],
+  )
+  const pendingRequests = useMemo(
+    () => items.filter((it): it is Extract<TraceItem, { kind: 'request' }> => it.kind === 'request' && it.status === 'pending'),
+    [items],
+  )
+  const latestPlan = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i]
+      if (it.kind === 'plan' && it.tasks.length) return it
+    }
+    return undefined
+  }, [items])
+
+  const [expanded, setExpanded] = useState(false)
+  const compacting = running && workItems.some((it) => it.kind === 'notice' && it.noticeKind === 'compaction' && it.status === 'running')
+  const durationMs =
+    message.startedAt && message.finishedAt && message.finishedAt >= message.startedAt
+      ? message.finishedAt - message.startedAt
+      : undefined
+
+  const renderItem = (it: TraceItem) => {
+    if (it.kind === 'reasoning') return <ReasoningRow key={it.id} item={it} boardId={boardId} codebasePath={codebasePath} />
+    if (it.kind === 'tool') return <ToolRow key={it.id} item={it} />
+    if (it.kind === 'fileChange') return <FileChangeRow key={it.id} item={it} />
+    if (it.kind === 'notice') return <NoticeRow key={it.id} item={it} />
+    if (it.kind === 'request') {
+      return it.requestKind === 'question' ? (
+        <QuestionRequestCard key={it.id} item={it} replyId={message.id} onRespond={onRespondRequest} />
+      ) : (
+        <ApprovalRequestCard key={it.id} item={it} replyId={message.id} onRespond={onRespondRequest} />
+      )
+    }
+    return null
+  }
+
+  const showFold = !running && (workItems.length > 0 || durationMs !== undefined)
+  const foldLabel =
+    message.status === 'cancelled'
+      ? durationMs !== undefined
+        ? `Stopped after ${formatDurationMs(durationMs)}`
+        : 'Stopped'
+      : durationMs !== undefined
+        ? `Worked for ${formatDurationMs(durationMs)}`
+        : `Worked (${workItems.length} step${workItems.length === 1 ? '' : 's'})`
+
+  const showItems = running || expanded
+
+  return (
+    <div className="msg-trace">
+      {running && (
+        <div className="trace-turn-header running">
+          <span className="trace-turn-left">
+            {compacting ? <Minimize2 size={13} className="spin-slow" /> : <Loader2 size={13} className="spin" />}
+            <span>
+              {compacting ? 'Compacting for ' : 'Working for '}
+              {message.startedAt ? <LiveElapsed startedAt={message.startedAt} /> : '…'}
+            </span>
+          </span>
+          {onCancel && (
+            <button type="button" className="linkish" onClick={onCancel}>
+              Stop
+            </button>
+          )}
+        </div>
+      )}
+
+      {showFold && (
+        <button
+          type="button"
+          className="trace-turn-header settled"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <span className="trace-turn-left">
+            {workItems.length > 0 && (expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
+            <span>{foldLabel}</span>
+            {workItems.length > 0 && !expanded && (
+              <span className="trace-step-count">
+                · {workItems.length} step{workItems.length === 1 ? '' : 's'}
+              </span>
+            )}
+          </span>
+          {message.usage?.outputTokens ? (
+            <span className="trace-usage-pill" title="Tokens (input / output)">
+              {Math.round((message.usage.inputTokens || 0) / 1000)}k in · {message.usage.outputTokens} out
+            </span>
+          ) : null}
+        </button>
+      )}
+
+      {latestPlan && <TasksPlanBar tasks={latestPlan.tasks} />}
+
+      {showItems && workItems.length > 0 && <div className="trace-work-list">{workItems.map(renderItem)}</div>}
+
+      {pendingRequests.map(renderItem)}
+    </div>
+  )
+}

@@ -10,6 +10,12 @@ export type FrameActions = {
   send(threadId: string, text: string, quote?: string, refs?: MessageRef[]): void
   retry(threadId: string, replyId: string): void
   cancel(threadId: string, replyId: string): void
+  respondRequest?(
+    threadId: string,
+    replyId: string,
+    requestId: string,
+    response: { decision?: string; answers?: Record<string, string | string[]>; feedback?: string; label?: string },
+  ): void
   /** Creates a fork attached in parent's subcard panel and returns its id. */
   fork(threadId: string, messageId: string, quote: string): string | undefined
   /** Reply blocks/text dragged onto empty canvas: creates a standalone Doc/HTML/Chart card (not a fork). */

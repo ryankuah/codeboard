@@ -59,12 +59,23 @@ export class AppStore {
   private scheduleSave(id: string) {
     if (!boardStore.available()) return
     this.dirty.add(id)
-    window.clearTimeout(this.timers.get(id))
-    this.timers.set(id, window.setTimeout(() => void this.saveNow(id), 300))
+    // Throttle saves to at most once every 500ms while streaming so continuous deltas never starve or flood disk I/O.
+    if (this.timers.has(id)) return
+    this.timers.set(
+      id,
+      window.setTimeout(() => {
+        this.timers.delete(id)
+        void this.saveNow(id)
+      }, 500),
+    )
   }
 
   private saveNow(id: string): Promise<unknown> {
-    window.clearTimeout(this.timers.get(id))
+    const existingTimer = this.timers.get(id)
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer)
+      this.timers.delete(id)
+    }
     if (!this.dirty.has(id)) return this.chains.get(id) ?? Promise.resolve()
     this.dirty.delete(id)
     const next = (this.chains.get(id) ?? Promise.resolve())
