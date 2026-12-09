@@ -9,7 +9,8 @@ import 'cropperjs/dist/cropper.css'
 import { FlipHorizontal2, FlipVertical2, RotateCcw, RotateCw, Undo2 } from 'lucide-react'
 import { baseName, dirName, extOf, titleFromPath } from '../core/files'
 import { cardFiles } from './bridge'
-import { blobToBase64, readImageBlob } from './image-flatten'
+import { blobToBase64 } from './file-doc'
+import { readImageBlob } from './image-flatten'
 
 /** Formats written back as they are; anything else (GIF, BMP, AVIF) is saved as a new PNG. */
 const WRITABLE: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' }

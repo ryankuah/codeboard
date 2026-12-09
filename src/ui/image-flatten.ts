@@ -6,6 +6,7 @@ import { flattenShapes, arrowHeadSize, annotationsOf } from '../core/images'
 import type { Card } from '../core/model'
 import { boardStore, cardFiles } from './bridge'
 import { paintShapes } from './drawing-export'
+import { base64ToBytes, blobToBase64 } from './file-doc'
 
 const MIME: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', avif: 'image/avif',
@@ -25,28 +26,18 @@ export async function imageFileOf(card: Card, projectId: string, codebasePath: s
 }
 
 /** Absolute path of the board's assets folder (.codeboard/assets/ for projects with a folder). */
-export async function assetsDirOf(projectId: string): Promise<string> {
+async function assetsDirOf(projectId: string): Promise<string> {
   return dirName(await boardStore.assetAbsPath(projectId, 'placeholder.png'))
 }
 
 export async function readImageBlob(absPath: string): Promise<Blob> {
   const r = await cardFiles.read(absPath, true)
   if (!r.exists || !r.base64) throw new Error(`Image not found: ${absPath}`)
-  const bin = atob(r.base64)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return new Blob([bytes], { type: MIME[extOf(absPath)] ?? 'application/octet-stream' })
-}
-
-export async function blobToBase64(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await blob.arrayBuffer())
-  let bin = ''
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-  return btoa(bin)
+  return new Blob([base64ToBytes(r.base64)], { type: MIME[extOf(absPath)] ?? 'application/octet-stream' })
 }
 
 /** The picture with the card's marks painted on, as PNG bytes (base64), at the picture's natural size. */
-export async function flattenToPng(picture: Blob, card: Card): Promise<string> {
+async function flattenToPng(picture: Blob, card: Card): Promise<string> {
   const bmp = await createImageBitmap(picture)
   try {
     const canvas = document.createElement('canvas')

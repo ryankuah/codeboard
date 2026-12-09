@@ -71,10 +71,6 @@ export function shapeBounds(s: DrawingShape): Bounds {
   }
 }
 
-export function rectsIntersect(a: Bounds, b: Bounds): boolean {
-  return a.x <= b.x + b.w && a.x + a.w >= b.x && a.y <= b.y + b.h && a.y + a.h >= b.y
-}
-
 export function pointInShape(px: number, py: number, s: DrawingShape, pad = 10): boolean {
   const b = shapeBounds(s)
   return px >= b.x - pad && px <= b.x + b.w + pad && py >= b.y - pad && py <= b.y + b.h + pad
@@ -154,11 +150,9 @@ export function paintShapes(ctx: CanvasRenderingContext2D, shapes: DrawingShape[
     ctx.strokeStyle = s.color
     ctx.fillStyle = s.color
     ctx.lineWidth = s.strokeWidth
+    // Freehand lines and arrow heads use the same paths as the SVG on the board and on image cards, so they match.
     if (s.kind === 'freehand' && s.points?.length) {
-      ctx.beginPath()
-      ctx.moveTo(s.points[0].x, s.points[0].y)
-      for (let i = 1; i < s.points.length; i++) ctx.lineTo(s.points[i].x, s.points[i].y)
-      ctx.stroke()
+      ctx.stroke(new Path2D(smoothPath(s.points)))
     } else if (s.kind === 'rect') {
       const b = shapeBounds(s)
       ctx.strokeRect(b.x, b.y, b.w, b.h)
@@ -174,13 +168,7 @@ export function paintShapes(ctx: CanvasRenderingContext2D, shapes: DrawingShape[
       ctx.moveTo(p0.x, p0.y)
       ctx.lineTo(p1.x, p1.y)
       ctx.stroke()
-      const angle = Math.atan2(p1.y - p0.y, p1.x - p0.x)
-      const sz = headSize(s)
-      ctx.beginPath()
-      ctx.moveTo(p1.x - sz * Math.cos(angle - Math.PI / 6), p1.y - sz * Math.sin(angle - Math.PI / 6))
-      ctx.lineTo(p1.x, p1.y)
-      ctx.lineTo(p1.x - sz * Math.cos(angle + Math.PI / 6), p1.y - sz * Math.sin(angle + Math.PI / 6))
-      ctx.stroke()
+      ctx.stroke(new Path2D(arrowHead(p0, p1, headSize(s))))
     } else if (s.kind === 'text' && s.text) {
       labels.push(s.text)
       const box = textBox(s)

@@ -27,8 +27,9 @@ import {
 } from 'lucide-react'
 import { markdownToHtml } from '../core/html'
 import type { Message, PlanTask, ToolCategory, TraceItem } from '../core/model'
-import { openExternalUrl } from './bridge'
 import { RichBody } from './rich'
+
+const EMPTY_ITEMS: TraceItem[] = []
 
 export type RequestResponseHandler = (
   replyId: string,
@@ -36,7 +37,7 @@ export type RequestResponseHandler = (
   response: { decision?: string; answers?: Record<string, string | string[]>; feedback?: string; label?: string },
 ) => void
 
-export function formatDurationMs(ms: number): string {
+function formatDurationMs(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000))
   if (sec < 60) return `${sec}s`
   const m = Math.floor(sec / 60)
@@ -89,14 +90,7 @@ function ReasoningRow({ item, boardId, codebasePath }: { item: Extract<TraceItem
       </button>
       {open && (
         <div className="trace-details trace-reasoning-body nodrag nowheel">
-          <RichBody
-            boardId={boardId}
-            codebasePath={codebasePath}
-            html={html}
-            exists={() => false}
-            titleOf={() => undefined}
-            onOpenExternal={(u) => void openExternalUrl(u)}
-          />
+          <RichBody boardId={boardId} codebasePath={codebasePath} html={html} />
         </div>
       )}
     </div>
@@ -106,7 +100,8 @@ function ReasoningRow({ item, boardId, codebasePath }: { item: Extract<TraceItem
 function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
   const [open, setOpen] = useState(false)
   const expandable = Boolean(item.input || item.output || item.exitCode !== undefined)
-  const isError = item.status === 'failed' || item.status === 'declined' || (typeof item.exitCode === 'number' && item.exitCode !== 0)
+  const showExitBadge = typeof item.exitCode === 'number' && item.exitCode !== 0
+  const isError = item.status === 'failed' || item.status === 'declined' || showExitBadge
   const isBusy = item.status === 'running' || item.status === 'pending'
   const summary = item.title || item.input?.split('\n')[0] || item.name
   return (
@@ -120,8 +115,8 @@ function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
       >
         <span className="trace-icon">{isBusy ? <Loader2 size={13} className="spin" /> : categoryIcon(item.category)}</span>
         <span className="trace-label">{summary}</span>
-        {typeof item.exitCode === 'number' && item.exitCode !== 0 && <span className="trace-exit-badge">exit {item.exitCode}</span>}
-        {isError && item.exitCode === undefined && <XCircle size={12} className="trace-err-icon" />}
+        {showExitBadge && <span className="trace-exit-badge">exit {item.exitCode}</span>}
+        {isError && !showExitBadge && <XCircle size={12} className="trace-err-icon" />}
         {expandable && <span className="trace-chevron">{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>}
       </button>
       {open && expandable && (
@@ -320,6 +315,7 @@ function QuestionRequestCard({
   }
 
   const submit = () => {
+    if (busy) return
     const answers: Record<string, string | string[]> = {}
     const summaryParts: string[] = []
     for (const q of questions) {
@@ -374,7 +370,7 @@ function QuestionRequestCard({
               value={custom[q.id] || ''}
               onChange={(e) => setCustom((prev) => ({ ...prev, [q.id]: e.target.value }))}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !busy) {
                   e.preventDefault()
                   submit()
                 }
@@ -404,7 +400,7 @@ function QuestionRequestCard({
 }
 
 /** Compact expandable "Tasks X/Y" plan bar pinned at the top of a thread or turn. */
-export function TasksPlanBar({ tasks }: { tasks: PlanTask[] }) {
+function TasksPlanBar({ tasks }: { tasks: PlanTask[] }) {
   const [expanded, setExpanded] = useState(false)
   if (!tasks.length) return null
   const done = tasks.filter((t) => t.status === 'completed').length
@@ -463,7 +459,7 @@ export function MessageTrace({
   onRespondRequest?: RequestResponseHandler
 }) {
   const running = message.status === 'running'
-  const items = message.items ?? []
+  const items = message.items ?? EMPTY_ITEMS
   const workItems = useMemo(
     () => items.filter((it) => it.kind !== 'text' && it.kind !== 'plan' && !(it.kind === 'request' && it.status === 'pending')),
     [items],
@@ -510,9 +506,10 @@ export function MessageTrace({
         : 'Stopped'
       : durationMs !== undefined
         ? `Worked for ${formatDurationMs(durationMs)}`
-        : `Worked (${workItems.length} step${workItems.length === 1 ? '' : 's'})`
+        : 'Worked'
 
   const showItems = running || expanded
+  if (!running && !showFold && !latestPlan && !pendingRequests.length) return null
 
   return (
     <div className="msg-trace">
@@ -537,8 +534,9 @@ export function MessageTrace({
         <button
           type="button"
           className="trace-turn-header settled"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
+          disabled={!workItems.length}
+          aria-expanded={workItems.length > 0 ? expanded : undefined}
+          onClick={() => workItems.length > 0 && setExpanded((v) => !v)}
         >
           <span className="trace-turn-left">
             {workItems.length > 0 && (expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}

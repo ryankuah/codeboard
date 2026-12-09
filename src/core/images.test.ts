@@ -56,8 +56,9 @@ test('markdown images: found in order, a lone image is recognised, and sources a
 test('relative links from a doc to an image resolve back to the image, spaces included', () => {
   assert.equal(relativeLink(FILES_DIR, `${ASSETS_DIR}/shot.png`), '../assets/shot.png')
   assert.equal(relativeLink(FILES_DIR, 'screens/login page.png'), '../../screens/login%20page.png')
+  assert.equal(relativeLink(FILES_DIR, `${ASSETS_DIR}/shot (1).png`), '../assets/shot%20%281%29.png')
   assert.equal(relativeLink(FILES_DIR, `${FILES_DIR}/pic.png`), 'pic.png')
-  for (const target of [`${ASSETS_DIR}/shot.png`, 'screens/login page.png', `${FILES_DIR}/pic.png`]) {
+  for (const target of [`${ASSETS_DIR}/shot.png`, 'screens/login page.png', `${ASSETS_DIR}/shot (1).png`, `${FILES_DIR}/pic.png`]) {
     assert.equal(linkTarget(FILES_DIR, relativeLink(FILES_DIR, target)), target)
   }
   assert.equal(linkTarget(FILES_DIR, '../../../outside.png'), undefined, 'links that leave the project resolve to nothing')
@@ -73,6 +74,8 @@ test('relative links from a doc to an image resolve back to the image, spaces in
   assert.equal(docImageTarget('/repo', doc, 'https://example.com/a.png'), undefined)
   assert.equal(docImageTarget('/repo', doc, 'board-asset://p/a.png'), undefined)
   assert.equal(docImageTarget('/repo', doc, '../../../outside.png'), undefined)
+  assert.equal(docImageTarget('/repo', doc, ''), undefined)
+  assert.equal(docImageTarget('/repo', doc, '   '), undefined)
   assert.equal(cardKindForFile('/x/photo.JPG'), 'image')
   assert.equal(cardKindForFile('/x/icon.svg'), 'code', 'SVG still opens as code')
 })
@@ -106,7 +109,7 @@ test('chat drop: one image → an image card on the same file; text + images →
   assert.equal(mixed.kind, 'doc')
   const doc = cardOf(mixed.board, mixed.id)!
   assert.equal(mixed.board.cards.length, b.cards.length + 1, 'one card for the whole selection')
-  assert.equal(doc.title, 'Login screen The button overlaps the footer.')
+  assert.equal(doc.title, 'Login screen')
   const links = markdownImages(doc.body).map((i) => i.src)
   assert.deepEqual(links, ['../../screens/login.png', '../assets/outside.png'])
   assert.deepEqual(

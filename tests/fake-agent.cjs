@@ -82,7 +82,7 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
   const threads = new Map()
   const setups = []
   const forks = []
-  const pendingRequests = new Map() // requestId -> { resolve }
+  const pendingRequests = new Map() // requestId -> { resolve, threadId }
   let lastConnection = null
   const scripted = process.env.CODEBOARD_FAKE_SCRIPT ? require(process.env.CODEBOARD_FAKE_SCRIPT) : undefined
 
@@ -224,6 +224,47 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
         finishTurn(th, runId, custom.raw ?? custom.reply, provider, model)
         return
       }
+      // Scripted turns that play out step by step (demo recordings): trace items, streamed text, file edits, MCP calls.
+      if (typeof custom?.run === 'function') {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+        const api = {
+          ctx,
+          refs: parsed.refs,
+          message: userMsg,
+          sleep,
+          alive: () => th.activeRunId === runId,
+          emit: emitItem,
+          /** Stream text into an item (id) word by word, then mark it done. */
+          async stream(id, text, { wordsPerTick = 2, tickMs = 45, kind = 'text', title } = {}) {
+            const words = text.split(/(\s+)/)
+            let sent = ''
+            for (let i = 0; i < words.length && th.activeRunId === runId; i += wordsPerTick * 2) {
+              const chunk = words.slice(i, i + wordsPerTick * 2).join('')
+              sent += chunk
+              emitItem({ id, kind, ...(title ? { title } : {}), text: chunk, streaming: true }, 'append_text')
+              await sleep(tickMs)
+            }
+            emitItem({ id, kind, ...(title ? { title } : {}), text, streaming: false })
+            return sent
+          },
+          writeFile(rel, text) {
+            const abs = path.join(ctx.codebasePath, rel)
+            fs.mkdirSync(path.dirname(abs), { recursive: true })
+            fs.writeFileSync(abs, text)
+          },
+          readFile(rel) {
+            return fs.readFileSync(path.join(ctx.codebasePath, rel), 'utf8')
+          },
+          mcp: (name, args) => callMcpTool(ctx, name, args),
+        }
+        try {
+          const final = await custom.run(api)
+          finishTurn(th, runId, final ?? '', provider, model, custom.changedFiles || [])
+        } catch (err) {
+          finishTurn(th, runId, `Script error: ${err?.message || err}`, provider, model)
+        }
+        return
+      }
       if (/\bmcp\b/i.test(userMsg) && hasMcp) {
         try {
           const reply = await runMcpBrowserFlow(ctx, userMsg)
@@ -280,7 +321,7 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
           status: 'pending',
           at: Date.now(),
         })
-        const resp = await new Promise((resolve) => pendingRequests.set(reqId, { resolve }))
+        const resp = await new Promise((resolve) => pendingRequests.set(reqId, { resolve, threadId: th.id }))
         if (th.activeRunId !== runId) return
         if (resp?.decision === 'accept' || resp?.decision === 'acceptForSession') {
           emitItem({
@@ -331,7 +372,7 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
           status: 'pending',
           at: Date.now(),
         })
-        const resp = await new Promise((resolve) => pendingRequests.set(reqId, { resolve }))
+        const resp = await new Promise((resolve) => pendingRequests.set(reqId, { resolve, threadId: th.id }))
         if (th.activeRunId !== runId) return
         const chosen = resp?.answers?.q1 || 'Plain CSS'
         const reply = `Got it — proceeding with **${Array.isArray(chosen) ? chosen.join(', ') : chosen}**.`
@@ -507,6 +548,12 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
         const th = threads.get(args.thread)
         if (th) {
           clearTimeout(th.timer)
+          // A stopped run's open approval or question is answered as cancelled, like the real runtimes do.
+          for (const [reqId, req] of pendingRequests) {
+            if (req.threadId !== th.id) continue
+            pendingRequests.delete(reqId)
+            req.resolve({ decision: 'cancel', cancelled: true })
+          }
           const prevRun = th.activeRunId
           th.activeRunId = null
           th.status = 'interrupted'

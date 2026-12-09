@@ -35,19 +35,11 @@ import type { Rect } from '../core/images'
 import type { Board, CardKind, DrawingShape, MessageRef } from '../core/model'
 import { AddCardMenu } from './add-card-menu'
 import type { AddCardMenuState } from './add-card-menu'
-import {
-  cardKind,
-  cardNodeWidth,
-  cardOf,
-  NODE_THREAD_W,
-  rootCards,
-  rootOfCard,
-  threadCards,
-  deviceRefOf,
-} from '../core/model'
+import { cardNodeWidth, cardOf, rootCards, rootOfCard, threadCards } from '../core/model'
 import { DrawingNode } from './board-nodes'
 import type { CardRect, CodeboardNode } from './board-nodes'
 import { boardStore } from './bridge'
+import { cardRefOf } from './card-ref'
 import { CardStage } from './card-stage'
 import type { PickedUpState } from './card-stage'
 import { CODEBOARD_DRAG_MIME } from './chat'
@@ -106,6 +98,8 @@ function readFiles(files: File[]): Promise<{ dataUrl?: string; filePath?: string
           if (p) return resolve({ filePath: p, filename: file.name || 'pasted-media' })
           const reader = new FileReader()
           reader.onload = () => resolve({ dataUrl: String(reader.result || ''), filename: file.name || 'pasted.png' })
+          // An unreadable file resolves empty (the import skips it) rather than holding up the others.
+          reader.onerror = () => resolve({ filename: file.name || 'pasted.png' })
           reader.readAsDataURL(file)
         }),
     ),
@@ -120,7 +114,6 @@ export type CanvasProps = {
   agentControls: AgentControlProps
   /** A menu or dialog is open, so board shortcuts stay off. */
   keysBlocked: boolean
-  newThreadAt(x: number, y: number, avoidOverlap?: boolean): void
   unfocus(): void
   onConsumedInitialRefs(): void
   move(id: string, x: number, y: number): void
@@ -133,7 +126,6 @@ export type CanvasProps = {
   undoDrawing(): void
   importMediaData(files: { dataUrl?: string; filePath?: string; filename: string }[], at: { x: number; y: number }): Promise<void>
   addBrowserAt(at: { x: number; y: number }, url?: string): void
-  addTerminalAt(at: { x: number; y: number }): void
   /** Create a card of any registered kind at a board point (from the right-click add menu). */
   addCardAt(kind: CardKind, at: { x: number; y: number }): void
   /** Resolves once the card exists (images in the dropped reply are located first). */
@@ -152,9 +144,9 @@ function BoardFlow(props: CanvasProps) {
   const rf = useReactFlow<CodeboardNode, Edge>()
   const wrapRef = useRef<HTMLDivElement>(null)
 
-  const [viewport, setViewport] = useState<Viewport>(() => loadViewport(board.projectId))
-  const viewportRef = useRef<Viewport>(viewport)
-  viewportRef.current = viewport
+  // The viewport lives in React Flow and this ref, not in React state: panning and zooming never re-render the board.
+  const [initialViewport] = useState(() => loadViewport(board.projectId))
+  const viewportRef = useRef<Viewport>(initialViewport)
 
   const vpListenersRef = useRef<Set<(vp: Viewport) => void>>(new Set())
   const registerViewportSync = useCallback((fn: (vp: Viewport) => void) => {
@@ -170,10 +162,23 @@ function BoardFlow(props: CanvasProps) {
     viewportRef.current = vp
     for (const fn of vpListenersRef.current) fn(vp)
   }, [])
+  // A move ends (React Flow debounces wheel and programmatic moves too): remember where the board was left.
+  const projectId = board.projectId
+  const endViewport = useCallback(
+    (vp: Viewport) => {
+      syncViewport(vp)
+      try {
+        localStorage.setItem(vpKey(projectId), JSON.stringify(vp))
+      } catch {
+        /* ignore */
+      }
+    },
+    [syncViewport, projectId],
+  )
   useOnViewportChange({
     onStart: syncViewport,
     onChange: syncViewport,
-    onEnd: syncViewport,
+    onEnd: endViewport,
   })
 
   const [dragPositions, setDragPositions] = useState<Record<string, { x: number; y: number }>>({})
@@ -209,21 +214,11 @@ function BoardFlow(props: CanvasProps) {
   const pickedUpRef = useRef(pickedUp)
   pickedUpRef.current = pickedUp
   const savedViewport = useRef<Viewport | null>(null)
-  const focusNodeId = useRef<string | null>(null)
-  const pendingFocus = useRef<string | null>(null)
 
   const isDrawingTool = tool !== 'pan' && tool !== 'select'
   const soleSelected = selectedIds.size === 1 ? [...selectedIds][0] : null
   const soleSelectedRef = useRef(soleSelected)
   soleSelectedRef.current = soleSelected
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(vpKey(board.projectId), JSON.stringify(viewport))
-    } catch {
-      /* ignore */
-    }
-  }, [viewport, board.projectId])
 
   // Clear picked-up cards that were deleted or archived.
   useEffect(() => {
@@ -274,7 +269,6 @@ function BoardFlow(props: CanvasProps) {
         const py = e.clientY - r.top
         const next = { zoom, x: px - ((px - vp.x) * zoom) / vp.zoom, y: py - ((py - vp.y) * zoom) / vp.zoom }
         void rf.setViewport(next)
-        setViewport(next)
         return
       }
       if (inCardStage && !inNowheel && !t?.closest('.is-picked-up')) {
@@ -282,7 +276,6 @@ function BoardFlow(props: CanvasProps) {
         const vp = rf.getViewport()
         const next = { x: vp.x - e.deltaX, y: vp.y - e.deltaY, zoom: vp.zoom }
         void rf.setViewport(next)
-        setViewport(next)
       }
     }
     wrap.addEventListener('wheel', onWheel, { passive: false, capture: true })
@@ -291,14 +284,12 @@ function BoardFlow(props: CanvasProps) {
 
   // ─── Zoom & Focus ────────────────────────────────────────────────────────
 
-  const zoomSeq = useRef(0)
   const zoomToCard = useCallback(
-    (cardId: string, mode: 'fit' | 'gentle' | 'reveal') => {
+    (cardId: string, mode: 'fit' | 'gentle') => {
       const b = boardRef.current
       const c = cardOf(b, cardId)
       if (!c || c.archived || pickedUpRef.current[cardId]) return
       const root = c.parentId ? rootOfCard(b, c) : c
-      const seq = ++zoomSeq.current
       const wrap = wrapRef.current
       if (!wrap) return
       const m = cardMeasuredRef.current[root.id]
@@ -312,17 +303,6 @@ function BoardFlow(props: CanvasProps) {
       const sy = vp.y + bounds.y * vp.zoom
       const inView = sx >= 0 && sy >= 0 && sx + bounds.width * vp.zoom <= r.width && sy + Math.min(bounds.height, 420) * vp.zoom <= r.height
       if (mode === 'gentle' && inView && vp.zoom >= 0.7) return
-      if (mode === 'reveal') {
-        if (inView) return
-        const zoom = Math.max(MIN_ZOOM, Math.min(vp.zoom, (r.width - pad * 2) / bounds.width))
-        const top = Math.min(Math.max(sy, pad), r.height * 0.4)
-        const next = { zoom, x: Math.min(Math.max(sx, pad), r.width - pad - bounds.width * zoom) - bounds.x * zoom, y: top - bounds.y * zoom }
-        if (seq === zoomSeq.current) {
-          void rf.setViewport(next, { duration: 240 })
-          setViewport(next)
-        }
-        return
-      }
       const widthZoom = Math.min(1, (r.width - pad * 2) / bounds.width)
       let zoom = Math.min(widthZoom, (r.height - pad * 2) / bounds.height)
       let y = (r.height - bounds.height * zoom) / 2 - bounds.y * zoom
@@ -333,51 +313,84 @@ function BoardFlow(props: CanvasProps) {
       zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom))
       const x = (r.width - bounds.width * zoom) / 2 - bounds.x * zoom
       const next = { x, y, zoom }
-      if (seq === zoomSeq.current) {
-        void rf.setViewport(next, { duration: 240 })
-        setViewport(next)
-      }
+      void rf.setViewport(next, { duration: 240 })
     },
     [rf],
   )
 
-  // Focus requests from the sidebar, ref pills, or new-card actions.
+  // Board camera for scripted recordings (scripts/demo) and tests: frame cards or set the viewport, with animation.
   useEffect(() => {
-    if (!focus) {
-      focusNodeId.current = null
-      pendingFocus.current = null
-      return
+    type Opts = { padding?: number; duration?: number; maxZoom?: number; top?: number }
+    const cam = {
+      get: () => rf.getViewport(),
+      set: (vp: Viewport, duration = 0) => void rf.setViewport(vp, { duration }),
+      /** Frame the given cards (with their open panels); all cards when ids is empty. */
+      fit: (ids: string[] = [], opts: Opts = {}) => {
+        const wrap = wrapRef.current
+        if (!wrap) return
+        const r = wrap.getBoundingClientRect()
+        const sel = ids.length ? ids.map((id) => `.card-stage-item[data-stage-card="${id}"]`).join(',') : '.card-stage-item'
+        const els = [...document.querySelectorAll<HTMLElement>(sel)]
+        // Include each card's open panel chain, so a thread with its attached panel is framed whole.
+        for (const id of ids) {
+          let cur = cardOf(boardRef.current, id)
+          for (let guard = 0; cur?.activeChildId && guard < 16; guard++) {
+            const kid = document.querySelector<HTMLElement>(`.card-stage-item[data-stage-card="${cur.activeChildId}"]`)
+            if (kid && !kid.classList.contains('is-hidden-card')) els.push(kid)
+            cur = cardOf(boardRef.current, cur.activeChildId)
+          }
+        }
+        const vp = rf.getViewport()
+        let b: { x1: number; y1: number; x2: number; y2: number } | null = null
+        for (const el of els) {
+          if (el.classList.contains('is-hidden-card')) continue
+          const q = el.getBoundingClientRect()
+          if (!q.width || !q.height) continue
+          const box = { x1: (q.left - r.left - vp.x) / vp.zoom, y1: (q.top - r.top - vp.y) / vp.zoom, x2: (q.right - r.left - vp.x) / vp.zoom, y2: (q.bottom - r.top - vp.y) / vp.zoom }
+          b = b ? { x1: Math.min(b.x1, box.x1), y1: Math.min(b.y1, box.y1), x2: Math.max(b.x2, box.x2), y2: Math.max(b.y2, box.y2) } : box
+        }
+        if (!b) return
+        const pad = opts.padding ?? 48
+        const zoom = Math.max(MIN_ZOOM, Math.min(opts.maxZoom ?? 1, (r.width - pad * 2) / (b.x2 - b.x1), (r.height - pad * 2) / (b.y2 - b.y1)))
+        const x = r.width / 2 - ((b.x1 + b.x2) / 2) * zoom
+        const y = opts.top !== undefined ? opts.top - b.y1 * zoom : r.height / 2 - ((b.y1 + b.y2) / 2) * zoom
+        cam.set({ x, y, zoom }, opts.duration ?? 0)
+      },
     }
+    ;(window as unknown as { __codeboardCamera?: typeof cam }).__codeboardCamera = cam
+    return () => {
+      delete (window as unknown as { __codeboardCamera?: typeof cam }).__codeboardCamera
+    }
+  }, [rf])
+
+  // Focus requests from the sidebar, ref pills, or new-card actions. Runs once per request: App passes a fresh
+  // `actions` on every render, so it's read through propsRef (otherwise every board change re-zoomed onto the card
+  // and reset the selection).
+  useEffect(() => {
+    if (!focus) return
     const c = cardOf(boardRef.current, focus.id)
     if (!c) return
     // Open every panel down the chain to a nested card (root | … | parent | card).
     for (let cur = c, guard = 0; cur.parentId && guard < 64; guard++) {
       const parent = cardOf(boardRef.current, cur.parentId)
       if (!parent) break
-      if (parent.activeChildId !== cur.id) actions.selectChild(parent.id, cur.id)
+      if (parent.activeChildId !== cur.id) propsRef.current.actions.selectChild(parent.id, cur.id)
       cur = parent
     }
     const mode = focus.zoom ?? 'fit'
     if (mode === 'fit' && !savedViewport.current) savedViewport.current = rf.getViewport()
-    focusNodeId.current = c.id
-    pendingFocus.current = c.id
     setSelectedIds(new Set([c.id]))
     setAutoFocusId(c.id)
-    if (!pickedUpRef.current[c.id]) {
-      requestAnimationFrame(() => zoomToCard(c.id, mode))
-    }
-  }, [focus?.id, focus?.seq, focus?.zoom, rf, zoomToCard, actions])
-
-  useEffect(() => {
-    if (pendingFocus.current && selectedIds.has(pendingFocus.current)) pendingFocus.current = null
-  }, [selectedIds])
+    // Wait a frame for the panels just opened; leaving focus (Escape, a pane click) before then cancels the zoom.
+    const raf = requestAnimationFrame(() => zoomToCard(c.id, mode))
+    return () => cancelAnimationFrame(raf)
+  }, [focus?.id, focus?.seq, focus?.zoom, rf, zoomToCard]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const openNode = useCallback(
     (id: string) => {
       const c = cardOf(boardRef.current, id)
       if (!c) return
       if (!savedViewport.current) savedViewport.current = rf.getViewport()
-      focusNodeId.current = id
       setSelectedIds(new Set([id]))
       setAutoFocusId(id)
       zoomToCard(id, 'fit')
@@ -386,7 +399,6 @@ function BoardFlow(props: CanvasProps) {
   )
 
   const escape = useCallback(() => {
-    zoomSeq.current++
     setRefMenuOpen(false)
     if (tool !== 'select') {
       setTool('select')
@@ -396,11 +408,7 @@ function BoardFlow(props: CanvasProps) {
     setAutoFocusId(null)
     const back = savedViewport.current
     savedViewport.current = null
-    focusNodeId.current = null
-    if (back) {
-      void rf.setViewport(back, { duration: 240 })
-      setViewport(back)
-    }
+    if (back) void rf.setViewport(back, { duration: 240 })
     if (focusRef.current) propsRef.current.unfocus()
   }, [rf, tool])
 
@@ -458,7 +466,7 @@ function BoardFlow(props: CanvasProps) {
       }
       const flowPt = rf.screenToFlowPosition({ x: wrap.left + p.x, y: wrap.top + p.y })
       if (c.parentId) {
-        actions.promoteCard(id, { x: Math.round(flowPt.x), y: Math.round(flowPt.y) })
+        propsRef.current.actions.promoteCard(id, { x: Math.round(flowPt.x), y: Math.round(flowPt.y) })
       } else {
         propsRef.current.move(id, Math.round(flowPt.x), Math.round(flowPt.y))
       }
@@ -469,7 +477,7 @@ function BoardFlow(props: CanvasProps) {
       })
       setSelectedIds(new Set([id]))
     },
-    [rf, actions],
+    [rf],
   )
 
   const onReturnPickedCard = useCallback((id: string) => {
@@ -558,8 +566,8 @@ function BoardFlow(props: CanvasProps) {
       const added = incoming.filter((r) => !seen.has(`${r.kind}:${r.id}`))
       return added.length ? { ...old, [targetId]: [...prev, ...added] } : old
     })
-    props.onConsumedInitialRefs()
-  }, [focus?.id, focus?.initialRefs, props])
+    propsRef.current.onConsumedInitialRefs()
+  }, [focus?.id, focus?.initialRefs])
 
   const onAddComposerRef = useCallback((threadId: string, ref: MessageRef) => {
     setPendingRefsByCard((old) => {
@@ -591,15 +599,17 @@ function BoardFlow(props: CanvasProps) {
     [rf],
   )
 
-  const boardActions = useMemo<FrameActions>(
-    () => ({
-      ...actions,
-      dropChatBlock,
-      addComposerRef: onAddComposerRef,
-      pickupCard: (id) => onPickupCard(id),
-    }),
-    [actions, dropChatBlock, onAddComposerRef, onPickupCard],
-  )
+  // App builds new actions and handlers on every render. Cards get stable ones that call the latest, so CardShell's
+  // memo holds when App re-renders.
+  const boardActions = useMemo<FrameActions>(() => {
+    const latest = () => propsRef.current.actions as unknown as Record<string, (...args: unknown[]) => unknown>
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(propsRef.current.actions)) out[key] = (...args: unknown[]) => latest()[key](...args)
+    return { ...(out as FrameActions), dropChatBlock }
+  }, [dropChatBlock])
+  const moveCard = useCallback((id: string, x: number, y: number) => propsRef.current.move(id, x, y), [])
+  const resizeCard = useCallback((id: string, rect: CardRect) => propsRef.current.resizeCard(id, rect), [])
+  const cardMenu = useCallback((id: string, x: number, y: number) => propsRef.current.frameMenu(id, x, y), [])
 
   // ─── Drawing Nodes in React Flow ─────────────────────────────────────────
 
@@ -975,9 +985,7 @@ function BoardFlow(props: CanvasProps) {
     for (const id of selectedIds) {
       const c = cardOf(board, id)
       if (c && !c.archived) {
-        const ck = cardKind(c)
-        const device = ck === 'device' ? deviceRefOf(c) : undefined
-        refs.push({ kind: 'card', id: c.id, title: c.title, cardKind: ck, artifactKind: ck, asset: c.asset, ...(device ? { device } : {}) })
+        refs.push(cardRefOf(c))
         const root = rootOfCard(board, c)
         anchor = { x: root.x + cardNodeWidth(root) + GAP_X, y: root.y }
       }
@@ -1046,7 +1054,7 @@ function BoardFlow(props: CanvasProps) {
         nodes={drawingNodes}
         edges={EMPTY_EDGES}
         nodeTypes={nodeTypes}
-        defaultViewport={viewport}
+        defaultViewport={initialViewport}
         minZoom={MIN_ZOOM}
         maxZoom={MAX_ZOOM}
         panOnScroll
@@ -1071,16 +1079,12 @@ function BoardFlow(props: CanvasProps) {
         onSelectionDragStart={() => setIsDraggingCanvas(true)}
         onSelectionDragStop={(_e, dragged) => finishDrawingDrag(dragged)}
         onMoveStart={() => setIsDraggingCanvas(true)}
-        onMoveEnd={(_e, vp) => {
-          setIsDraggingCanvas(false)
-          setViewport(vp)
-        }}
+        onMoveEnd={() => setIsDraggingCanvas(false)}
         onPaneClick={() => {
           setRefMenuOpen(false)
           setSelectedIds(new Set())
           setAutoFocusId(null)
           if (focusRef.current) {
-            focusNodeId.current = null
             savedViewport.current = null
             props.unfocus()
           }
@@ -1124,9 +1128,9 @@ function BoardFlow(props: CanvasProps) {
         onSelectCard={onSelectCard}
         onOpenCard={openNode}
         onToggleCode={toggleCode}
-        onMoveCard={props.move}
-        onResizeCard={props.resizeCard}
-        onCardContextMenu={props.frameMenu}
+        onMoveCard={moveCard}
+        onResizeCard={resizeCard}
+        onCardContextMenu={cardMenu}
         onPickupCard={onPickupCard}
         onPlacePickedCard={onPlacePickedCard}
         onReturnPickedCard={onReturnPickedCard}

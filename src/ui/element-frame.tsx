@@ -2,7 +2,7 @@
 // The window.codeboard SDK is defined once, in electron/assets.cjs, and injected when the board-asset protocol
 // serves the element; this side answers its postMessage calls. Widgets are always allowed: exec, fs and fetch run
 // without prompts.
-import React, { useEffect, useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import type { Card, CardStatusBadge } from '../core/model'
 import { boardStore } from './bridge'
 
@@ -125,14 +125,16 @@ export function ElementFrame({
     return <div className={`el-iframe el-unavailable ${className}`.trim()}>HTML widgets run in the Codeboard desktop app.</div>
   }
 
+  // Only a reload (the file changed, or Save & run) reruns the widget: moving, resizing or renaming the card bumps
+  // its updatedAt and must not wipe what the widget is showing.
   return (
     <iframe
       ref={frameRef}
-      key={`${artifact.id}-${reloadToken}-${artifact.updatedAt}`}
+      key={`${artifact.id}-${reloadToken}`}
       className={`el-iframe${interactive ? '' : ' passive'} ${className}`.trim()}
       title={artifact.title}
       sandbox="allow-scripts allow-forms allow-downloads"
-      src={`board-asset://${encodeURIComponent(projectId)}/elements/${encodeURIComponent(artifact.id)}/index.html?v=${artifact.updatedAt}-${reloadToken}`}
+      src={`board-asset://${encodeURIComponent(projectId)}/elements/${encodeURIComponent(artifact.id)}/index.html?v=${reloadToken}`}
     />
   )
 }

@@ -9,19 +9,20 @@ import {
   convertForkToDoc,
   createCardFromChatDrop,
   createThreadSubcard,
-  finishReply,
   finishReplyDetailed,
   forkThread,
   makeMainCard,
   moveCard,
   moveDrawings,
   promoteCard,
+  recordReplyFileChange,
   removeCard,
   removeDrawings,
   renameCard,
   resizeCard,
   resolveReplyRequest,
   restoreCard,
+  retryReply,
   selectCardChild,
   sendMessage,
   settled,
@@ -44,7 +45,6 @@ import {
   deviceRefOf,
   emptyBoard,
   forksOfThread,
-  htmlCards,
   NODE_BROWSER_MOBILE_W,
   NODE_BROWSER_W,
   NODE_DEVTOOLS_W,
@@ -57,13 +57,13 @@ import {
   terminalPropsOf,
   threadPropsOf,
 } from './model.ts'
-import { markdownBlocks } from './html.ts'
+import { htmlToPlainText, markdownBlocks, markdownToHtml, parseVideoUrl, toDocHtml } from './html.ts'
 import { parseReply, titleFrom } from './parse.ts'
 import { formatUserTurnMessage } from './prompts.ts'
 
 function chat(b: Board, threadId: string, ask: string, reply: string): Board {
   const r = sendMessage(b, threadId, ask)
-  return finishReply(r.board, threadId, r.replyId, reply)
+  return finishReplyDetailed(r.board, threadId, r.replyId, reply).board
 }
 
 test('thread is a card type: messages append and title comes from the first message', () => {
@@ -240,7 +240,7 @@ test('migrating v4 boards into unified v5 cards preserves docs, HTML elements, t
   assert.equal(b.version, 5)
   assert.equal(cardOf(b, 'a1')!.format, 'html')
   assert.equal(cardOf(b, 'a1')!.body, '<h2>Goals</h2>\n<ul><li><p><strong>Aim</strong> better</p></li></ul>')
-  assert.equal(htmlCards(b).length, 1)
+  assert.equal(b.cards.filter((c) => c.kind === 'html' && !c.archived).length, 1)
   assert.equal(threadPropsOf(cardOf(b, 't1')!).messages[0].status, 'failed')
   assert.equal(cardOf(b, 't2')!.parentId, 't1')
   assert.equal(cardOf(b, 't3')!.parentId, 'a1')
@@ -346,15 +346,6 @@ test('browser & terminal card specs, parseReply, drawings, and custom card regis
     idPrefix: 'cn',
     defaultWidth: 420,
     deleteLabel: 'Delete custom note…',
-    async resolveAttachedContext(_h, _p, c) {
-      return { kind: 'custom-note', title: c.title, body: c.body }
-    },
-    async resolveRefContext(_h, _p, c) {
-      return { kind: 'card', cardKind: 'custom-note', title: c.title, content: c.body }
-    },
-    formatAttachedPrompt(a) {
-      return [`Note ${a.title}: ${a.body}`]
-    },
   })
   const added = addCard(emptyBoard('p'), { kind: 'custom-note', title: 'Hi', body: 'World', x: 0, y: 0 })
   assert.equal(cardNodeWidth(cardOf(added.board, added.id)!), 420)
@@ -527,4 +518,73 @@ test('make main swaps a subcard with its parent; forks and agent cards attach to
 
   // Locked or top-level cards can't be made main.
   assert.equal(makeMainCard(b2, app.id), b2)
+})
+
+test('a section dragged out of a reply is named after its heading', () => {
+  const b: Board = emptyBoard('p')
+  const r = createCardFromChatDrop(b, '## Recommendation\n\nLead the landing page with a 30-second demo.', { x: 0, y: 0 })
+  assert.equal(cardOf(r.board, r.id)!.title, 'Recommendation')
+  const plain = createCardFromChatDrop(b, 'Lead the landing page with a 30-second demo of an agent shipping a change.', { x: 0, y: 0 })
+  assert.equal(cardOf(plain.board, plain.id)!.title, 'Lead the landing page with a 30-second demo o…')
+})
+
+test('edge cases: archived parent links, locked subcard descendants, HTML drops with images, HTML entities, and parseReply', () => {
+  // Archiving a card with a locked subcard that itself has a child moves the child up; reloading keeps archived parent links.
+  let b: Board = emptyBoard('p')
+  const br = addCard(b, { kind: 'browser', title: 'App', props: { url: 'localhost:3000' }, x: 100, y: 100 }); b = br.board
+  const dt = addCard(b, { kind: 'devtools', title: 'DevTools', parentId: br.id, lockedToParent: true, x: 0, y: 0 }); b = dt.board
+  const note = addCard(b, { kind: 'doc', title: 'Note', parentId: dt.id, x: 0, y: 0 }); b = note.board
+  const sib = addCard(b, { kind: 'doc', title: 'Sib', parentId: br.id, x: 0, y: 0 }); b = sib.board
+  // Make main refuses to swap a child with a locked parent.
+  assert.equal(makeMainCard(b, note.id), b)
+
+  const arch = archiveCards(b, [br.id], 50)
+  assert.equal(cardOf(arch, dt.id)!.archived, true)
+  assert.equal(cardOf(arch, note.id)!.parentId, undefined, 'child under locked subcard moves out cleanly')
+  assert.equal(cardOf(arch, sib.id)!.parentId, undefined)
+  assert.notEqual(cardOf(arch, note.id)!.y, cardOf(arch, sib.id)!.y, 'multiple promoted children stagger vertically')
+  const reloaded = normalizeBoard(JSON.parse(JSON.stringify(arch)), 'p')
+  assert.equal(cardOf(reloaded, dt.id)!.parentId, br.id, 'archived child keeps its archived parent link across reload')
+
+  // Fenced HTML with an <img> stays an html card (not rewritten into a doc), and CRLF fences work.
+  const imgs = new Map([['shot.png', { file: '.codeboard/assets/shot.png' }]])
+  const htmlDrop = createCardFromChatDrop(emptyBoard('p'), '```html\r\n<img src="shot.png">\r\n```', { x: 0, y: 0 }, 1, imgs)
+  assert.equal(htmlDrop.kind, 'html')
+  assert.equal(htmlDrop.html, '<img src="shot.png">')
+
+  // Retrying a reply clears stale changedFiles from the aborted attempt.
+  let tb = emptyBoard('p')
+  const th = addThread(tb, { x: 0, y: 0 }); tb = th.board
+  const sent = sendMessage(tb, th.id, 'Edit'); tb = sent.board
+  tb = recordReplyFileChange(tb, th.id, sent.replyId, 'src/a.ts')
+  tb = retryReply(tb, th.id, sent.replyId, 99)
+  assert.equal(threadPropsOf(cardOf(tb, th.id)!).messages[1].changedFiles, undefined)
+
+  // Browser URL query/hash shorthands and terminal blank-prop cleanup.
+  assert.equal(normalizeBrowserUrl('localhost:3000?a=1'), 'http://localhost:3000?a=1')
+  assert.equal(normalizeBrowserUrl(':5173#top'), 'http://localhost:5173#top')
+  const normTerm = normalizeBoard({
+    version: 5,
+    projectId: 'p',
+    updatedAt: 1,
+    cards: [{ id: 'term-1', kind: 'terminal', title: 'T', body: '', props: { cwd: '   ', command: '' }, x: 0, y: 0, createdAt: 1, updatedAt: 1 }],
+    drawings: [],
+  }, 'p')
+  assert.deepEqual(cardOf(normTerm, 'term-1')!.props, {})
+
+  // HTML entity decoding is single-pass and never throws on out-of-range code points.
+  assert.equal(htmlToPlainText('<p>&#99999999; &#x110000; &#38;lt;</p>'), '&#99999999; &#x110000; &lt;')
+  assert.equal(markdownToHtml('Code `&#99999999;`'), '<p>Code <code>&amp;#99999999;</code></p>')
+  assert.equal(toDocHtml('# Q&A\n\nBody', 'Q&A'), '<p>Body</p>')
+  assert.equal(toDocHtml('# **Plan**\n\nBody', 'Plan'), '<p>Body</p>')
+  assert.deepEqual(parseVideoUrl('https://cdn.example.com/clip.mp4?token=1'), {
+    kind: 'video',
+    src: 'https://cdn.example.com/clip.mp4?token=1',
+    title: 'clip.mp4',
+  })
+
+  // parseReply unwraps uppercase Markdown fences and falls back when a quoted title is empty.
+  const parsed = parseReply('<<<ARTIFACT: "" >>>\n```Markdown\nBody\n```\n<<<END_ARTIFACT>>>')
+  assert.equal(parsed.artifact?.title, 'Untitled')
+  assert.equal(parsed.artifact?.body, 'Body')
 })

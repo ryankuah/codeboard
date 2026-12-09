@@ -23,29 +23,41 @@ function DevToolsCardBody({ card, active, isCanvasDragging }: CardBodyProps) {
     if (!wv) return
     const browserId = card.parentId
     let cancelled = false
+    let attaching = false
 
     const tryAttach = () => {
-      if (cancelled || attachedRef.current) return
+      if (cancelled || attachedRef.current || attaching) return
       let wcId: number
       try {
         wcId = wv.getWebContentsId()
       } catch {
         return
       }
-      attachedRef.current = true
+      attaching = true
       setError('')
-      void browserBridge.attachDevTools(browserId, wcId).catch((e) => {
-        if (cancelled) return
-        attachedRef.current = false
-        setError(e instanceof Error ? e.message : String(e))
-      })
+      void browserBridge
+        .attachDevTools(browserId, wcId)
+        .then(() => {
+          attaching = false
+          if (cancelled) {
+            void browserBridge.closeDevTools(browserId).catch(() => {})
+            return
+          }
+          attachedRef.current = true
+          window.clearInterval(timer)
+        })
+        .catch((e) => {
+          attaching = false
+          if (cancelled) return
+          setError(e instanceof Error ? e.message : String(e))
+        })
     }
 
     wv.addEventListener('dom-ready', tryAttach)
     // Retry shortly in case the parent browser webview finishes registering right after us.
     const timer = window.setInterval(() => {
-      if (!attachedRef.current) tryAttach()
-      else window.clearInterval(timer)
+      if (attachedRef.current) window.clearInterval(timer)
+      else if (!attaching) tryAttach()
     }, 350)
 
     return () => {

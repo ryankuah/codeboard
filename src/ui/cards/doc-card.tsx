@@ -1,6 +1,6 @@
 // Built-in Document card: WYSIWYG TipTap editor with right-click "Ask about this". A doc is a view of a Markdown
 // (.md) or plain-text (.txt) file; docs in projects without a folder still keep their text in board.json.
-import React, { useEffect } from 'react'
+import React from 'react'
 import { FileText } from 'lucide-react'
 import { cardFileOf, docFileFormat, FILES_DIR } from '../../core/files'
 import { docImageTarget } from '../../core/images'
@@ -10,7 +10,7 @@ import { passageAt } from '../chat'
 import { DocEditor } from '../doc-editor'
 import { FileDocBanner, textIO, useFileDoc } from '../file-doc'
 import { resolveAssetUrl } from '../rich'
-import { FileHeaderActions, useCardPath } from './file-cards'
+import { FileHeaderActions, useCardPath, useFlushOnBlur } from './file-cards'
 
 /**
  * Where an image link in a doc loads from. Links are relative to the doc's file; a doc whose text is still in board.json
@@ -46,10 +46,7 @@ function FileDocBody(props: CardBodyProps) {
   const { board, card, codebasePath, active, actions } = props
   const abs = useCardPath(card, codebasePath)
   const doc = useFileDoc(abs, textIO)
-  useEffect(() => {
-    if (!active) void doc.flush()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active])
+  useFlushOnBlur(active, doc.flush)
   return (
     <DocShell {...props}>
       <FileDocBanner doc={doc} absPath={abs} onRelink={() => actions.relinkFile?.(card.id)} />

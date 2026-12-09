@@ -8,11 +8,11 @@ import type { Connection } from './connections.ts'
 import {
   cardAbsPath,
   decideExternalChange,
+  dirName,
   docFileFormat,
   extOf,
   fileLockOf,
   findCardForFile,
-  newFilePath,
   pendingFileSyncs,
   renamedFilePath,
   resolveFilePath,
@@ -20,7 +20,6 @@ import {
   slugForFile,
   titleFromPath,
   toStoredPath,
-  uniqueFilePath,
 } from './files.ts'
 import type { Board } from './model.ts'
 import { cardOf, emptyBoard, normalizeBoard, threadPropsOf } from './model.ts'
@@ -42,9 +41,10 @@ test('paths: stored relative inside the project folder, absolute outside it; tit
   assert.equal(titleFromPath('/a/Q3 budget.xlsx'), 'Q3 budget')
   assert.equal(renamedFilePath('.codeboard/files/Untitled doc.md', 'Launch plan'), '.codeboard/files/Launch plan.md')
   assert.equal(renamedFilePath('/abs/dir/a.txt', 'b'), '/abs/dir/b.txt')
+  assert.equal(dirName('/a.txt'), '/')
+  assert.equal(renamedFilePath('/a.txt', 'b'), '/b.txt')
   assert.equal(slugForFile('a/b: c?'), 'a b c')
   assert.equal(slugForFile('   '), 'Untitled')
-  assert.equal(uniqueFilePath('.codeboard/files', 'Plan', 'md', new Set(['.codeboard/files/plan.md'])), '.codeboard/files/Plan 2.md')
   assert.equal(docFileFormat('/a/notes.txt'), 'text')
   assert.equal(docFileFormat('/a/notes.md'), 'markdown')
 })
@@ -95,6 +95,10 @@ test('a file-backed doc keeps only its path; board bodies are written out to fil
   b = opened.board
   assert.equal(cardOf(b, opened.id)!.body, '')
   assert.equal(cardOf(b, opened.id)!.format, undefined)
+  // A title-only update on a bodiless file-backed doc does not stamp format: 'html'.
+  const renamed = updateCardContent(b, opened.id, { title: 'Plan v2' }).board
+  assert.equal(cardOf(renamed, opened.id)!.title, 'Plan v2')
+  assert.equal(cardOf(renamed, opened.id)!.format, undefined)
   // An HTML element created with source: the body is its pending index.html.
   const el = addCard(b, { kind: 'html', title: 'Widget', body: '<p>hi</p>', x: 0, y: 0 })
   b = el.board
@@ -149,7 +153,6 @@ test('an agent-created doc can start as a file: the card stores the path, not th
   assert.equal(doc.parentId, t.id)
   assert.equal(doc.body, '')
   assert.equal((doc.props as { file: string }).file, '.codeboard/files/Plan.md')
-  assert.equal(newFilePath(r.board, 'Plan', 'md'), '.codeboard/files/Plan 2.md', 'new file names avoid the board’s files')
 })
 
 test('watcher rule: same bytes are ignored, a clean card reloads, a card with unsaved edits asks', () => {

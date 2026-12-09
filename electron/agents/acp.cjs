@@ -12,14 +12,20 @@ const fs = require('node:fs')
 const path = require('node:path')
 const readline = require('node:readline')
 const {
+  abortedError,
   attachStderrTail,
+  cleanModelId,
+  CLIENT_VERSION,
   countPatchStats,
-  createDeltaCoalescer,
+  createJsonRpcClient,
+  createPendingRequests,
+  createStreamCoalescer,
   createThreadLogger,
   createTurnWatchdog,
   EXIT_STATUS_GRACE_MS,
   gteSemver,
   killProcessGroup,
+  mcpServersKey,
   parseSemver,
   PINNED_VERSIONS,
   spawnInProcessGroup,
@@ -169,39 +175,27 @@ function parseAcpQuestionsFromElicitation(schema) {
 }
 
 function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity', defaultArgs = ['acp'] }) {
-  const sessions = new Map() // cardThreadId -> active ACP process/session state
-  const pendingUserRequests = new Map() // requestId -> { resolve, cardThreadId }
+  const sessions = new Map() // cardThreadId -> live ACP process/session state
+  const pendingUserRequests = createPendingRequests() // requestId -> { resolve, state, turn }
 
-  function closeSession(key, reason) {
-    const s = sessions.get(key)
-    if (!s) return
-    sessions.delete(key)
-    if (s.rl) {
-      try {
-        s.rl.close()
-      } catch {
-        /* ignore */
-      }
+  // Kills one session's process and fails whatever still waits on it. Safe to call more than once.
+  function closeSession(state, reason) {
+    if (state.closed) return
+    const tail = state.stderrTail.excerpt(400)
+    state.closedReason = tail && !String(reason || '').includes(tail) ? `${reason || 'ACP process exited'}\n${tail}` : reason || 'ACP process exited'
+    state.closed = true
+    if (sessions.get(state.key) === state) sessions.delete(state.key)
+    try {
+      state.rl?.close()
+    } catch {
+      /* ignore */
     }
-    if (s.proc?.pid) killProcessGroup(s.proc.pid, 1500)
-    const tail = s.stderrTail?.excerpt?.(400) || ''
-    const detail = tail && !String(reason || '').includes(tail) ? `${reason || 'ACP process exited'}\n${tail}` : reason || 'ACP process exited'
-    for (const [, w] of s.pendingRpc) {
-      clearTimeout(w.timer)
-      w.reject(new Error(detail))
-    }
-    s.pendingRpc.clear()
-    for (const [reqId, r] of pendingUserRequests) {
-      if (r.cardThreadId === key) {
-        pendingUserRequests.delete(reqId)
-        r.resolve({ decision: 'cancel', cancelled: true })
-      }
-    }
-    if (s.activeTurn) {
-      s.activeTurn.cleanup()
-      s.activeTurn.reject(new Error(detail))
-      s.activeTurn = null
-    }
+    if (state.proc.pid) killProcessGroup(state.proc.pid, 1500)
+    state.client.rejectAll(new Error(state.closedReason))
+    pendingUserRequests.cancel((e) => e.state === state)
+    for (const turn of [...state.turns]) turn.end(new Error(state.closedReason))
+    // Prompts queued behind the active turn wake up and fail against the closed session.
+    for (const wake of state.promptQueue.splice(0)) wake()
   }
 
   async function spawnSessionProcess(key, { command, cwd, logger }) {
@@ -212,7 +206,7 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     const stderrTail = attachStderrTail(proc.stderr, {
-      onChunk: (chunk) => logger.write('stderr', chunk),
+      onChunk: (chunk) => state.logger.write('stderr', chunk),
     })
 
     const state = {
@@ -222,66 +216,30 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       stderrTail,
       cwd,
       logger,
-      nextRpcId: 1,
-      pendingRpc: new Map(),
+      client: null,
+      closed: false,
+      closedReason: '',
       v2: false,
-      version: '',
       supportsMidTurnSteer: false,
-      supportsFullModels: false,
-      geminiPromptUsage: false,
       supportsFork: false,
       acpSessionId: '',
+      mcpKey: '', // MCP server set the ACP session was created or resumed with
       configOptions: [],
-      trackedTools: new Map(), // toolCallId -> state
+      trackedTools: new Map(), // toolCallId -> state, for the running turn
       updateStepsToolIds: new Set(),
-      activeTurn: null,
+      activeTurn: null, // the turn that gets session updates and requests
+      turns: new Set(), // every unsettled turn (a steered-over turn settles when its prompt returns)
       promptQueue: [],
     }
-
-    const sendRaw = (obj) => {
-      if (!state.proc?.stdin?.writable) throw new Error('ACP process is not running')
-      state.logger.write('out', obj)
-      state.proc.stdin.write(JSON.stringify(obj) + '\n')
-    }
-
-    state.rpc = (method, params, timeoutMs = RPC_TIMEOUT_MS) => {
-      const id = state.nextRpcId++
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          state.pendingRpc.delete(id)
-          reject(new Error(`ACP RPC "${method}" timed out after ${Math.round(timeoutMs / 1000)}s`))
-        }, timeoutMs)
-        timer.unref?.()
-        state.pendingRpc.set(id, { resolve, reject, timer })
-        try {
-          sendRaw({ jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) })
-        } catch (err) {
-          clearTimeout(timer)
-          state.pendingRpc.delete(id)
-          reject(err)
-        }
-      })
-    }
-
-    state.notify = (method, params) => {
-      sendRaw({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) })
-    }
-
-    state.respond = (rpcId, result) => {
-      try {
-        sendRaw({ jsonrpc: '2.0', id: rpcId, result })
-      } catch {
-        /* ignore */
-      }
-    }
-
-    state.respondError = (rpcId, code, message) => {
-      try {
-        sendRaw({ jsonrpc: '2.0', id: rpcId, error: { code, message } })
-      } catch {
-        /* ignore */
-      }
-    }
+    state.client = createJsonRpcClient({
+      label: 'ACP',
+      timeoutMs: RPC_TIMEOUT_MS,
+      write: (obj) => {
+        if (state.closed || !proc.stdin?.writable) throw new Error(state.closedReason || 'ACP process is not running')
+        state.logger.write('out', obj)
+        proc.stdin.write(JSON.stringify(obj) + '\n')
+      },
+    })
 
     const handleServerRequest = (msg) => {
       const { id: rpcId, method, params = {} } = msg
@@ -292,9 +250,9 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       if (method === 'fs/read_text_file') {
         try {
           const content = safeReadScopedFile(state.cwd, params.path, params.line, params.limit)
-          state.respond(rpcId, { content })
+          state.client.respond(rpcId, { content })
         } catch (err) {
-          state.respondError(rpcId, -32000, err.message)
+          state.client.respondError(rpcId, -32000, err.message)
         }
         return
       }
@@ -306,9 +264,9 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
         const opts = Array.isArray(params.options) ? params.options : []
         const isQuestion = typeof mergedTc.toolCallId === 'string' && mergedTc.toolCallId.startsWith('interaction_')
 
+        // No turn is running (it was stopped): ACP expects a cancelled outcome, never an approval nobody gave.
         if (!turn) {
-          const allowOpt = opts.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') || opts[0]
-          state.respond(rpcId, { outcome: allowOpt ? { outcome: 'selected', optionId: allowOpt.optionId } : { outcome: 'cancelled' } })
+          state.client.respond(rpcId, { outcome: { outcome: 'cancelled' } })
           return
         }
 
@@ -317,7 +275,7 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
         if (!isQuestion && !turn.readOnly && (kind === 'read' || kind === 'search' || kind === 'edit' || kind === 'mcp')) {
           const allowOnce = opts.find((o) => o.kind === 'allow_once') || opts.find((o) => o.kind === 'allow_always') || opts[0]
           if (allowOnce) {
-            state.respond(rpcId, { outcome: { outcome: 'selected', optionId: allowOnce.optionId } })
+            state.client.respond(rpcId, { outcome: { outcome: 'selected', optionId: allowOnce.optionId } })
             return
           }
         }
@@ -346,15 +304,15 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
             status: 'pending',
             at: Date.now(),
           })
-          pendingUserRequests.set(requestId, {
-            cardThreadId: key,
+          pendingUserRequests.add(requestId, {
+            state,
+            turn,
             resolve: (resp) => {
               turn.watchdog.resume()
-              turn.watchdog.touch()
               const rawAns = resp?.answers?.[mergedTc.toolCallId]
               const chosen = Array.isArray(rawAns) ? rawAns[0] : rawAns
               const hit = opts.find((o) => o.optionId === chosen || o.name === chosen)
-              state.respond(rpcId, {
+              state.client.respond(rpcId, {
                 outcome: hit ? { outcome: 'selected', optionId: hit.optionId } : { outcome: 'cancelled' },
               })
             },
@@ -408,11 +366,11 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
           at: Date.now(),
         })
 
-        pendingUserRequests.set(requestId, {
-          cardThreadId: key,
+        pendingUserRequests.add(requestId, {
+          state,
+          turn,
           resolve: (resp) => {
             turn.watchdog.resume()
-            turn.watchdog.touch()
             const dec = resp?.decision || 'decline'
             let hit = opts.find((o) => o.optionId === resp?.optionId)
             if (!hit) {
@@ -420,7 +378,7 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
               else if (dec === 'acceptForSession') hit = opts.find((o) => o.kind === 'allow_always') || opts.find((o) => o.kind === 'allow_once')
               else if (dec === 'decline') hit = opts.find((o) => o.kind === 'reject_once' || o.kind === 'reject_always')
             }
-            state.respond(rpcId, {
+            state.client.respond(rpcId, {
               outcome: hit ? { outcome: 'selected', optionId: hit.optionId } : { outcome: 'cancelled' },
             })
           },
@@ -432,7 +390,7 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
         const isV1 = method !== 'elicitation/create'
         const questions = parseAcpQuestionsFromElicitation(params.requestedSchema || params.schema)
         if (!turn || !questions.length) {
-          state.respond(rpcId, isV1 ? { action: { action: 'cancel' } } : { action: 'cancel' })
+          state.client.respond(rpcId, isV1 ? { action: { action: 'cancel' } } : { action: 'cancel' })
           return
         }
         const requestId = `req-${crypto.randomUUID().slice(0, 8)}`
@@ -448,13 +406,13 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
           status: 'pending',
           at: Date.now(),
         })
-        pendingUserRequests.set(requestId, {
-          cardThreadId: key,
+        pendingUserRequests.add(requestId, {
+          state,
+          turn,
           resolve: (resp) => {
             turn.watchdog.resume()
-            turn.watchdog.touch()
             if (resp?.cancelled || resp?.decision === 'cancel') {
-              state.respond(rpcId, isV1 ? { action: { action: 'cancel' } } : { action: 'cancel' })
+              state.client.respond(rpcId, isV1 ? { action: { action: 'cancel' } } : { action: 'cancel' })
               return
             }
             const content = {}
@@ -476,13 +434,13 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
                 content[q.id] = val
               }
             }
-            state.respond(rpcId, isV1 ? { action: { action: 'accept', content } } : { action: 'accept', content })
+            state.client.respond(rpcId, isV1 ? { action: { action: 'accept', content } } : { action: 'accept', content })
           },
         })
         return
       }
 
-      state.respondError(rpcId, -32601, `Unsupported client method: ${method}`)
+      state.client.respondError(rpcId, -32601, `Unsupported client method: ${method}`)
     }
 
     const handleSessionUpdate = (update) => {
@@ -670,8 +628,10 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
         return
       }
 
+      // ACP v2 answers session/prompt right away and reports the end of the turn as idle; that can come first.
       if (kind === 'state_update' && update.state === 'idle' && state.v2) {
-        turn.resolveIdle?.(update)
+        if (turn.onIdle) turn.onIdle(update)
+        else turn.idle = update
       }
     }
 
@@ -680,7 +640,7 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       const line = rawLine.trim()
       if (!line) return
       if (line.startsWith(AUTH_STDOUT_PREFIX)) {
-        closeSession(key, 'Antigravity CLI requires sign-in. Run `agy acp --login` in your terminal first.')
+        closeSession(state, 'Antigravity CLI requires sign-in. Run `agy acp --login` in your terminal first.')
         return
       }
       let msg
@@ -690,15 +650,7 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
         state.logger.write('stderr', `[non-json stdout] ${line.slice(0, 300)}`)
         return
       }
-      if (msg.id !== undefined && !msg.method) {
-        const w = state.pendingRpc.get(msg.id)
-        if (!w) return
-        clearTimeout(w.timer)
-        state.pendingRpc.delete(msg.id)
-        if (msg.error) w.reject(new Error(msg.error.message || JSON.stringify(msg.error)))
-        else w.resolve(msg.result)
-        return
-      }
+      if (!msg || typeof msg !== 'object' || state.client.handleResponse(msg)) return
       if (msg.id !== undefined && msg.method) {
         handleServerRequest(msg)
         return
@@ -714,7 +666,7 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
     const onTerm = (reason) => {
       if (terminated) return
       terminated = true
-      void stderrTail.awaitDrained().then(() => closeSession(key, reason))
+      void stderrTail.awaitDrained().then(() => closeSession(state, reason))
     }
     proc.on('exit', (code, sig) => onTerm(`ACP process exited (${sig || code})`))
     proc.on('error', (err) => onTerm(err.message))
@@ -723,27 +675,26 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       t.unref?.()
     })
 
-    // Dual-shape ACP initialize (never trust protocolVersion alone; v2 is indicated by `'info' in res`)
-    const initRes = await state.rpc(
-      'initialize',
-      {
-        protocolVersion: 2,
-        info: { name: 'codeboard', title: 'Codeboard', version: '0.4.0' },
-        clientInfo: { name: 'codeboard', title: 'Codeboard', version: '0.4.0' },
-        capabilities: { fs: { readTextFile: true, writeTextFile: false }, terminal: false },
-        clientCapabilities: { fs: { readTextFile: true, writeTextFile: false }, terminal: false },
-      },
-      INIT_TIMEOUT_MS,
-    )
-    state.v2 = Boolean(initRes && typeof initRes === 'object' && 'info' in initRes)
-    const info = state.v2 ? initRes.info : initRes?.agentInfo
-    const caps = state.v2 ? initRes.capabilities : initRes?.agentCapabilities
-    const parsedVer = parseSemver(info?.version || '')
-    state.version = parsedVer?.raw || String(info?.version || '')
-    state.supportsMidTurnSteer = parsedVer ? gteSemver(parsedVer, PINNED_VERSIONS.antigravitySteerMin) : false
-    state.supportsFullModels = parsedVer ? gteSemver(parsedVer, PINNED_VERSIONS.antigravityFullModelsMin) : false
-    state.geminiPromptUsage = state.supportsMidTurnSteer
-    state.supportsFork = Boolean(caps?.sessionCapabilities?.fork != null || caps?.session?.fork != null)
+    try {
+      // Dual-shape ACP initialize (never trust protocolVersion alone; v2 is indicated by `'info' in res`)
+      const clientInfo = { name: 'codeboard', title: 'Codeboard', version: CLIENT_VERSION }
+      const clientCapabilities = { fs: { readTextFile: true, writeTextFile: false }, terminal: false }
+      const initRes = await state.client.request(
+        'initialize',
+        { protocolVersion: 2, info: clientInfo, clientInfo, capabilities: clientCapabilities, clientCapabilities },
+        { timeoutMs: INIT_TIMEOUT_MS },
+      )
+      state.v2 = Boolean(initRes && typeof initRes === 'object' && 'info' in initRes)
+      const info = state.v2 ? initRes.info : initRes?.agentInfo
+      const caps = state.v2 ? initRes.capabilities : initRes?.agentCapabilities
+      const parsedVer = parseSemver(info?.version || '')
+      state.supportsMidTurnSteer = parsedVer ? gteSemver(parsedVer, PINNED_VERSIONS.antigravitySteerMin) : false
+      state.supportsFork = Boolean(caps?.sessionCapabilities?.fork != null || caps?.session?.fork != null)
+    } catch (err) {
+      // A process that never finished the handshake is not kept.
+      closeSession(state, err?.message)
+      throw err
+    }
 
     sessions.set(key, state)
     return state
@@ -777,28 +728,31 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
     if (sessionId) {
       try {
         // Prefer session/resume over session/load so tool calls aren't replayed (AntigravityAcpSupport quirk)
-        const res = await state.rpc('session/resume', { sessionId, cwd, mcpServers })
+        const res = await state.client.request('session/resume', { sessionId, cwd, mcpServers })
         state.acpSessionId = res?.sessionId || sessionId
+        state.mcpKey = mcpServersKey(mcpConfig)
         if (Array.isArray(res?.configOptions)) state.configOptions = res.configOptions
         return state.acpSessionId
       } catch {
         // Fall back to fresh session if resume isn't available for this id
       }
     }
-    const created = await state.rpc('session/new', { cwd, mcpServers })
+    const created = await state.client.request('session/new', { cwd, mcpServers })
     state.acpSessionId = created?.sessionId || ''
     if (!state.acpSessionId) throw new Error('ACP agent did not return a sessionId')
+    state.mcpKey = mcpServersKey(mcpConfig)
     if (Array.isArray(created?.configOptions)) state.configOptions = created.configOptions
     return state.acpSessionId
   }
 
   async function applySelection(state, { model, effort }) {
-    if (model && model.trim() && model.trim() !== 'default') {
+    const modelId = cleanModelId(model)
+    if (modelId) {
       try {
-        await state.rpc('session/set_config_option', {
+        await state.client.request('session/set_config_option', {
           sessionId: state.acpSessionId,
           configId: 'model',
-          value: model.trim(),
+          value: modelId,
         })
       } catch {
         /* ignore if model already active or unlisted */
@@ -808,7 +762,7 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       const thoughtOpt = state.configOptions.find((o) => o.category === 'thought_level' || o.id === 'thought_level')
       if (thoughtOpt) {
         try {
-          await state.rpc('session/set_config_option', {
+          await state.client.request('session/set_config_option', {
             sessionId: state.acpSessionId,
             configId: thoughtOpt.id || 'thought_level',
             value: effort.trim(),
@@ -820,16 +774,29 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
     }
   }
 
-  function respondRequest(requestId, response) {
-    const entry = pendingUserRequests.get(requestId)
-    if (!entry) return false
-    pendingUserRequests.delete(requestId)
-    entry.resolve(response)
-    return true
+  // Antigravity 1.4 runs one prompt at a time: wait until the running turn ends (or this one is stopped).
+  async function waitForTurnSlot(state, signal) {
+    while (state.activeTurn && !state.supportsMidTurnSteer && !state.closed && !signal?.aborted) {
+      await new Promise((resolve) => {
+        const wake = () => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }
+        const onAbort = () => {
+          const i = state.promptQueue.indexOf(wake)
+          if (i >= 0) state.promptQueue.splice(i, 1)
+          resolve()
+        }
+        state.promptQueue.push(wake)
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+    if (signal?.aborted) throw abortedError()
+    if (state.closed) throw new Error(state.closedReason)
   }
 
   return {
-    respondRequest,
+    respondRequest: (requestId, response) => pendingUserRequests.respond(requestId, response),
 
     async runTurn({
       message,
@@ -843,7 +810,6 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       mcpConfig,
       onItem,
       onUsage,
-      onDelta,
       onFileChange,
       signal,
     }) {
@@ -851,118 +817,111 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       const cwd = validCwd(planDir)
       const logger = createThreadLogger(planDir, key, providerId)
 
+      let resumeId = sessionId
       let state = sessions.get(key)
-      if (!state || state.cwd !== cwd) {
-        if (state) closeSession(key, 'Workspace changed')
-        state = await spawnSessionProcess(key, { command, cwd, logger })
-      } else {
-        state.logger = logger
+      if (state && state.cwd !== cwd) {
+        closeSession(state, 'Workspace changed')
+        state = undefined
+      } else if (state && !state.activeTurn && state.acpSessionId && state.mcpKey !== mcpServersKey(mcpConfig)) {
+        // MCP servers reach the agent only when a session starts: resume it in a fresh process with the new set
+        // (e.g. a device referenced mid-thread).
+        resumeId = sessionId || state.acpSessionId
+        closeSession(state, 'MCP servers changed')
+        state = undefined
       }
+      if (state) state.logger = logger
+      else state = await spawnSessionProcess(key, { command, cwd, logger })
 
       // Version difference: >=1.5.0 steers mid-turn directly; 1.4.x queues until active turn finishes!
-      if (state.activeTurn && !state.supportsMidTurnSteer) {
-        await new Promise((resolve) => state.promptQueue.push(resolve))
-      }
-
-      const acpSessionId = await ensureAcpSession(state, { sessionId, cwd, mcpConfig })
-      await applySelection(state, { model, effort })
-
-      const deltaCoalescer = createDeltaCoalescer((k, { delta, meta }) => {
-        if (meta.kind === 'reasoning') {
-          onItem?.({ id: k, kind: 'reasoning', title: 'Thinking', text: delta, streaming: true }, 'append_text')
-        } else {
-          onItem?.({ id: k, kind: 'text', text: delta, streaming: true }, 'append_text')
-          onDelta?.(delta)
-        }
-      }, 50)
+      await waitForTurnSlot(state, signal)
 
       return new Promise((resolve, reject) => {
-        const watchdog = createTurnWatchdog({
-          onTimeout: (err) => {
-            logger.write('lifecycle', { event: 'watchdog_timeout', error: err.message })
-            closeSession(key, err.message)
-          },
-        })
-
+        if (!state.activeTurn) {
+          state.trackedTools.clear()
+          state.updateStepsToolIds.clear()
+        }
+        let acpSessionId = ''
         const turnState = {
           text: '',
           finalText: '',
-          model: model || '',
+          model: cleanModelId(model) || '',
           readOnly: Boolean(readOnly),
           usage: {},
           changedFiles: new Set(),
-          watchdog,
-          deltaCoalescer,
+          watchdog: null,
+          deltaCoalescer: createStreamCoalescer(onItem),
           onItem,
           onUsage,
-          onDelta,
           onFileChange,
-          resolve,
-          reject,
-          resolveIdle: null,
-          cleanup() {
-            watchdog.stop()
-            deltaCoalescer.dispose()
+          onIdle: null, // v2: settles the turn when the agent reports idle
+          idle: null, // v2: an idle report that came before the session/prompt response
+          settled: false,
+          // Settles the turn once: stops its timers, cancels requests still waiting on the user, lets a queued prompt run.
+          end(err, result) {
+            if (turnState.settled) return
+            turnState.settled = true
+            state.turns.delete(turnState)
+            if (state.activeTurn === turnState) state.activeTurn = null
+            turnState.watchdog.stop()
+            turnState.deltaCoalescer.flushAll()
+            turnState.deltaCoalescer.dispose()
+            signal?.removeEventListener('abort', onAbort)
+            pendingUserRequests.cancel((e) => e.turn === turnState)
+            state.promptQueue.shift()?.()
+            if (err) reject(err)
+            else resolve(result)
           },
         }
-        state.activeTurn = turnState
 
         const onAbort = () => {
-          try {
-            state.notify('session/cancel', { sessionId: acpSessionId })
-          } catch {
-            /* ignore */
+          if (acpSessionId) {
+            try {
+              state.client.notify('session/cancel', { sessionId: acpSessionId })
+            } catch {
+              /* ignore */
+            }
           }
-          const e = new Error('Interrupted')
-          e.code = 'ABORTED'
-          turnState.cleanup()
-          state.activeTurn = null
-          reject(e)
-          state.promptQueue.shift()?.()
+          turnState.end(abortedError())
         }
-        if (signal) {
-          if (signal.aborted) {
-            onAbort()
-            return
-          }
-          signal.addEventListener('abort', onAbort, { once: true })
-        }
-
-        const promptPromise = state.rpc('session/prompt', {
-          sessionId: acpSessionId,
-          prompt: [{ type: 'text', text: message }],
+        turnState.watchdog = createTurnWatchdog({
+          onTimeout: (err) => {
+            logger.write('lifecycle', { event: 'watchdog_timeout', error: err.message })
+            turnState.end(err)
+            closeSession(state, err.message)
+          },
         })
+        if (signal?.aborted) {
+          onAbort()
+          return
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        // Steering (1.5+): the new prompt gets the session's updates, so only its watchdog watches the session.
+        state.activeTurn?.watchdog.stop()
+        state.activeTurn = turnState
+        state.turns.add(turnState)
 
         const finishPrompt = (res) => {
-          deltaCoalescer.flushAll()
-          turnState.cleanup()
-          state.activeTurn = null
-          const nextQueued = state.promptQueue.shift()
-          if (nextQueued) nextQueued()
-
           if (res?.stopReason === 'cancelled') {
-            const e = new Error('Interrupted')
-            e.code = 'ABORTED'
-            reject(e)
+            turnState.end(abortedError())
             return
           }
           if (res?.stopReason === 'refusal' || res?.error) {
-            reject(new Error(res?.error?.message || 'Antigravity refused or failed the request.'))
+            turnState.end(new Error(res?.error?.message || 'Antigravity refused or failed the request.'))
             return
           }
-          // 1.5+ quirk: PromptResponse.usage.inputTokens excludes cachedReadTokens
+          // 1.5+ quirk (same version gate as steering): PromptResponse.usage.inputTokens excludes cachedReadTokens
           if (res?.usage) {
             const rawIn = Number(res.usage.inputTokens || 0)
             const cached = Number(res.usage.cachedReadTokens || 0)
             turnState.usage = {
               ...turnState.usage,
-              inputTokens: state.geminiPromptUsage ? rawIn + cached : rawIn,
+              inputTokens: state.supportsMidTurnSteer ? rawIn + cached : rawIn,
               cachedInputTokens: cached || undefined,
               outputTokens: typeof res.usage.outputTokens === 'number' ? res.usage.outputTokens : turnState.usage.outputTokens,
               reasoningTokens: typeof res.usage.thoughtTokens === 'number' ? res.usage.thoughtTokens : turnState.usage.reasoningTokens,
             }
           }
-          resolve({
+          turnState.end(null, {
             text: (turnState.finalText || turnState.text).trim(),
             sessionId: acpSessionId,
             changedFiles: [...turnState.changedFiles],
@@ -971,51 +930,52 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
           })
         }
 
-        promptPromise
-          .then((res) => {
-            if (state.v2 && !res?.stopReason) {
-              // ACP v2 resolves session/prompt immediately and signals idle via state_update
-              turnState.resolveIdle = finishPrompt
-            } else {
-              finishPrompt(res)
-            }
-          })
-          .catch((err) => {
-            if (state.activeTurn === turnState) {
-              turnState.cleanup()
-              state.activeTurn = null
-              reject(err)
-              state.promptQueue.shift()?.()
-            }
-          })
+        const prompt = async () => {
+          acpSessionId = await ensureAcpSession(state, { sessionId: resumeId, cwd, mcpConfig })
+          await applySelection(state, { model, effort })
+          if (turnState.settled) return
+          // No deadline: a turn runs as long as the agent keeps working (the quiet watchdog catches a hung one).
+          const res = await state.client.request(
+            'session/prompt',
+            { sessionId: acpSessionId, prompt: [{ type: 'text', text: message }] },
+            { timeoutMs: 0 },
+          )
+          if (state.v2 && !res?.stopReason) {
+            if (turnState.idle) finishPrompt(turnState.idle)
+            else turnState.onIdle = finishPrompt
+          } else {
+            finishPrompt(res)
+          }
+        }
+        prompt().catch((err) => turnState.end(err))
       })
     },
 
     async fork({ sessionId, planDir, cardThreadId, command, mcpConfig }) {
       if (!sessionId) throw new Error('Cannot fork ACP session without a sessionId')
-      const key = cardThreadId || 'acp-fork-' + crypto.randomUUID().slice(0, 6)
       const cwd = validCwd(planDir)
-      const logger = createThreadLogger(planDir, key, providerId)
-      const state = await spawnSessionProcess(key, { command, cwd, logger })
-      if (!state.supportsFork) {
-        closeSession(key, 'Fork unsupported by this ACP server')
-        throw new Error('This ACP agent does not advertise session/fork support.')
+      const key = cardThreadId || 'acp-fork-' + crypto.randomUUID().slice(0, 6)
+      const prev = sessions.get(key)
+      if (prev) closeSession(prev, 'Replaced by a fork')
+      const state = await spawnSessionProcess(key, { command, cwd, logger: createThreadLogger(planDir, key, providerId) })
+      try {
+        if (!state.supportsFork) throw new Error('This ACP agent does not advertise session/fork support.')
+        const res = await state.client.request('session/fork', { sessionId, cwd, mcpServers: mcpServersForAcp(mcpConfig) })
+        const newId = res?.sessionId
+        if (!newId) throw new Error('ACP session/fork did not return a sessionId')
+        state.acpSessionId = newId
+        state.mcpKey = mcpServersKey(mcpConfig)
+        // With no thread to keep it for, the fork is resumed by id in a new process later.
+        if (!cardThreadId) closeSession(state, 'Fork created')
+        return { sessionId: newId }
+      } catch (err) {
+        closeSession(state, err?.message)
+        throw err
       }
-      const res = await state.rpc('session/fork', {
-        sessionId,
-        cwd,
-        mcpServers: mcpServersForAcp(mcpConfig),
-      })
-      const newId = res?.sessionId
-      if (!newId) throw new Error('ACP session/fork did not return a sessionId')
-      state.acpSessionId = newId
-      return { sessionId: newId }
     },
 
     close() {
-      for (const key of [...sessions.keys()]) {
-        closeSession(key, 'Codeboard closing')
-      }
+      for (const state of [...sessions.values()]) closeSession(state, 'Codeboard closing')
     },
   }
 }

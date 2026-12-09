@@ -8,7 +8,7 @@ import type { Card } from '../../core/model'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
 import { cardFileUrl } from '../bridge'
-import { FileDocBanner, useFileWatch } from '../file-doc'
+import { FileDocBanner, missingDoc, useFileWatch } from '../file-doc'
 import {
   AnnotationLayer,
   AnnotationTextEditor,
@@ -23,8 +23,6 @@ import { resolveAssetUrl } from '../rich'
 import { FileHeaderActions, useCardPath } from './file-cards'
 
 const ImageEditor = React.lazy(() => import('../image-editor'))
-
-const missingDoc = { status: 'missing' as const, error: '', conflict: false, reload: async () => {}, keepMine: async () => {} }
 
 /** Largest size of a w×h picture that fits the box without enlarging it. */
 function fitInside(natural: { w: number; h: number }, box: { w: number; h: number }): { w: number; h: number } {
@@ -65,7 +63,9 @@ function ImageCardBody({ board, card, codebasePath, actions }: CardBodyProps) {
   const { abs, status, src } = useImageSrc(card, board.projectId, codebasePath)
   const previewRef = useRef<HTMLDivElement>(null)
   const box = useAvailableBox(previewRef)
-  const [natural, setNatural] = useState<{ w: number; h: number }>()
+  // The picture's natural size, kept with the src it was measured from (a new src is measured again when it loads).
+  const [measured, setMeasured] = useState<{ src: string; w: number; h: number }>()
+  const natural = measured?.src === src ? measured : undefined
   const stage = natural && box ? fitInside(natural, box) : undefined
   const marks = annotationsOf(card)
   const hidden = annotationsHidden(card)
@@ -74,8 +74,6 @@ function ImageCardBody({ board, card, codebasePath, actions }: CardBodyProps) {
   const editing = editingId ? marks.find((m) => m.id === editingId) : undefined
   const editorOpen = useImageEditorOpen(card.id)
   const [editorFile, setEditorFile] = useState<string>()
-
-  useEffect(() => setNatural(undefined), [src])
 
   useEffect(() => {
     if (!editorOpen) return setEditorFile(undefined)
@@ -103,7 +101,7 @@ function ImageCardBody({ board, card, codebasePath, actions }: CardBodyProps) {
             src={src}
             alt={card.title}
             draggable={false}
-            onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth || 1, h: e.currentTarget.naturalHeight || 1 })}
+            onLoad={(e) => setMeasured({ src, w: e.currentTarget.naturalWidth || 1, h: e.currentTarget.naturalHeight || 1 })}
           />
           {natural && ((marks.length > 0 && !hidden) || live) && (
             <AnnotationLayer shapes={hidden ? [] : marks} width={natural.w} height={natural.h} hideId={editingId} live={live} />

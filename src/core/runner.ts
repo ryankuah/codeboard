@@ -1,7 +1,6 @@
-// Runs replies through native agent runtimes (Claude Agent SDK & Codex app-server).
+// Runs replies through the native agent runtimes (Claude Agent SDK, Codex app-server, Antigravity ACP).
 // Each thread card is one agent session. Event-driven streaming with one-active-writer-per-project serialization.
 import {
-  appendReplyDelta,
   cancelReply,
   failReply,
   finishReplyDetailed,
@@ -14,16 +13,16 @@ import {
   updateReplyUsage,
   upsertReplyItem,
 } from './board.ts'
-import type { BrowserContextSnapshot, TerminalContextSnapshot } from './cards.ts'
 import { getCardCore } from './cards.ts'
 import { cardAbsPath, isFileBacked, lockableFileOf } from './files.ts'
 import type { Connection, ProviderKind, Show, Started } from './connections.ts'
 import type { Board, MessageRef, TraceItem, TurnUsage } from './model.ts'
 import { cardOf, deviceRefOf, isThreadCard, refCardKind, threadPropsOf } from './model.ts'
+import type { ResolvedRef } from './prompts.ts'
 import { formatUserTurnMessage, transcript } from './prompts.ts'
 
+// Streamed reply text arrives as text items (mode 'append_text'); the reply's text is built from them.
 export type AgentEvent =
-  | { type: 'delta'; threadId: string; runId?: string; delta: string }
   | { type: 'item'; threadId: string; runId?: string; item: TraceItem; mode?: 'upsert' | 'append_text' | 'append_output' }
   | { type: 'usage'; threadId: string; runId?: string; usage: TurnUsage; model?: string }
   | { type: 'file_change'; threadId: string; runId?: string; file: string }
@@ -104,13 +103,15 @@ export type RunnerHost = {
   readElementContext?(projectId: string, elementId: string): Promise<{ html?: string; state?: unknown; absPath?: string }>
   assetAbsPath?(projectId: string, name: string): Promise<string | undefined>
   writeElementHtml?(projectId: string, elementId: string, html: string): Promise<void>
-  captureBrowserContext?(projectId: string, cardId: string): Promise<BrowserContextSnapshot | undefined>
-  readTerminalContext?(cardId: string): Promise<TerminalContextSnapshot | undefined>
 }
 
 const POLL_MS = 400
 const WATCHDOG_MS = 5000
-const TIMEOUT_MS = 10 * 60 * 1000
+// A turn that sends nothing for this long (and isn't waiting on the user) is stopped. Long turns that keep working
+// are fine; the runtimes have their own, shorter, stall watchdogs.
+const QUIET_TIMEOUT_MS = 20 * 60 * 1000
+// Events kept for turns whose start call hasn't returned yet (an agent can send its first events before that).
+const MAX_EARLY_EVENTS = 1000
 
 type Active = {
   projectId: string
@@ -120,7 +121,9 @@ type Active = {
   runId?: string
   provider: ProviderKind
   isWriter: boolean
-  startedAt: number
+  lastEventAt: number
+  /** An approval or question is waiting for the user. */
+  waitingOnUser: boolean
   changedFiles: Set<string>
 }
 
@@ -142,6 +145,7 @@ export class Runner {
   /** Binary Office files a running turn references: path (lower-cased) → reply holding it. Other turns wait. */
   private fileLocks = new Map<string, string>()
   private fileWaiters: FileWaiter[] = []
+  private earlyEvents: AgentEvent[] = []
   private timer?: ReturnType<typeof setInterval>
   private polling = false
   private unsubEvents?: () => void
@@ -248,14 +252,14 @@ export class Runner {
     const a = [...this.active.values()].find(
       (entry) => entry.agentThread === ev.threadId && (!ev.runId || !entry.runId || entry.runId === ev.runId),
     )
-    if (!a) return
-    if (ev.type === 'delta') {
-      if (ev.delta) {
-        this.host.commit(a.projectId, (b) => appendReplyDelta(b, a.threadId, a.replyId, ev.delta))
-      }
+    if (!a) {
+      const starting = [...this.active.values()].some((entry) => !entry.agentThread)
+      if (starting && this.earlyEvents.length < MAX_EARLY_EVENTS) this.earlyEvents.push(ev)
       return
     }
+    a.lastEventAt = Date.now()
     if (ev.type === 'item') {
+      if (ev.item.kind === 'request') a.waitingOnUser = ev.item.status === 'pending'
       this.host.commit(a.projectId, (b) => upsertReplyItem(b, a.threadId, a.replyId, ev.item, ev.mode ?? 'upsert'))
       return
     }
@@ -291,6 +295,17 @@ export class Runner {
       if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
       this.releaseFiles(a.replyId)
       this.host.commit(a.projectId, (b) => cancelReply(b, a.threadId, a.replyId))
+    }
+  }
+
+  /** Replays the events that came for `entry` before its start call returned; drops the rest once nothing is starting. */
+  private replayEarlyEvents(entry?: Active): void {
+    const early = this.earlyEvents
+    this.earlyEvents = []
+    const starting = [...this.active.values()].some((e) => !e.agentThread)
+    for (const ev of early) {
+      if (entry && ev.threadId === entry.agentThread) this.handleEvent(ev)
+      else if (starting) this.earlyEvents.push(ev)
     }
   }
 
@@ -362,9 +377,9 @@ export class Runner {
     projectId: string,
     board: Board,
     refs: MessageRef[] | undefined,
-  ): Promise<Array<MessageRef & { absPath?: string; file?: boolean; markedPath?: string }> | undefined> {
+  ): Promise<ResolvedRef[] | undefined> {
     if (!refs?.length) return undefined
-    const out: Array<MessageRef & { absPath?: string; file?: boolean; markedPath?: string }> = []
+    const out: ResolvedRef[] = []
     for (const ref of refs) {
       if (ref.kind === 'drawing') {
         const absPath = ref.asset ? await this.host.assetAbsPath?.(projectId, ref.asset).catch(() => undefined) : undefined
@@ -418,64 +433,6 @@ export class Runner {
 
     const hasEvents = this.ensureEventSubscription(agent)
     const fresh = !tp.agentThread
-
-    // Attempt native provider fork on the first turn of a forked thread.
-    let forkedSessionId: string | undefined = tp.agentSession
-    let legacyForkContext: string | undefined
-    if (fresh && tp.forkOf && !forkedSessionId) {
-      const parentCard = cardOf(board, tp.forkOf.threadId)
-      const parentTp = parentCard && isThreadCard(parentCard) ? threadPropsOf(parentCard) : undefined
-      const parentSession = parentTp?.agentSession
-      const parentProvider = parentTp?.agentProvider
-      const canNativeFork =
-        Boolean(agent.fork && parentSession) && (!parentProvider || parentProvider === connection.provider)
-      if (canNativeFork && parentSession) {
-        try {
-          const res = await agent.fork!({
-            provider: connection.provider,
-            sessionId: parentSession,
-            upToMessageId: tp.forkOf.providerMessageId,
-            lastTurnId: tp.forkOf.providerTurnId,
-            planDir,
-            readOnly,
-            connection,
-            projectId,
-            cardThreadId: threadId,
-          })
-          if (res?.sessionId) {
-            forkedSessionId = res.sessionId
-            this.host.commit(projectId, (b) =>
-              patchThreadProps(b, threadId, (cur) => ({
-                ...cur,
-                agentSession: res.sessionId,
-                agentProvider: connection.provider,
-              })),
-            )
-          }
-        } catch {
-          // Fall back to legacy context snippet if native fork is unsupported or session was pruned.
-        }
-      }
-      if (!forkedSessionId) {
-        const earlier = settled(tp.messages.slice(0, idx - 1))
-        const fallback = [tp.context, earlier.length ? transcript(earlier) : ''].filter(Boolean).join('\n\n')
-        if (fallback) legacyForkContext = fallback
-      }
-    } else if (fresh && !forkedSessionId) {
-      // If a non-forked thread has pre-existing settled messages (e.g. imported), keep minimal fallback only if needed.
-      const earlier = settled(tp.messages.slice(0, idx - 1))
-      if (earlier.length) legacyForkContext = transcript(earlier)
-    }
-
-    // Explicit composer references only (subcards are never injected into the prompt).
-    const resolvedRefs = await this.resolveRefPaths(projectId, board, ask.refs)
-    const message = formatUserTurnMessage({
-      message: ask.text,
-      refs: resolvedRefs,
-      quote: ask.quote,
-      legacyForkContext,
-    })
-
     const entry: Active = {
       projectId,
       threadId,
@@ -483,14 +440,77 @@ export class Runner {
       agentThread: '',
       provider: connection.provider,
       isWriter,
-      startedAt: Date.now(),
+      lastEventAt: Date.now(),
+      waitingOnUser: false,
       changedFiles: new Set(),
     }
+    // Registered before the awaits below, so a Stop while forking or reading refs cancels the turn before it starts.
     this.active.set(replyId, entry)
-    // The device this thread drives: the latest device card referenced in it, as that card shows it now.
-    const lastDeviceRef = [...tp.messages.slice(0, idx)].reverse().flatMap((m) => [...(m.refs ?? [])].reverse()).find((r) => r.device)
-    const device = lastDeviceRef ? (deviceRefOf(cardOf(board, lastDeviceRef.id)) ?? lastDeviceRef.device ?? null) : null
+    const stopped = () => this.active.get(replyId) !== entry
+
     try {
+      // Attempt native provider fork on the first turn of a forked thread.
+      let forkedSessionId: string | undefined = tp.agentSession
+      let legacyForkContext: string | undefined
+      if (fresh && tp.forkOf && !forkedSessionId) {
+        const parentCard = cardOf(board, tp.forkOf.threadId)
+        const parentTp = parentCard && isThreadCard(parentCard) ? threadPropsOf(parentCard) : undefined
+        const parentSession = parentTp?.agentSession
+        const parentProvider = parentTp?.agentProvider
+        const canNativeFork =
+          Boolean(agent.fork && parentSession) && (!parentProvider || parentProvider === connection.provider)
+        if (canNativeFork && parentSession) {
+          try {
+            const res = await agent.fork!({
+              provider: connection.provider,
+              sessionId: parentSession,
+              upToMessageId: tp.forkOf.providerMessageId,
+              lastTurnId: tp.forkOf.providerTurnId,
+              planDir,
+              readOnly,
+              connection,
+              projectId,
+              cardThreadId: threadId,
+            })
+            if (res?.sessionId) {
+              forkedSessionId = res.sessionId
+              this.host.commit(projectId, (b) =>
+                patchThreadProps(b, threadId, (cur) => ({
+                  ...cur,
+                  agentSession: res.sessionId,
+                  agentProvider: connection.provider,
+                })),
+              )
+            }
+          } catch {
+            // Fall back to legacy context snippet if native fork is unsupported or session was pruned.
+          }
+          if (stopped()) return
+        }
+        if (!forkedSessionId) {
+          const earlier = settled(tp.messages.slice(0, idx - 1))
+          const fallback = [tp.context, earlier.length ? transcript(earlier) : ''].filter(Boolean).join('\n\n')
+          if (fallback) legacyForkContext = fallback
+        }
+      } else if (fresh && !forkedSessionId) {
+        // If a non-forked thread has pre-existing settled messages (e.g. imported), keep minimal fallback only if needed.
+        const earlier = settled(tp.messages.slice(0, idx - 1))
+        if (earlier.length) legacyForkContext = transcript(earlier)
+      }
+
+      // Explicit composer references only (subcards are never injected into the prompt).
+      const resolvedRefs = await this.resolveRefPaths(projectId, board, ask.refs)
+      if (stopped()) return
+      const message = formatUserTurnMessage({
+        message: ask.text,
+        refs: resolvedRefs,
+        quote: ask.quote,
+        legacyForkContext,
+      })
+
+      // The device this thread drives: the latest device card referenced in it, as that card shows it now.
+      const lastDeviceRef = [...tp.messages.slice(0, idx)].reverse().flatMap((m) => [...(m.refs ?? [])].reverse()).find((r) => r.device)
+      const device = lastDeviceRef ? (deviceRefOf(cardOf(board, lastDeviceRef.id)) ?? lastDeviceRef.device ?? null) : null
       const started = tp.agentThread
         ? await agent.send({
             thread: tp.agentThread,
@@ -517,10 +537,10 @@ export class Runner {
             provider: connection.provider,
             device,
           })
-      if (!this.active.has(replyId)) {
+      // Stopped while the agent was starting: cancel() already released the turn, so stop the agent run too.
+      if (stopped()) {
         void agent.cancel(started.threadId).catch(() => {})
-        if (isWriter) this.releaseWriter(projectId, replyId)
-        this.releaseFiles(replyId)
+        this.replayEarlyEvents()
         return
       }
       entry.agentThread = started.threadId
@@ -534,11 +554,14 @@ export class Runner {
           })),
         )
       }
-      this.ensurePolling(hasEvents ? WATCHDOG_MS : POLL_MS)
+      this.replayEarlyEvents(entry)
+      if (this.active.has(replyId)) this.ensurePolling(hasEvents ? WATCHDOG_MS : POLL_MS)
     } catch (e) {
+      if (stopped()) return
       this.active.delete(replyId)
       if (isWriter) this.releaseWriter(projectId, replyId)
       this.releaseFiles(replyId)
+      this.replayEarlyEvents()
       this.host.commit(projectId, (b) => failReply(b, threadId, replyId, e instanceof Error ? e.message : String(e)))
     }
   }
@@ -555,9 +578,9 @@ export class Runner {
       const agent = this.host.agent()
       for (const a of [...this.active.values()]) {
         if (!a.agentThread || !agent) continue
-        if (Date.now() - a.startedAt > TIMEOUT_MS) {
+        if (!a.waitingOnUser && Date.now() - a.lastEventAt > QUIET_TIMEOUT_MS) {
           void agent.cancel(a.agentThread).catch(() => {})
-          this.finish(a, undefined, 'The agent took longer than 10 minutes, so it was stopped.')
+          this.finish(a, undefined, 'The agent did nothing for 20 minutes, so it was stopped.')
           continue
         }
         let show: Show

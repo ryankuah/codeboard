@@ -48,7 +48,7 @@ export function soleImage(md: string): MarkdownImage | undefined {
 }
 
 /** Replace each image's link with `map(img)`; images it returns undefined for stay as they are. */
-export function rewriteMarkdownImages(md: string, map: (img: MarkdownImage) => string | undefined): string {
+function rewriteMarkdownImages(md: string, map: (img: MarkdownImage) => string | undefined): string {
   let out = ''
   let at = 0
   for (const img of markdownImages(md)) {
@@ -95,7 +95,7 @@ function segments(p: string): string[] {
 }
 
 /** Resolve `..` in a project-relative path; undefined when it climbs out of the project. */
-export function normalizeProjectPath(p: string): string | undefined {
+function normalizeProjectPath(p: string): string | undefined {
   const out: string[] = []
   for (const s of segments(p)) {
     if (s === '..') {
@@ -113,7 +113,7 @@ export function relativeLink(fromDir: string, toPath: string): string {
   let i = 0
   while (i < from.length && i < to.length - 1 && from[i] === to[i]) i++
   const rel = [...from.slice(i).map(() => '..'), ...to.slice(i)].join('/')
-  return encodeURI(rel)
+  return encodeURI(rel).replace(/\(/g, '%28').replace(/\)/g, '%29')
 }
 
 /** The project-relative path a relative link in a file in `fromDir` points at (undefined if it leaves the project). */
@@ -142,10 +142,12 @@ export function projectRelative(codebasePath: string | undefined, absPath: strin
  */
 export function docImageTarget(codebasePath: string | undefined, docAbs: string | undefined, src: string): string | undefined {
   const raw = src.trim()
+  if (!raw) return undefined
   if (/^[a-z][a-z0-9+.-]+:/i.test(raw) && !/^file:/i.test(raw)) return undefined
   const c = classifyImageSrc(raw)
   if (c.kind === 'remote' || c.kind === 'data') return undefined
   const p = c.kind === 'name' ? c.name : c.path
+  if (!p) return undefined
   if (isAbsolutePath(p)) return projectRelative(codebasePath, p)
   if (!codebasePath || !docAbs) return undefined
   const docDir = dirName(docAbs).replace(/\\/g, '/').replace(/\/+$/, '')
@@ -197,7 +199,7 @@ function titleOfImage(p: string): string {
 
 export type Rect = { x: number; y: number; w: number; h: number }
 export type ShapeDraft = Omit<DrawingShape, 'id' | 'createdAt'>
-export type ImageProps = { file?: string; annotations?: DrawingShape[]; annotationsHidden?: boolean }
+type ImageProps = { file?: string; annotations?: DrawingShape[]; annotationsHidden?: boolean }
 
 export function annotationsOf(card: Card | undefined): DrawingShape[] {
   const a = (card?.props as ImageProps | undefined)?.annotations
@@ -279,7 +281,10 @@ export function updateAnnotation(b: Board, cardId: string, id: string, patch: Pa
 }
 
 export function removeAnnotations(b: Board, cardId: string, ids: string[], now = Date.now()): Board {
+  if (!ids.length) return b
   const drop = new Set(ids)
+  const cur = b.cards.find((c) => c.id === cardId && c.kind === 'image')
+  if (!cur || !annotationsOf(cur).some((a) => drop.has(a.id))) return b
   return patchImageProps(b, cardId, (p) => {
     const annotations = (p.annotations ?? []).filter((a) => !drop.has(a.id))
     const next: ImageProps = { ...p, annotations }

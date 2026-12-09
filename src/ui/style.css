@@ -160,124 +160,11 @@ body {
   touch-action: none;
   user-select: none;
 }
-.layer {
-  position: absolute;
-  left: 0;
-  top: 0;
-  transform-origin: 0 0;
-}
-.layer.animating {
-  transition: transform 280ms cubic-bezier(0.3, 0, 0.2, 1);
-}
-.canvas-hint {
-  position: absolute;
-  inset: 45% 0 auto;
-  text-align: center;
-  color: var(--faint);
-  font-size: 13px;
-  pointer-events: none;
-}
-/* ─── Fixed 1100×800 Frames on the Board ─── */
-.frame {
-  position: absolute;
-  display: flex;
-  flex-direction: column;
-  background: #17181c;
-  border: 1px solid #30323a;
-  border-radius: 14px;
-  box-shadow: 0 18px 48px #0008;
-  overflow: hidden;
-}
-.frame-doc {
-  border-color: #4f3e2d;
-}
-.frame-html {
-  border-color: #364963;
-}
-.frame-fork {
-  border-color: #3d352e;
-  background: #16171b;
-}
-.frame.inert {
-  cursor: pointer;
-}
-.frame.inert:hover {
-  border-color: #545764;
-}
-.frame.inert .frame-inner {
-  pointer-events: none;
-  user-select: none;
-}
-.frame.inert.frame-thread,
-.frame.inert.frame-fork {
-  min-height: 200px;
-  max-height: 800px;
-}
-.frame.inert.frame-thread .composer,
-.frame.inert.frame-fork .composer {
-  display: none;
-}
-.frame.inert.frame-thread .chat-scroll,
-.frame.inert.frame-fork .chat-scroll {
-  overflow: hidden;
-  padding-bottom: 20px;
-}
-.frame.focused {
-  z-index: 6;
-  cursor: default;
-  user-select: text;
-  border: 0;
-  border-radius: 0;
-  box-shadow: none;
-  background: var(--bg);
-}
-.frame.selected {
-  border-color: var(--orange);
-  box-shadow: 0 0 0 4px rgba(242, 171, 116, 0.35), 0 18px 48px #0009;
-}
-.canvas.tool-focused {
-  cursor: default;
-  background-color: var(--bg);
-  background-image: none;
-}
-.canvas.tool-focused:not(.is-animating) .frame:not(.focused),
-.canvas.tool-focused:not(.is-animating) .draw-layer {
-  opacity: 0;
-  pointer-events: none;
-}
-.frame {
-  transition: opacity 180ms ease;
-}
-.crumb-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
-}
+
+/* ─── Breadcrumb & Card Header Helpers ─── */
 .crumb-sep {
   margin: 0 6px;
   color: var(--faint);
-}
-.frame-inner {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.frame-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 46px;
-  padding: 8px 14px;
-  background: #1c1d22;
-  border-bottom: 1px solid #282a32;
-  flex: none;
-}
-.frame-bar .action {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
 }
 .frame-title {
   display: inline-flex;
@@ -300,61 +187,7 @@ body {
   font-size: 12px;
   color: var(--orange);
 }
-.row-nav {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 4px;
-  background: #15161a;
-  border: 1px solid #2d2f38;
-  border-radius: 7px;
-}
-.row-pos {
-  font-size: 11.5px;
-  font-family: var(--mono);
-  color: var(--muted);
-  padding: 0 4px;
-}
-.frame-chat-wrap {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  justify-content: center;
-  background: var(--bg);
-}
-.frame-chat-wrap > .chat {
-  max-width: 780px;
-}
-.element-split {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 420px;
-}
-.frame-minimal {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 20px;
-  padding: 48px;
-  color: #e4e6ee;
-  font-size: 52px;
-  font-weight: 650;
-  letter-spacing: -0.8px;
-  text-align: center;
-  background: #1a1c21;
-  pointer-events: none;
-}
-.frame-minimal span {
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.msg-quote,
-.composer-quote span {
+.msg-quote {
   margin: 6px 0 0;
   padding: 4px 10px;
   border-left: 2px solid var(--orange);
@@ -403,13 +236,21 @@ body {
   font-size: 13.5px;
   line-height: 1.6;
 }
+/* A running or failed reply stacks its trace above its text (or the failure row); nothing in it may grow past the
+   message's width, so long one-line trace labels ellipsize instead of scrolling the chat sideways. */
 .msg.agent.running,
 .msg.agent.failed {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 8px;
+  min-width: 0;
   font-size: 13px;
   color: var(--muted);
+}
+.msg.agent.running > *,
+.msg.agent.failed > * {
+  min-width: 0;
 }
 .msg.agent.failed {
   color: #e3a59a;
@@ -484,7 +325,7 @@ html.block-dragging * {
     0 18px 44px #000a;
 }
 .block-ghost.out::before {
-  content: 'Let go to fork here';
+  content: 'Let go to make a card';
   position: absolute;
   left: -1.5px;
   bottom: calc(100% + 6px);
@@ -501,59 +342,13 @@ html.block-dragging * {
   opacity: 0.5;
 }
 
-.chat .composer {
-  display: block;
-  margin: 0 18px 16px;
-}
-.composer-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-}
-.composer-quote {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-.composer-quote span {
-  flex: 1;
-  margin: 0;
-}
-
-/* ─── Document view ─── */
-.artifact-layout {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 420px;
-}
-.artifact-doc {
-  overflow: auto;
-  padding: 28px 34px 64px;
-  background: var(--bg);
-}
+/* ─── Document title ─── */
 .artifact-title {
   max-width: calc(var(--doc-w, 708px) - 70px);
   margin: 0 auto 14px;
   font-size: 26px;
   font-weight: 650;
   letter-spacing: -0.4px;
-}
-.artifact-doc > .rich-body,
-.artifact-doc > .doc-editor,
-.artifact-doc-head {
-  max-width: calc(var(--doc-w, 708px) - 70px);
-  margin-left: auto;
-  margin-right: auto;
-}
-.artifact-doc > .rich-body {
-  font-size: 14px;
-  line-height: 1.65;
-}
-.artifact-doc .rich-body h2 {
-  font-size: 18px;
-  margin: 24px 0 6px;
 }
 /* ─── Menus and dialogs ─── */
 .menu {
@@ -615,9 +410,6 @@ html.block-dragging * {
 @media (max-width: 1050px) {
   .shell {
     grid-template-columns: 200px minmax(0, 1fr);
-  }
-  .artifact-layout {
-    grid-template-columns: minmax(0, 1fr) 340px;
   }
 }
 
@@ -853,29 +645,11 @@ button.side-twisty:hover {
   background: #3a2d24;
   color: #f4c19b;
 }
-.board-toolbar .tb-label {
-  padding: 0 9px;
-}
 .tb-sep {
   width: 1px;
   height: 18px;
   background: #34363e;
   margin: 0 4px;
-}
-.draw-opts {
-  position: absolute;
-  top: 58px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 12;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  background: rgba(29, 30, 34, 0.94);
-  border: 1px solid #353740;
-  border-radius: 999px;
-  box-shadow: 0 6px 18px #0007;
 }
 .swatch {
   width: 16px;
@@ -887,25 +661,6 @@ button.side-twisty:hover {
   border-color: #ffffff;
   transform: scale(1.15);
 }
-.width-btn {
-  width: 24px;
-  height: 20px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 5px;
-}
-.width-btn span {
-  width: 14px;
-  border-radius: 999px;
-  background: #cfd1d8;
-}
-.width-btn.on {
-  background: #3a2d24;
-}
-.width-btn.on span {
-  background: #f4c19b;
-}
 .draw-layer {
   position: absolute;
   left: 0;
@@ -916,85 +671,7 @@ button.side-twisty:hover {
   pointer-events: none;
 }
 
-/* ─── HTML Element & Media Cards ─── */
-.card.selected {
-  border-color: var(--orange);
-  box-shadow: 0 0 0 2px rgba(242, 171, 116, 0.35), 0 8px 22px #0007;
-}
-.html-card,
-.media-card {
-  position: relative;
-  padding: 0;
-  overflow: hidden;
-  background: #1a1c21;
-  border-color: #363a45;
-}
-.html-card {
-  border-color: #384a63;
-}
-.html-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  background: #20232a;
-  border-bottom: 1px solid #2d3038;
-}
-.html-card-head .card-title {
-  min-width: 0;
-  font-size: 12.5px;
-}
-.html-card-head .card-title span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.card-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-.mini-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid #3c404c;
-  font-size: 11px;
-  color: var(--text-soft);
-  background: #181a1f;
-}
-.mini-pill:hover {
-  border-color: #6b7285;
-  color: #fff;
-}
-.mini-pill.on {
-  border-color: #4f7f58;
-  background: #1d2d21;
-  color: #9be0a8;
-}
-.html-card-body {
-  width: 100%;
-  background: #141517;
-}
-.media-card-body {
-  width: 100%;
-  background: #111215;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-}
-.media-card-body img,
-.media-card-body video {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  display: block;
-}
+/* ─── HTML Element Stage & Code Editor Wrapper ─── */
 .el-iframe {
   width: 100%;
   height: 100%;
@@ -1005,100 +682,7 @@ button.side-twisty:hover {
 .el-iframe.passive {
   pointer-events: none;
 }
-.resize-handle {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  width: 16px;
-  height: 16px;
-  cursor: nwse-resize;
-}
-.resize-handle::after {
-  content: '';
-  position: absolute;
-  right: 4px;
-  bottom: 4px;
-  width: 7px;
-  height: 7px;
-  border-right: 2px solid #5c606d;
-  border-bottom: 2px solid #5c606d;
-}
-
-/* ─── Multi-Select Bar ─── */
-.sel-bar {
-  position: absolute;
-  bottom: 18px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 15;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px 6px 14px;
-  background: rgba(29, 30, 34, 0.96);
-  border: 1px solid #444753;
-  border-radius: 12px;
-  box-shadow: 0 12px 32px #000a;
-}
-.sel-count {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: #f4c19b;
-  margin-right: 4px;
-}
-.sel-bar .action {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.sel-menu-wrap {
-  position: relative;
-}
-.sel-thread-menu {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
-  min-width: 220px;
-  max-height: 240px;
-  overflow: auto;
-  padding: 4px;
-  background: #222327;
-  border: 1px solid #3e4046;
-  border-radius: 9px;
-  box-shadow: 0 14px 36px #000b;
-  display: grid;
-}
-.sel-thread-menu button {
-  text-align: left;
-  padding: 7px 10px;
-  border-radius: 6px;
-  font-size: 12.5px;
-  color: #dfe0e4;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sel-thread-menu button:hover {
-  background: #2f3035;
-}
-
-/* ─── Element Split View ─── */
-.view-bar-tools {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.file-pill {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--muted);
-  padding: 3px 8px;
-  background: #1c1d21;
-  border: 1px solid #2d2f36;
-  border-radius: 6px;
-}
-.element-stage,
-.media-stage {
+.element-stage {
   min-height: 0;
   height: 100%;
   width: 100%;
@@ -1106,27 +690,13 @@ button.side-twisty:hover {
   flex-direction: column;
   background: #141517;
   overflow: hidden;
+  /* HTML elements keep their card width in the full view. */
+  max-width: calc(var(--html-w, 880px) - 2px);
+  margin: 0 auto;
 }
 .el-iframe-full {
   flex: 1;
   min-height: 0;
-}
-/* HTML elements keep their card width in the full view. */
-.element-stage {
-  max-width: calc(var(--html-w, 880px) - 2px);
-  margin: 0 auto;
-}
-.media-stage {
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.media-stage img,
-.media-stage video {
-  max-width: 100%;
-  max-height: 100%;
-  border-radius: 8px;
-  box-shadow: 0 10px 30px #0008;
 }
 .code-editor-wrap {
   flex: 1;
@@ -1146,34 +716,6 @@ button.side-twisty:hover {
   color: var(--muted);
 }
 .code-editor-bar .action {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.code-editor {
-  flex: 1;
-  min-height: 0;
-  width: 100%;
-  padding: 16px;
-  border: 0;
-  outline: none;
-  resize: none;
-  background: #111215;
-  color: #e4e6ec;
-  font-family: var(--mono);
-  font-size: 12.5px;
-  line-height: 1.55;
-}
-.empty-side {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 24px;
-}
-.empty-side .action {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1364,6 +906,7 @@ button.ref-pill:hover {
   flex-direction: column;
   align-items: stretch;
   gap: 8px;
+  margin: 0 18px 16px;
   padding: 10px 10px 8px 14px;
 }
 .composer-input-row {
@@ -1785,52 +1328,8 @@ button.ref-pill:hover {
 .fork-prompt textarea:focus {
   border-color: #6b5241;
 }
-.forks-toggle-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 7px;
-  background: #1c1e23;
-  border: 1px solid #2e313a;
-  font-size: 12px;
-  font-weight: 500;
-  color: #c9ccd4;
-  flex: none;
-  white-space: nowrap;
-}
-.forks-toggle-btn:hover {
-  background: #252830;
-  border-color: #414552;
-  color: #ffffff;
-}
-.forks-toggle-btn.showing-hidden {
-  border-color: #5b4331;
-  color: #f4c19b;
-  background: #231d19;
-}
-.forks-toggle-btn.showing-hidden:hover {
-  border-color: var(--orange);
-  background: #2c231e;
-}
-.forks-toggle-btn.compact {
-  margin-left: auto;
-  padding: 3px 8px;
-  font-size: 11.5px;
-}
-.frame-fork-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
-  color: var(--muted);
-  padding: 2px 7px;
-  background: #141517;
-  border: 1px solid #2c2e36;
-  border-radius: 999px;
-}
 
-/* ─── React Flow Board, Custom Nodes, Handles & Artifact Solo Editing ─── */
+/* ─── React Flow Board & Custom Nodes ─── */
 .rf-board {
   position: relative;
   width: 100%;
@@ -1916,7 +1415,7 @@ button.ref-pill:hover {
   border-color: #3a3430;
 }
 /* Only the selected card scrolls; over the others the wheel pans the board. */
-.rf-card:not(.active) :is(.chat-scroll, .rf-doc-preview, .code-editor, .terminal-output) {
+.rf-card:not(.active) :is(.chat-scroll, .rf-doc-preview, .terminal-output) {
   overflow: hidden;
 }
 .rf-card-head {
@@ -1970,14 +1469,6 @@ button.ref-pill:hover {
   background: #2f323d;
   color: #ffffff;
 }
-.rf-pill-btn.accent {
-  background: #27201b;
-  border-color: #5b4331;
-  color: #f4c19b;
-}
-.rf-pill-btn.accent:hover {
-  border-color: var(--orange);
-}
 
 .rf-fork-quote {
   padding: 8px 12px 0;
@@ -2014,20 +1505,6 @@ button.ref-pill:hover {
 }
 .rf-board .react-flow__node :is(textarea, input) {
   user-select: text;
-}
-/* Edges attach to these, but cards aren't linked by dragging between them. */
-.rf-handle.react-flow__handle {
-  width: 6px;
-  height: 6px;
-  min-width: 0;
-  min-height: 0;
-  border: 0;
-  background: transparent;
-  opacity: 0;
-  pointer-events: none;
-}
-.rf-card.sized {
-  height: 100%;
 }
 .rf-card-chat {
   display: flex;
@@ -2429,7 +1906,7 @@ button.ref-pill:hover {
   overflow: visible;
   pointer-events: none;
 }
-.draw-svg .draw-hit {
+.draw-svg .draw-stroke {
   pointer-events: stroke;
   cursor: move;
 }
@@ -2464,7 +1941,10 @@ button.ref-pill:hover {
   visibility: hidden;
   pointer-events: none;
 }
-.draw-text-editor {
+.draw-text-input {
+  display: block;
+  margin: 0;
+  padding: 0;
   overflow: hidden;
   border: 0;
   outline: 1px dashed rgba(242, 171, 116, 0.6);
@@ -2474,6 +1954,10 @@ button.ref-pill:hover {
   resize: none;
   caret-color: var(--orange);
   cursor: text;
+}
+.draw-text-input:focus-visible {
+  outline: 1px dashed rgba(242, 171, 116, 0.6);
+  outline-offset: 4px;
 }
 .rf-board.tool-select .react-flow__pane {
   cursor: default;
@@ -2532,7 +2016,9 @@ button.ref-pill:hover {
 }
 .sel-count {
   font-size: 12px;
+  font-weight: 600;
   color: var(--muted);
+  margin-right: 4px;
   white-space: nowrap;
 }
 .selection-bar .action {
@@ -2556,6 +2042,7 @@ button.ref-pill:hover {
   border: 1px solid #3e4046;
   border-radius: 9px;
   box-shadow: 0 14px 40px #0009;
+  display: grid;
 }
 .sel-thread-menu button {
   display: block;
@@ -2564,6 +2051,7 @@ button.ref-pill:hover {
   border-radius: 6px;
   text-align: left;
   font-size: 12.5px;
+  color: #dfe0e4;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2595,15 +2083,6 @@ button.ref-pill:hover {
   color: #f7cba7;
   font-size: 12px;
   pointer-events: none;
-}
-.draw-text-editor:focus-visible {
-  outline: 1px dashed rgba(242, 171, 116, 0.6);
-  outline-offset: 4px;
-}
-.draw-text-editor {
-  display: block;
-  padding: 0;
-  margin: 0;
 }
 /* Lines between cards always run beneath the cards (even from a selected, raised card). */
 .rf-board .react-flow__edges {
@@ -3206,17 +2685,7 @@ button.ref-pill:hover {
   background: rgba(229, 115, 107, 0.12);
 }
 
-/* Streaming reply & Changed files chips */
-.msg.agent.running {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.running-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
+/* Changed files chips */
 .changed-files {
   display: flex;
   flex-wrap: wrap;
@@ -4195,7 +3664,7 @@ button.ref-pill:hover {
   width: 100%;
   height: 720px;
   background: #0f1013;
-  color: var(--ink, #e8e9ec);
+  color: var(--ink);
 }
 .rf-card.sized .device-card {
   flex: 1;
@@ -4302,7 +3771,7 @@ button.ref-pill:hover {
   padding: 24px;
   text-align: center;
   font-size: 13px;
-  color: var(--ink, #e8e9ec);
+  color: var(--ink);
 }
 .device-empty-icon.warn {
   color: #e9c46a;
@@ -4393,7 +3862,7 @@ button.ref-pill:hover {
   border-radius: 6px;
   text-align: left;
   font-size: 13px;
-  color: var(--ink, #e8e9ec);
+  color: var(--ink);
 }
 .device-row:hover,
 .device-row:focus-visible {
@@ -4582,16 +4051,6 @@ button.ref-pill:hover {
 }
 .code-file-editor .cm-editor {
   height: 100%;
-}
-.file-frame {
-  flex: 1;
-  width: 100%;
-  min-height: 0;
-  border: 0;
-  background: #2b2c30;
-}
-.file-frame.passive {
-  pointer-events: none;
 }
 .sheet-grid {
   flex: 1;
@@ -5005,6 +4464,7 @@ button.ref-pill:hover {
   position: relative;
   flex: 1;
   min-height: 0;
+  background: #0e0f12;
 }
 .image-editor-tools {
   display: flex;
@@ -5058,9 +4518,6 @@ button.ref-pill:hover {
   color: inherit;
   background: #121316;
   font: inherit;
-}
-.image-editor-body {
-  background: #0e0f12;
 }
 .image-editor-source {
   display: block;

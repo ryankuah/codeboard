@@ -38,7 +38,8 @@ async function rendererPackages() {
             const rest = abs.slice(at + '/node_modules/'.length).split('/')
             const name = rest[0].startsWith('@') ? `${rest[0]}/${rest[1]}` : rest[0]
             const pkgRoot = abs.slice(0, at + '/node_modules/'.length) + name
-            if (pkgRoot.startsWith(root.split(sep).join('/'))) roots.add(relative(root, pkgRoot))
+            const rootSlash = root.split(sep).join('/')
+            if (pkgRoot.startsWith(`${rootSlash}/`)) roots.add(relative(root, pkgRoot))
           }
         }
       }
@@ -68,17 +69,19 @@ function mainPackages() {
 }
 
 function licenseText(dir) {
-  const files = readdirSync(dir).filter((f) => /^(licen[cs]e|copying|unlicense)([.-].*)?$/i.test(f))
+  const files = readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && /^(licen[cs]e|copying|unlicense)([.-].*)?$/i.test(e.name))
+    .map((e) => e.name)
   // Prefer LICENSE over LICENSE-THIRD-PARTY and the like.
-  files.sort((a, b) => a.length - b.length)
+  files.sort((a, b) => a.length - b.length || a.localeCompare(b))
   return files.length ? readFileSync(join(dir, files[0]), 'utf8').replace(/\r\n/g, '\n').trim() : ''
 }
 
 function info(rel) {
   const dir = join(root, rel)
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
-  let license = pkg.license ?? (Array.isArray(pkg.licenses) ? pkg.licenses.map((l) => l.type ?? l).join(' OR ') : 'UNKNOWN')
-  if (typeof license === 'object') license = license.type ?? 'UNKNOWN'
+  let license = pkg.license ?? (Array.isArray(pkg.licenses) ? pkg.licenses.map((l) => l?.type ?? l).join(' OR ') : 'UNKNOWN')
+  if (license && typeof license === 'object') license = license.type ?? 'UNKNOWN'
   const repo = typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url
   const url = (pkg.homepage || repo || '')
     .replace(/^git\+/, '')

@@ -4,25 +4,10 @@
 import React, { useEffect, useId, useRef } from 'react'
 import { SuperDoc } from 'superdoc'
 import 'superdoc/style.layered.css'
+import { base64ToBytes, blobToBase64 } from './file-doc'
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
-function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
-  const bin = atob(b64)
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
-}
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await blob.arrayBuffer())
-  let bin = ''
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-  return btoa(bin)
-}
-
-// When SuperDoc can't export a document it emits "exception" and returns the bytes it was opened with, which would
-// silently write the old document over the user's edits. Treat that as a failed save so the card says so.
 // A save the card starts as it closes (the unmount flush) still needs the editor, so a closed editor stays alive
 // briefly and until any export in flight has finished; only then is it destroyed.
 const CLOSE_GRACE_MS = 1500
@@ -39,6 +24,8 @@ async function exportDocx(inst: Instance): Promise<string> {
   }
 }
 
+// When SuperDoc can't export a document it emits "exception" and returns the bytes it was opened with, which would
+// silently write the old document over the user's edits. Treat that as a failed save so the card says so.
 async function exportFrom(sd: SuperDoc): Promise<string> {
   let failure: unknown
   const onException = (payload: { error?: unknown }) => {
@@ -76,7 +63,6 @@ export default function DocxEditor({
   // SuperDoc 1.x takes the toolbar as an element id.
   const toolbarId = `docx-toolbar-${useId().replace(/[^\w-]/g, '')}`
   const host = useRef<HTMLDivElement>(null)
-  const sdRef = useRef<SuperDoc | null>(null)
   const instRef = useRef<Instance | null>(null)
   // SuperDoc throws if its mode is changed before it reports ready.
   const readyRef = useRef(false)
@@ -112,7 +98,7 @@ export default function DocxEditor({
       zoom: { mode: 'fit-width', initial: 65, fitWidth: { min: 25, max: 100, padding: 28 } },
       modules: { toolbar: { responsiveToContainer: true } },
       onReady: () => {
-        if (sdRef.current !== sd) return
+        if (instRef.current?.sd !== sd) return
         readyRef.current = true
         // The card may have been activated or deactivated while the document loaded.
         if (latest.current.editable !== startEditable) sd.setDocumentMode(latest.current.editable ? 'editing' : 'viewing')
@@ -120,16 +106,14 @@ export default function DocxEditor({
         window.setTimeout(() => (ready = true), 300)
       },
       onEditorUpdate: () => {
-        if (!ready || !instRef.current || instRef.current.sd !== sd) return
+        if (!ready || instRef.current?.sd !== sd) return
         const inst = instRef.current
         onChangeRef.current(() => exportDocx(inst))
       },
     })
     const inst: Instance = { sd, destroyed: false, exporting: null }
     instRef.current = inst
-    sdRef.current = sd
     return () => {
-      sdRef.current = null
       readyRef.current = false
       if (instRef.current === inst) instRef.current = null
       const destroy = () => {
@@ -145,7 +129,7 @@ export default function DocxEditor({
   }, [version])
 
   useEffect(() => {
-    if (readyRef.current) sdRef.current?.setDocumentMode(editable ? 'editing' : 'viewing')
+    if (readyRef.current) instRef.current?.sd.setDocumentMode(editable ? 'editing' : 'viewing')
   }, [editable])
 
   return (

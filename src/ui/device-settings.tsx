@@ -1,7 +1,7 @@
 // Settings → Devices: toolchain status with fix hints, pinned tool versions, hub status with Restart,
 // whether agents may drive devices, and an optional default device. Layout follows T3 Code's
 // DeviceSourcesSettings / DeviceToolVersions, rebuilt with Codeboard's settings styles.
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Loader2, RefreshCw, TriangleAlert, X } from 'lucide-react'
 import { devicesBridge } from './bridge'
 import type { DeviceHubStatus, DeviceInfo, DeviceSettings, DeviceToolchain } from './bridge'
@@ -34,6 +34,14 @@ export function DeviceSettingsPanel() {
   const [loading, setLoading] = useState(false)
   const [restarting, setRestarting] = useState(false)
   const [error, setError] = useState('')
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const refresh = useCallback(async () => {
     if (!devicesBridge.available()) return
@@ -41,6 +49,7 @@ export function DeviceSettingsPanel() {
     setError('')
     try {
       const st = await devicesBridge.status()
+      if (!mounted.current) return
       setToolchain(st.toolchain)
       setHub(st.hub)
       setSettings(st.settings)
@@ -48,34 +57,41 @@ export function DeviceSettingsPanel() {
       // Listing devices starts the hub, so only list once something can run.
       if ((st.toolchain.ios.available || st.toolchain.android.available) && st.hub.state === 'running') {
         const r = await devicesBridge.list()
+        if (!mounted.current) return
         setDevices(r.devices)
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (mounted.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
     void refresh()
     return devicesBridge.onEvent((ev) => {
-      if (ev.type !== 'hub') return
+      if (!mounted.current || ev.type !== 'hub') return
       setHub(ev.status)
-      if (ev.status.state === 'running') void devicesBridge.list().then((r) => setDevices(r.devices)).catch(() => {})
+      if (ev.status.state === 'running') {
+        void devicesBridge
+          .list()
+          .then((r) => mounted.current && setDevices(r.devices))
+          .catch(() => {})
+      }
     })
   }, [refresh])
 
   const save = async (patch: Partial<DeviceSettings>) => {
     try {
       const next = await devicesBridge.setSettings(patch)
+      if (!mounted.current) return
       setSettings(next)
       if ('androidSdkPath' in patch) {
         const st = await devicesBridge.status()
-        setToolchain(st.toolchain)
+        if (mounted.current) setToolchain(st.toolchain)
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e))
     }
   }
 
@@ -85,16 +101,26 @@ export function DeviceSettingsPanel() {
     try {
       await devicesBridge.restartHub()
       const r = await devicesBridge.list()
-      setDevices(r.devices)
+      if (mounted.current) setDevices(r.devices)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setRestarting(false)
+      if (mounted.current) setRestarting(false)
     }
   }
 
   if (!devicesBridge.available()) return <p className="connection-hint">Devices are only available in the desktop app.</p>
   if (!toolchain || !settings) {
+    if (error) {
+      return (
+        <div className="device-settings" aria-label="Device settings">
+          <p className="connerr" role="alert">{error}</p>
+          <button type="button" className="action secondary device-refresh" onClick={() => void refresh()} disabled={loading}>
+            <RefreshCw size={12} className={loading ? 'spin' : ''} /> Recheck tools
+          </button>
+        </div>
+      )
+    }
     return (
       <p className="connection-progress" role="status">
         <Loader2 size={13} className="spin" /> Checking device tools…
@@ -132,7 +158,7 @@ export function DeviceSettingsPanel() {
               placeholder={a.sdkPath || a.candidates[a.candidates.length - 2] || '~/Library/Android/sdk'}
               onChange={(e) => setSdkDraft(e.target.value)}
               onBlur={() => sdkDraft !== settings.androidSdkPath && void save({ androidSdkPath: sdkDraft })}
-              onKeyDown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
             />
             <small className="device-fix">
               {a.sdkPath ? `Using ${a.sdkPath} (${a.sdkSource})` : 'Not found. Leave empty to auto-detect from ANDROID_HOME or ~/Library/Android/sdk.'}
@@ -211,7 +237,7 @@ export function DeviceSettingsPanel() {
                     {d.name} · {d.version}
                   </option>
                 ))}
-              {settings.defaultDeviceId && !devices.some((d) => d.id === settings.defaultDeviceId) && (
+              {settings.defaultDeviceId && !devices.some((d) => d.supported && d.id === settings.defaultDeviceId) && (
                 <option value={settings.defaultDeviceId}>{settings.defaultDeviceId}</option>
               )}
             </select>

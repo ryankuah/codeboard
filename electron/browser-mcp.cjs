@@ -3,6 +3,7 @@
 // Binds strictly to 127.0.0.1 with per-thread Bearer tokens (plus a default launch token).
 const crypto = require('node:crypto')
 const http = require('node:http')
+const path = require('node:path')
 
 const MAX_BODY_BYTES = 1024 * 1024
 
@@ -200,16 +201,22 @@ function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let bytes = 0
+    let tooLarge = false
     req.on('data', (chunk) => {
+      if (tooLarge) return
       bytes += chunk.length
       if (bytes > MAX_BODY_BYTES) {
-        reject(new Error('Request body too large'))
-        req.destroy()
+        tooLarge = true
+        chunks.length = 0
+        const err = new Error('Request body too large')
+        err.statusCode = 413
+        reject(err)
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
+      if (tooLarge) return
       const raw = Buffer.concat(chunks).toString('utf8').trim()
       if (!raw) return resolve(null)
       try {
@@ -259,7 +266,7 @@ function createBrowserMcpServer(browserOps, extra = {}) {
       if (!fileText) throw new Error('File reading is not available.')
       const raw = String(args.path || '').trim()
       if (!raw) throw new Error('path is required')
-      const abs = require('node:path').isAbsolute(raw) || !ctx.codebasePath ? raw : require('node:path').join(ctx.codebasePath, raw)
+      const abs = path.isAbsolute(raw) || !ctx.codebasePath ? raw : path.join(ctx.codebasePath, raw)
       const value = await fileText({ path: abs, offset: args.offset, limit: args.limit })
       const header = `${value.path} · characters ${value.offset}-${value.offset + value.text.length} of ${value.total}${value.hasMore ? ' (more: call again with a higher offset)' : ''}`
       return { content: [{ type: 'text', text: `${header}\n\n${value.text}` }] }
@@ -313,6 +320,7 @@ function createBrowserMcpServer(browserOps, extra = {}) {
     }
     if (name === 'browser_open') {
       const res = await browserOps.requestOpenCard({
+        projectId: ctx.projectId,
         url: args.url,
         title: args.title,
         viewportPreset: args.viewportPreset,
@@ -402,12 +410,12 @@ function createBrowserMcpServer(browserOps, extra = {}) {
     try {
       payload = await readJsonBody(req)
     } catch (err) {
-      res.writeHead(400, { 'content-type': 'application/json' })
+      res.writeHead(err.statusCode || 400, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: err.message } }))
       return
     }
 
-    if (Array.isArray(payload)) {
+    if (Array.isArray(payload) && payload.length > 0) {
       const replies = (await Promise.all(payload.map((m) => handleRpc(m, ctx)))).filter(Boolean)
       if (!replies.length) {
         res.writeHead(202, { 'mcp-session-id': sessionId })
@@ -433,7 +441,14 @@ function createBrowserMcpServer(browserOps, extra = {}) {
     async start() {
       if (server) return this.getConfig()
       server = http.createServer((req, res) => {
-        void handler(req, res)
+        void handler(req, res).catch((err) => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: err?.message || 'Internal error' } }))
+          } else {
+            res.end()
+          }
+        })
       })
       await new Promise((resolve, reject) => {
         server.once('error', reject)
@@ -448,7 +463,9 @@ function createBrowserMcpServer(browserOps, extra = {}) {
       const s = server
       server = null
       port = 0
-      await new Promise((resolve) => s.close(resolve))
+      const closed = new Promise((resolve) => s.close(resolve))
+      s.closeAllConnections?.()
+      await closed
     },
     getConfig(ctx) {
       if (!server || !port) return null
@@ -475,18 +492,9 @@ function createBrowserMcpServer(browserOps, extra = {}) {
           url,
           headers: { Authorization: `Bearer ${token}` },
         },
-        claudeMcpConfigJson: JSON.stringify({
-          mcpServers: {
-            codeboard: {
-              type: 'http',
-              url,
-              headers: { Authorization: `Bearer ${token}` },
-            },
-          },
-        }),
       }
     },
   }
 }
 
-module.exports = { createBrowserMcpServer, MCP_INSTRUCTIONS, TOOLS }
+module.exports = { createBrowserMcpServer }

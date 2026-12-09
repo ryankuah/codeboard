@@ -17,7 +17,7 @@ export function parseReply(raw: string): Reply {
     const fenced = /^```(?:html|htm)?\n([\s\S]*?)\n```$/i.exec(body)
     if (fenced) body = fenced[1].trim()
     const htmlTitle = /<title>([^<]+)<\/title>/i.exec(body)?.[1] ?? /<h[12][^>]*>([^<]+)<\/h[12]>/i.exec(body)?.[1]
-    const title = (hm[1] || htmlTitle || 'Interactive Element').replace(/^["“]|["”]$/g, '').trim()
+    const title = (hm[1] || htmlTitle || '').replace(/^["“]|["”]$/g, '').trim() || 'Interactive Element'
     const text = (src.slice(0, hm.index) + src.slice(hm.index + hm[0].length)).replace(/\n{3,}/g, '\n\n').trim()
     return { text, artifact: body ? { kind: 'html', title, body } : undefined }
   }
@@ -26,10 +26,10 @@ export function parseReply(raw: string): Reply {
   if (!m) return { text: src.trim() }
   let body = m[2].trim()
   // Tolerate the artifact wrapped in a ```markdown fence.
-  const fenced = /^```(?:markdown|md)?\n([\s\S]*?)\n```$/.exec(body)
+  const fenced = /^```(?:markdown|md)?\n([\s\S]*?)\n```$/i.exec(body)
   if (fenced) body = fenced[1].trim()
   const heading = /^#\s+(.+)$/m.exec(body)?.[1]
-  const title = (m[1] || heading || 'Untitled').replace(/^["“]|["”]$/g, '').trim()
+  const title = (m[1] || heading || '').replace(/^["“]|["”]$/g, '').trim() || 'Untitled'
   const text = (src.slice(0, m.index) + src.slice(m.index + m[0].length)).replace(/\n{3,}/g, '\n\n').trim()
   return { text, artifact: body ? { kind: 'doc', title, body } : undefined }
 }

@@ -11,6 +11,7 @@ const fs = require('node:fs')
 const net = require('node:net')
 const os = require('node:os')
 const path = require('node:path')
+const { writeAtomic } = require('./card-files.cjs')
 
 const DEVICE_SCHEME = 'codeboard-device'
 const HUB_PACKAGE = 'expo-device-hub'
@@ -113,6 +114,7 @@ function reserveLoopbackPort() {
 }
 
 function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
     return true
@@ -156,6 +158,7 @@ function createDeviceManager(opts) {
   /** @type {{ child: import('node:child_process').ChildProcess, origin: string, token: string, startedAt: number } | null} */
   let hub = null
   let hubStarting = null
+  let spawningChild = null
   let hubStatus = { state: 'stopped', error: '' }
   let stopping = false
   const inputs = new Map() // deviceId -> { ws, refs, admitted, screen, platform }
@@ -168,10 +171,7 @@ function createDeviceManager(opts) {
     }
   }
   function writeJson(file, value, mode) {
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    const tmp = `${file}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), mode ? { mode } : undefined)
-    fs.renameSync(tmp, file)
+    writeAtomic(file, JSON.stringify(value, null, 2), mode ? { mode } : undefined)
   }
   function setHubStatus(next) {
     hubStatus = { ...hubStatus, ...next }
@@ -256,7 +256,7 @@ function createDeviceManager(opts) {
   // Check the recorded PID, its start time and its command line before killing: the PID may be recycled.
   async function reapStaleHub() {
     const prev = readJson(hubStatePath)
-    if (!prev?.pid) return false
+    if (!Number.isInteger(prev?.pid) || prev.pid <= 0) return false
     let reaped = false
     if (isAlive(prev.pid)) {
       const [started, command] = await Promise.all([processStartTime(prev.pid), processCommand(prev.pid)])
@@ -288,9 +288,12 @@ function createDeviceManager(opts) {
     return env
   }
 
-  async function waitReady(origin, child) {
+  async function waitReady(origin, child, getSpawnError) {
     const deadline = Date.now() + HUB_READY_TIMEOUT_MS
     while (Date.now() < deadline) {
+      if (stopping) throw new Error('The device hub was stopped during startup.')
+      const spawnErr = getSpawnError()
+      if (spawnErr) throw spawnErr
       if (child.exitCode !== null) throw new Error(`The device hub exited during startup (code ${child.exitCode}).`)
       try {
         const res = await fetch(`${origin}/readyz`, { signal: AbortSignal.timeout(2000) })
@@ -307,6 +310,7 @@ function createDeviceManager(opts) {
     const pkg = packageInfo(HUB_PACKAGE, HUB_ENTRY)
     if (!pkg.installed) throw new Error(`${HUB_PACKAGE} is not installed. Run npm install.`)
     await reapStaleHub()
+    if (stopping) throw new Error('The device hub was stopped during startup.')
     fs.mkdirSync(hubDir, { recursive: true, mode: 0o700 })
     const port = await reserveLoopbackPort()
     const origin = `http://127.0.0.1:${port}`
@@ -321,6 +325,11 @@ function createDeviceManager(opts) {
       ...(platform === 'darwin' ? [] : ['--platform', 'android']),
     ]
     const child = spawn(nodePath, args, { env: hubEnv(), cwd: stateDir, stdio: ['ignore', 'pipe', 'pipe'], shell: false })
+    spawningChild = child
+    let spawnErr = null
+    child.on('error', (err) => {
+      spawnErr = err
+    })
     let tokenResolve
     const tokenPromise = new Promise((r) => (tokenResolve = r))
     let tail = ''
@@ -334,12 +343,16 @@ function createDeviceManager(opts) {
     child.stdout.on('data', onData)
     child.stderr.on('data', onData)
     const startedAt = Date.now()
+    let tokenTimer = null
     try {
-      await waitReady(origin, child)
+      await waitReady(origin, child, () => spawnErr)
       const token = await Promise.race([
         tokenPromise,
-        new Promise((_, reject) => setTimeout(() => reject(new Error("The device hub did not print a session token.")), HUB_READY_TIMEOUT_MS)),
+        new Promise((_, reject) => {
+          tokenTimer = setTimeout(() => reject(new Error('The device hub did not print a session token.')), HUB_READY_TIMEOUT_MS)
+        }),
       ])
+      if (stopping) throw new Error('The device hub was stopped during startup.')
       const startTime = await processStartTime(child.pid)
       writeJson(hubStatePath, { pid: child.pid, port, entryPath: pkg.entryPath, startTime })
       const h = { child, origin, token, startedAt, tail: () => tail }
@@ -363,6 +376,9 @@ function createDeviceManager(opts) {
       }
       const detail = lastLine(tail)
       throw new Error(`${err instanceof Error ? err.message : String(err)}${detail ? ` ${detail}` : ''}`)
+    } finally {
+      if (tokenTimer) clearTimeout(tokenTimer)
+      if (spawningChild === child) spawningChild = null
     }
   }
 
@@ -377,12 +393,20 @@ function createDeviceManager(opts) {
     setHubStatus({ state: 'starting', error: '' })
     hubStarting = spawnHub()
       .then((h) => {
+        if (stopping) {
+          try {
+            h.child.kill('SIGTERM')
+          } catch {
+            /* ignore */
+          }
+          throw new Error('The device hub was stopped during startup.')
+        }
         hub = h
         setHubStatus({ state: 'running', error: '', startedAt: h.startedAt })
         return h
       })
       .catch((err) => {
-        setHubStatus({ state: 'error', error: err instanceof Error ? err.message : String(err) })
+        if (!stopping) setHubStatus({ state: 'error', error: err instanceof Error ? err.message : String(err) })
         throw err
       })
       .finally(() => {
@@ -430,14 +454,17 @@ function createDeviceManager(opts) {
   function stopHubNow() {
     stopping = true
     closeAllInputs()
-    if (hub?.child.exitCode === null) {
-      try {
-        hub.child.kill('SIGTERM')
-      } catch {
-        /* ignore */
+    for (const proc of [hub?.child, spawningChild]) {
+      if (proc && proc.exitCode === null) {
+        try {
+          proc.kill('SIGTERM')
+        } catch {
+          /* ignore */
+        }
       }
     }
     hub = null
+    spawningChild = null
     try {
       fs.rmSync(hubStatePath, { force: true })
     } catch {
@@ -521,7 +548,8 @@ function createDeviceManager(opts) {
     return out
   }
 
-  function checkDevice({ id, platform: p }) {
+  function checkDevice(device) {
+    const { id, platform: p } = device && typeof device === 'object' ? device : {}
     if (typeof id !== 'string' || !DEVICE_ID.test(id)) throw new Error('Invalid device id')
     if (p !== 'ios' && p !== 'android') throw new Error('Invalid platform')
   }
@@ -580,9 +608,10 @@ function createDeviceManager(opts) {
       return new Response('Bad Request', { status: 400 })
     }
     if (parsed.hostname !== 'hub' || !isStreamPathAllowed(parsed.pathname)) return new Response('Not Found', { status: 404 })
-    if (!hub) return new Response('Device hub is not running', { status: 503 })
+    const h = hub
+    if (!h) return new Response('Device hub is not running', { status: 503 })
     try {
-      const res = await fetch(`${hub.origin}${parsed.pathname}`, { headers: { authorization: `Bearer ${hub.token}` }, signal })
+      const res = await fetch(`${h.origin}${parsed.pathname}`, { headers: { authorization: `Bearer ${h.token}` }, signal })
       const headers = new Headers()
       const type = res.headers.get('content-type')
       if (type) headers.set('content-type', type)
@@ -646,8 +675,11 @@ function createDeviceManager(opts) {
         headers: { authorization: `Bearer ${h.token}` },
         signal: AbortSignal.timeout(2000),
       })
-      await prime.body?.getReader().read()
-      await prime.body?.cancel().catch(() => {})
+      const reader = prime.body?.getReader()
+      if (reader) {
+        await reader.read()
+        await reader.cancel().catch(() => {})
+      }
     } catch {
       /* best effort */
     }
@@ -699,12 +731,20 @@ function createDeviceManager(opts) {
     if (existing) {
       existing.refs++
       if (existing.screen) emit({ type: 'screen', deviceId, screen: existing.screen })
-      emit({ type: 'input', deviceId, connected: Boolean(existing.admitted) })
+      emit({ type: 'input', deviceId, connected: Boolean(existing.admitted && !existing.screen?.inputUnavailable) })
       return { ok: true }
     }
     const entry = { ws: null, refs: 1, admitted: false, screen: null, closed: false, retry: null }
     inputs.set(deviceId, entry)
-    await openSocket(entry, deviceId)
+    try {
+      await openSocket(entry, deviceId)
+    } catch (err) {
+      if (inputs.get(deviceId) === entry) {
+        inputs.delete(deviceId)
+        entry.closed = true
+      }
+      throw err
+    }
     return { ok: true }
   }
 
@@ -778,6 +818,7 @@ function createDeviceManager(opts) {
     const configPath = path.join(agentDir, 'pins', `${key}.json`)
     const pin = ctx.device.platform === 'ios' ? { platform: 'ios', udid: ctx.device.id } : { platform: 'android', serial: ctx.device.id }
     writeJson(configPath, { devicePin: pin }, 0o600)
+    const sdkRoot = androidSdk().root
     const env = {
       ...nodeEnv,
       AGENT_DEVICE_CONFIG: configPath,
@@ -785,7 +826,7 @@ function createDeviceManager(opts) {
       AGENT_DEVICE_STATE_DIR: path.join(agentDir, 'state'),
       AGENT_DEVICE_NO_UPDATE_NOTIFIER: '1',
       AGENT_DEVICE_PLATFORM: ctx.device.platform,
-      ...(androidSdk().root ? { ANDROID_HOME: androidSdk().root } : {}),
+      ...(sdkRoot ? { ANDROID_HOME: sdkRoot } : {}),
     }
     return { name: 'agent_device', command: nodePath, args: [pkg.entryPath, 'mcp'], env }
   }
@@ -839,8 +880,11 @@ function createDeviceManager(opts) {
     stopHub,
     stopHubNow,
     reapStaleHub,
-    /** PID of the running hub (never its URL or token), or null. */
-    _hubState: () => (hub ? { pid: hub.child.pid } : null),
+    /** PID of the running or starting hub (never its URL or token), or null. */
+    _hubState: () => {
+      const proc = hub?.child || spawningChild
+      return proc?.pid ? { pid: proc.pid } : null
+    },
   }
 }
 
@@ -859,10 +903,11 @@ function serveDevices(manager) {
   ipcMain.handle('devices', async (_event, op, args) => {
     try {
       if (!OPS.has(String(op))) throw new Error(`Unknown devices op: ${op}`)
-      const value = await manager[op](args ?? {})
+      const payload = args && typeof args === 'object' ? args : {}
+      const value = await manager[op](payload)
       return { ok: true, value }
     } catch (e) {
-      return { ok: false, error: e instanceof Error ? redactToken(e.message) : String(e) }
+      return { ok: false, error: redactToken(e instanceof Error ? e.message : String(e)) }
     }
   })
 }

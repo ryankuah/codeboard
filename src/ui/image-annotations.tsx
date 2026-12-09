@@ -7,7 +7,7 @@ import type { DrawingShape } from '../core/model'
 import { TEXT_LINE, arrowHead, smoothPath, textBox } from './drawing-export'
 
 /** One mark as SVG, in the coordinates it's given. */
-export function MarkSvg({ s }: { s: DrawingShape }) {
+function MarkSvg({ s }: { s: DrawingShape }) {
   const stroke = { stroke: s.color, strokeWidth: s.strokeWidth, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, fill: 'none' }
   if (s.kind === 'freehand' && s.points?.length) return <path d={smoothPath(s.points)} {...stroke} />
   if (s.kind === 'rect') return <rect x={s.x} y={s.y} width={Math.abs(s.w ?? 0)} height={Math.abs(s.h ?? 0)} {...stroke} />
@@ -74,20 +74,19 @@ export function AnnotationLayer({
 function cardStore<T>() {
   let value: { cardId: string; value: T } | null = null
   const subs = new Set<() => void>()
+  const subscribe = (f: () => void) => {
+    subs.add(f)
+    return () => {
+      subs.delete(f)
+    }
+  }
   return {
     set(next: { cardId: string; value: T } | null) {
       value = next
       for (const f of subs) f()
     },
-    get: () => value,
     use(cardId: string): T | null {
-      return useSyncExternalStore(
-        (f) => {
-          subs.add(f)
-          return () => subs.delete(f)
-        },
-        () => (value?.cardId === cardId ? value.value : null),
-      )
+      return useSyncExternalStore(subscribe, () => (value?.cardId === cardId ? value.value : null))
     },
   }
 }

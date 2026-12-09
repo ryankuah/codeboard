@@ -1,11 +1,10 @@
-// Read-only renderer for Plan and Context HTML: tables, images, video, charts (bar, timeline, flow),
-// sandboxed live widgets and links between sections. There is no editing here: every change to a
-// plan comes from an agent run or a structural action.
+// Read-only renderer for Markdown/HTML replies and reasoning traces: tables, images, video,
+// charts (bar, timeline, flow), sandboxed live widgets, file links, and section references.
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Lexer } from 'marked'
 import { ArrowRight, Code2, ExternalLink, Maximize2, Play, RefreshCw, X } from 'lucide-react'
 import { ensureHtmlBody, parseVideoUrl, sectionIdFromHref } from '../core/html'
-import { boardStore, openFilePath } from './bridge'
+import { boardStore, openExternalUrl, openFilePath } from './bridge'
 
 type RenderEnv = {
   boardId: string
@@ -160,7 +159,7 @@ export function resolveAssetUrl(boardId: string, src: string): string {
   return `board-asset://${encodeURIComponent(boardId)}/${encodeURIComponent(clean)}`
 }
 
-export function LiveHtmlWidget({
+function LiveHtmlWidget({
   boardId,
   title,
   asset,
@@ -180,23 +179,32 @@ export function LiveHtmlWidget({
   const [showCode, setShowCode] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
   const frameRef = useRef<HTMLIFrameElement>(null)
+  const largeFrameRef = useRef<HTMLIFrameElement>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
 
   useEffect(() => {
     function onMsg(event: MessageEvent) {
-      const win = frameRef.current?.contentWindow
-      if (!win || event.source !== win || !event.data?.codeboard) return
-      if (typeof event.data.height === 'number' && event.data.height > 0) {
+      const inlineWin = frameRef.current?.contentWindow
+      const largeWin = largeFrameRef.current?.contentWindow
+      const win = event.source === inlineWin ? inlineWin : event.source === largeWin ? largeWin : null
+      if (!win || !event.data?.codeboard) return
+      if (win === inlineWin && typeof event.data.height === 'number' && event.data.height > 0) {
         setHeight(Math.min(Math.max(event.data.height, 90), 820))
       }
       if (typeof event.data.peek === 'string' && event.data.peek.trim()) onOpenSection?.(event.data.peek.trim())
       if (event.data.proxyFetch && typeof event.data.proxyFetch.id === 'number') {
         const req = event.data.proxyFetch
-        const reply = (data: Record<string, unknown>) => win.postMessage({ codeboardReply: true, id: req.id, ...data }, '*')
+        const reply = (data: Record<string, unknown>) => {
+          try {
+            if (!win.closed) win.postMessage({ codeboardReply: true, id: req.id, ...data }, '*')
+          } catch {
+            /* frame navigated or detached */
+          }
+        }
         void (async () => {
           try {
             if (boardStore.available()) {
-              reply({ ok: true, value: await boardStore.proxyFetch({ url: req.url, method: req.method, headers: req.headers, body: req.body }) })
+              reply({ ok: true, value: await boardStore.proxyFetch({ url: req.url, method: req.method, headers: req.headers, body: req.body, projectId: boardId }) })
             } else {
               const res = await fetch(req.url, { method: req.method, headers: req.headers, body: req.method === 'GET' || req.method === 'HEAD' ? undefined : req.body })
               reply({ ok: true, value: { ok: res.ok, status: res.status, statusText: res.statusText, headers: {}, text: await res.text() } })
@@ -209,15 +217,30 @@ export function LiveHtmlWidget({
     }
     window.addEventListener('message', onMsg)
     return () => window.removeEventListener('message', onMsg)
-  }, [onOpenSection])
+  }, [boardId, onOpenSection])
 
   useEffect(() => {
-    if (large) dialogRef.current?.showModal()
-    else dialogRef.current?.close()
+    const dlg = dialogRef.current
+    if (!dlg) return
+    if (large && !dlg.open) dlg.showModal()
+    else if (!large && dlg.open) dlg.close()
   }, [large])
 
-  const srcUrl = asset ? resolveAssetUrl(boardId, asset) : undefined
-  const srcDoc = !srcUrl ? WIDGET_HOST_PREAMBLE + (code || '') : undefined
+  // Inline code is served through board-asset:// (a srcdoc frame would inherit the app's CSP and its scripts wouldn't
+  // run); the frame waits for that URL.
+  const [inlineUrl, setInlineUrl] = useState<string>()
+  useEffect(() => {
+    if (asset) return
+    let alive = true
+    void boardStore.putInlineWidget(WIDGET_HOST_PREAMBLE + (code || '')).then(
+      (name) => alive && setInlineUrl(`board-asset://${encodeURIComponent(boardId)}/widgets/${name}`),
+      () => {},
+    )
+    return () => {
+      alive = false
+    }
+  }, [asset, code, boardId])
+  const srcUrl = asset ? resolveAssetUrl(boardId, asset) : inlineUrl
   const label = title || asset || 'Live widget'
 
   return (
@@ -246,7 +269,7 @@ export function LiveHtmlWidget({
           <code>{code}</code>
         </pre>
       )}
-      <iframe key={reloadKey} ref={frameRef} className="live-widget-frame" title={label} sandbox="allow-scripts allow-forms" src={srcUrl} srcDoc={srcDoc} style={{ height }} />
+      <iframe key={reloadKey} ref={frameRef} className="live-widget-frame" title={label} sandbox="allow-scripts allow-forms" src={srcUrl} style={{ height }} />
       <dialog ref={dialogRef} className="modal embed-dialog" aria-label={label} onClose={() => setLarge(false)}>
         {large && (
           <>
@@ -257,7 +280,7 @@ export function LiveHtmlWidget({
               </button>
             </div>
             <div className="embed-large">
-              <iframe title={label} sandbox="allow-scripts allow-forms" src={srcUrl} srcDoc={srcDoc} style={{ height: Math.max(height, 540) }} />
+              <iframe ref={largeFrameRef} title={label} sandbox="allow-scripts allow-forms" src={srcUrl} style={{ height: Math.max(height, 540) }} />
             </div>
           </>
         )}
@@ -266,7 +289,7 @@ export function LiveHtmlWidget({
   )
 }
 
-export function CanvasVideo({
+function CanvasVideo({
   boardId,
   src,
   title,
@@ -302,7 +325,7 @@ export function CanvasVideo({
   )
 }
 
-export function BoardImage({
+function BoardImage({
   boardId,
   src,
   alt,
@@ -316,8 +339,10 @@ export function BoardImage({
   const dialog = useRef<HTMLDialogElement>(null)
 
   useEffect(() => {
-    if (large) dialog.current?.showModal()
-    else dialog.current?.close()
+    const dlg = dialog.current
+    if (!dlg) return
+    if (large && !dlg.open) dlg.showModal()
+    else if (!large && dlg.open) dlg.close()
   }, [large])
 
   const label = alt || src.split('/').pop() || 'Image'
@@ -378,7 +403,7 @@ function SectionRef({ id, label, env, className = '' }: { id: string; label: Rea
   )
 }
 
-export function TimelineBlock({ text, env }: { text: string; env: RenderEnv }) {
+function TimelineBlock({ text, env }: { text: string; env: RenderEnv }) {
   const items = text
     .split('\n')
     .map((line) => line.trim())
@@ -417,7 +442,7 @@ export function TimelineBlock({ text, env }: { text: string; env: RenderEnv }) {
   )
 }
 
-export function BarChartBlock({ text }: { text: string }) {
+function BarChartBlock({ text }: { text: string }) {
   const rows = text
     .split('\n')
     .map((line) => line.trim())
@@ -454,13 +479,17 @@ export function BarChartBlock({ text }: { text: string }) {
   )
 }
 
-export function FlowBlock({ text, env }: { text: string; env: RenderEnv }) {
+function FlowBlock({ text, env }: { text: string; env: RenderEnv }) {
   const rows = text
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => {
-      const [expr, edgeLabel = ''] = line.split(':').map((p) => p.trim())
+      const lastArrow = line.lastIndexOf('->')
+      const lastColon = line.lastIndexOf(':')
+      const hasEdgeLabel = lastArrow !== -1 && lastColon > lastArrow && line.indexOf(')', lastColon) === -1
+      const expr = (hasEdgeLabel ? line.slice(0, lastColon) : line).trim()
+      const edgeLabel = hasEdgeLabel ? line.slice(lastColon + 1).trim() : ''
       return { parts: expr.split(/\s*->\s*/).filter(Boolean), edgeLabel }
     })
     .filter((r) => r.parts.length >= 2)
@@ -605,21 +634,25 @@ function renderDomNode(node: ChildNode, key: React.Key, env: RenderEnv): React.R
   return React.createElement(tag, props, children())
 }
 
+const NO_EXISTS = () => false
+const NO_TITLE = () => undefined
+const DEFAULT_OPEN_EXTERNAL = (url: string) => void openExternalUrl(url)
+
 export function RichBody({
   boardId,
   codebasePath,
   html,
-  exists,
-  titleOf,
+  exists = NO_EXISTS,
+  titleOf = NO_TITLE,
   onOpenSection,
-  onOpenExternal,
+  onOpenExternal = DEFAULT_OPEN_EXTERNAL,
   className = '',
 }: {
   boardId: string
   codebasePath?: string
   html: string
-  exists: (id: string) => boolean
-  titleOf: (id: string) => string | undefined
+  exists?: (id: string) => boolean
+  titleOf?: (id: string) => string | undefined
   onOpenSection?: (id: string) => void
   onOpenExternal?: (url: string) => void
   className?: string

@@ -1,5 +1,5 @@
 // Popup menu and modal dialogs used by the shell (text, confirm, add project folder).
-import React, { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { FolderOpen, FolderPlus, X } from 'lucide-react'
 import { boardStore } from './bridge'
 
@@ -21,9 +21,13 @@ export type DialogState =
 
 export function Menu({ state, onClose }: { state: MenuState; onClose(): void }) {
   const ref = useRef<HTMLDivElement>(null)
+  // The shell passes a fresh onClose on every render; reading it through a ref keeps focus on the item the user
+  // reached instead of jumping back to the first one whenever the app re-renders.
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
   useEffect(() => {
-    const down = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && onClose()
-    const key = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
+    const down = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && closeRef.current()
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && closeRef.current()
     window.addEventListener('mousedown', down)
     window.addEventListener('keydown', key)
     ref.current?.querySelector('button')?.focus()
@@ -31,7 +35,7 @@ export function Menu({ state, onClose }: { state: MenuState; onClose(): void }) 
       window.removeEventListener('mousedown', down)
       window.removeEventListener('keydown', key)
     }
-  }, [onClose])
+  }, [])
   const left = Math.min(state.x, window.innerWidth - 240)
   const top = Math.min(state.y, window.innerHeight - 40 - state.items.length * 32)
   return (
@@ -73,8 +77,6 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
       void boardStore.defaultParentDir().then((d) => setParentDir(d)).catch(() => {})
     }
   }, [state.kind])
-
-  const handleClose = () => onClose()
 
   const computedCreatePath = (() => {
     const base = parentDir.trim().replace(/[\\/]+$/, '')
@@ -139,8 +141,8 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
       ref={ref}
       className={`modal ${state.kind === 'add-project' ? 'medium-modal' : 'small-modal'}`}
       aria-label={title}
-      onClose={handleClose}
-      onCancel={handleClose}
+      onClose={onClose}
+      onCancel={onClose}
     >
       <form
         onSubmit={(e) => {
@@ -150,7 +152,7 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
       >
         <div className="modalhead">
           <span>{title}</span>
-          <button type="button" className="iconbtn" aria-label="Close" onClick={handleClose}>
+          <button type="button" className="iconbtn" aria-label="Close" onClick={onClose}>
             <X size={16} />
           </button>
         </div>
@@ -259,7 +261,7 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
         </div>
 
         <div className="dialog-actions">
-          <button type="button" className="action secondary" onClick={handleClose} disabled={busy}>
+          <button type="button" className="action secondary" onClick={onClose} disabled={busy}>
             Cancel
           </button>
           {state.kind === 'confirm' && state.alt && (

@@ -102,8 +102,18 @@ export class AppStore {
     return next
   }
 
-  flush(): Promise<unknown> {
-    return Promise.all([...this.dirty].map((id) => this.saveNow(id)))
+  /**
+   * The window is closing: send every pending save now. Queued behind a save still in flight, it would wait for a
+   * reply the closing window never gets; main writes saves in the order they arrive, so it can't land out of order.
+   */
+  flush(): void {
+    for (const id of [...this.dirty]) {
+      window.clearTimeout(this.timers.get(id))
+      this.timers.delete(id)
+      this.dirty.delete(id)
+      const b = this.state.boards[id]
+      if (b) this.chains.set(id, boardStore.save(b, this.project(id)?.codebasePath).catch(() => {}))
+    }
   }
 
   // ─── Loading ───────────────────────────────────────────────────────────────
@@ -129,7 +139,8 @@ export class AppStore {
         }
       }
       return board
-    } catch {
+    } catch (e) {
+      this.set({ notice: e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : String(e) })
       return emptyBoard(project.id)
     }
   }
@@ -222,6 +233,8 @@ export class AppStore {
   }
 
   async setProjectFolder(id: string, codebasePath: string | undefined): Promise<void> {
+    // Pending edits belong to the current folder: write them there before the project points elsewhere.
+    await this.saveNow(id)
     await this.saveProjects(this.state.projects.map((p) => (p.id === id ? { ...p, codebasePath, updatedAt: Date.now() } : p)))
     const proj = this.project(id)
     if (proj && codebasePath) {
@@ -233,6 +246,7 @@ export class AppStore {
 
   async deleteProject(id: string): Promise<void> {
     window.clearTimeout(this.timers.get(id))
+    this.timers.delete(id)
     this.dirty.delete(id)
     if (boardStore.available()) await boardStore.delete(id).catch(() => {})
     const boards = { ...this.state.boards }

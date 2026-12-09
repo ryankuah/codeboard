@@ -20,10 +20,10 @@ function createUpdates(updater, showMessage, currentVersion) {
     }
   }
 
-  updater.on('error', error => console.warn('Codeboard update:', error.message))
+  updater.on('error', error => console.warn('Codeboard update:', error?.message || String(error)))
   updater.on('update-downloaded', info => {
     ready = info.version
-    void offerRestart()
+    void offerRestart().catch(() => {})
   })
 
   async function run() {
@@ -32,7 +32,7 @@ function createUpdates(updater, showMessage, currentVersion) {
       if (result?.isUpdateAvailable) await result.downloadPromise
       else if (manual && result) await showMessage({ type: 'info', message: `Codeboard ${currentVersion} is up to date.` })
     } catch (error) {
-      if (manual) await showMessage({ type: 'warning', message: 'Could not update Codeboard.', detail: error.message })
+      if (manual) await showMessage({ type: 'warning', message: 'Could not update Codeboard.', detail: error?.message || String(error) })
     } finally {
       manual = false
       pending = undefined

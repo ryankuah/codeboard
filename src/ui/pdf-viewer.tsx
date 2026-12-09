@@ -7,6 +7,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { Minus, PanelLeft, Plus } from 'lucide-react'
 import { cardFiles } from './bridge'
+import { base64ToBytes } from './file-doc'
 
 GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -31,13 +32,6 @@ function lastPageAbove(pages: HTMLCollectionOf<HTMLElement>, y: number): number 
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64)
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
-}
-
 /** The document and its page sizes (PDF units), reloaded when the file changes. */
 function usePdf(absPath: string, version: number) {
   const [state, setState] = useState<{ doc?: PDFDocumentProxy; sizes?: PageSize[]; error?: string }>({})
@@ -46,6 +40,8 @@ function usePdf(absPath: string, version: number) {
     let task: ReturnType<typeof getDocument> | undefined
     ;(async () => {
       const r = await cardFiles.read(absPath, true)
+      // Closed or reloaded while the file was read: don't open a document nothing would destroy.
+      if (!alive) return
       if (!r.exists || !r.base64) throw new Error('The file is missing.')
       task = getDocument({ data: base64ToBytes(r.base64), verbosity: 0 })
       const doc = await task.promise

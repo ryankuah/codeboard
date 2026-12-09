@@ -26,8 +26,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import { openExternalUrl } from './bridge'
-
-const SAVE_AFTER_MS = 500
+import { SAVE_AFTER_MS } from './file-doc'
 
 const IMAGE = Image.configure({ allowBase64: true })
 
@@ -163,8 +162,11 @@ export function DocEditor({
   header?: React.ReactNode
   /** Legacy mode: called with the HTML shortly after typing stops, and on blur. */
   onSave?(html: string): void
-  /** File mode: called on every edit with the serialized file text (the file hook debounces the save). */
-  onChange?(value: string): void
+  /**
+   * File mode: called on every edit with a function that serializes the file text, so a long document isn't turned into
+   * Markdown on every keystroke, only when the file hook saves.
+   */
+  onChange?(read: () => string): void
   /** How to load an image the document links to (e.g. a link relative to the document's file). */
   imageSrc?(src: string): string
 }) {
@@ -180,7 +182,6 @@ export function DocEditor({
   const editorRef = useRef<Editor | null>(null)
   const imageSrcRef = useRef(imageSrc)
   imageSrcRef.current = imageSrc
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const closingRef = useRef(false)
   const extensions = useMemo(() => EXTENSIONS.map((e) => (e === IMAGE ? imageWithSrc(imageSrcRef, closingRef) : e)), [])
 
@@ -197,6 +198,22 @@ export function DocEditor({
   const flushRef = useRef(flush)
   flushRef.current = flush
 
+  // File mode: the text as last serialized, and whether it was edited since. A save can still be waiting when the editor
+  // closes, so closing serializes it a last time and a later read gets that.
+  const lastRead = useRef(initial)
+  const unread = useRef(false)
+  const read = () => {
+    const ed = editorRef.current
+    if (ed && !ed.isDestroyed) {
+      lastRead.current = docValue(ed, format)
+      unread.current = false
+    }
+    return lastRead.current
+  }
+  const readRef = useRef(read)
+  readRef.current = read
+  const readLatest = () => readRef.current()
+
   const editor = useEditor({
     extensions,
     content: format === 'text' ? textDoc(initial) : initial,
@@ -209,7 +226,8 @@ export function DocEditor({
     },
     onUpdate: ({ editor: ed }) => {
       if (fileMode) {
-        onChangeRef.current?.(docValue(ed as Editor, format))
+        unread.current = true
+        onChangeRef.current?.(readLatest)
         return
       }
       dirty.current = true
@@ -240,6 +258,8 @@ export function DocEditor({
     if (!fileMode || !editor || editor.isDestroyed || version === shownVersion.current) return
     shownVersion.current = version
     setDocContent(editor, value ?? '', format)
+    lastRead.current = value ?? ''
+    unread.current = false
   }, [editor, version, value, format, fileMode])
 
   useEffect(() => () => flushRef.current(), [])
@@ -247,6 +267,7 @@ export function DocEditor({
   useLayoutEffect(
     () => () => {
       flushRef.current()
+      if (unread.current) readRef.current()
       closingRef.current = true
     },
     [],

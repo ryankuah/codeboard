@@ -1,24 +1,22 @@
 // Shared runtime safeguards for all agent adapters (Claude, Codex, Antigravity ACP):
-// - Pinned SDK & CLI minimum/feature versions
+// - Antigravity feature versions (mid-turn steering, full model catalog)
 // - Raw per-thread NDJSON event logs in .codeboard/logs/<threadId>.ndjson
 // - One process group per thread, killed as a group on Stop
 // - Always-drained stderr ring buffer with secret redaction & exit-status grace
-// - Quiet / exit watchdog paused during pending approval/question requests
-// - 50ms text/reasoning delta coalescer & unified diff line counter
+// - Quiet watchdog paused while approval/question requests are pending
+// - Pending user requests, line-delimited JSON-RPC client, 50ms text/reasoning delta coalescer & diff line counter
 const { spawn, execFile } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
 const PINNED_VERSIONS = {
-  claudeAgentSdk: '0.3.337',
-  claudeCliMin: '2.1.280',
-  codexCliMin: '0.156.0',
-  codexKeepsContextMin: '0.171.0',
-  antigravityMin: '1.4.0',
   antigravitySteerMin: '1.5.0',
   antigravityFullModelsMin: '1.5.1',
 }
+
+// Sent as clientInfo.version in the Codex and ACP handshakes.
+const CLIENT_VERSION = require('../../package.json').version
 
 const DEFAULT_QUIET_WATCHDOG_MS = 3 * 60 * 1000
 const EXIT_STATUS_GRACE_MS = 250
@@ -45,6 +43,28 @@ function validCwd(planDir) {
   return planDir && fs.existsSync(planDir) ? planDir : os.homedir()
 }
 
+/** The model id to pass to a provider, or undefined to let it use its own default. */
+function cleanModelId(model) {
+  const id = typeof model === 'string' ? model.trim() : ''
+  return id && id !== 'default' ? id : undefined
+}
+
+/** Identifies the MCP server set a session was started with (names + env, e.g. the pinned device). */
+function mcpServersKey(mcpConfig) {
+  const servers = [
+    ...(mcpConfig?.url && mcpConfig?.token ? [['codeboard', null]] : []),
+    ...(mcpConfig?.extraServers || []).map((s) => [s.name, s.env || null]),
+  ]
+  return JSON.stringify(servers.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+}
+
+/** The error a turn rejects with when it was stopped (agent.cjs reports it as cancelled). */
+function abortedError() {
+  const e = new Error('Interrupted')
+  e.code = 'ABORTED'
+  return e
+}
+
 // ─── Raw NDJSON Thread Logger (.codeboard/logs/<threadId>.ndjson) ────────────
 
 function logFilePathFor(planDir, cardThreadId) {
@@ -53,6 +73,28 @@ function logFilePathFor(planDir, cardThreadId) {
     return path.join(path.resolve(planDir), '.codeboard', 'logs', `${safeId}.ndjson`)
   }
   return path.join(os.tmpdir(), 'codeboard-logs', `${safeId}.ndjson`)
+}
+
+// One append in flight per file, so lines stay in order and bursts of stream events go out as one write.
+const logQueues = new Map() // filePath -> pending lines
+
+function appendLogLine(filePath, line) {
+  const queued = logQueues.get(filePath)
+  if (queued) {
+    queued.push(line)
+    return
+  }
+  logQueues.set(filePath, [line])
+  const drain = () => {
+    const lines = logQueues.get(filePath)
+    if (!lines?.length) {
+      logQueues.delete(filePath)
+      return
+    }
+    logQueues.set(filePath, [])
+    fs.appendFile(filePath, lines.join(''), drain)
+  }
+  drain()
 }
 
 function createThreadLogger(planDir, cardThreadId, provider) {
@@ -79,7 +121,7 @@ function createThreadLogger(planDir, cardThreadId, provider) {
           dir: direction,
           payload,
         })
-        fs.appendFile(filePath, line + '\n', () => {})
+        appendLogLine(filePath, line + '\n')
       } catch {
         /* non-fatal logging failure */
       }
@@ -91,12 +133,15 @@ function createThreadLogger(planDir, cardThreadId, provider) {
 
 function spawnInProcessGroup(command, args, opts = {}) {
   const isWin = process.platform === 'win32'
-  return spawn(command, args, {
+  const child = spawn(command, args, {
     ...opts,
     shell: false,
     detached: !isWin,
     ...(isWin ? { windowsHide: true } : {}),
   })
+  // A write racing the child's exit fails with EPIPE; exit handlers report the exit, so don't crash the app on it.
+  child.stdin?.on('error', () => {})
+  return child
 }
 
 function killProcessGroup(pid, graceMs = 2000) {
@@ -197,17 +242,18 @@ function attachStderrTail(stream, { maxBytes = 8192, onChunk } = {}) {
 
 // ─── Quiet / Exit Watchdog ───────────────────────────────────────────────────
 
+// pause()/resume() nest: the watchdog stays paused until every pending request has been answered.
 function createTurnWatchdog({ quietMs = DEFAULT_QUIET_WATCHDOG_MS, onTimeout }) {
   let timer = null
-  let paused = false
+  let pauses = 0
   let stopped = false
 
   const arm = () => {
     if (timer) clearTimeout(timer)
     timer = null
-    if (stopped || paused || quietMs <= 0) return
+    if (stopped || pauses || quietMs <= 0) return
     timer = setTimeout(() => {
-      if (stopped || paused) return
+      if (stopped || pauses) return
       stopped = true
       onTimeout?.(new Error(`Agent stopped responding after ${Math.round(quietMs / 1000)}s of inactivity.`))
     }, quietMs)
@@ -217,16 +263,16 @@ function createTurnWatchdog({ quietMs = DEFAULT_QUIET_WATCHDOG_MS, onTimeout }) 
   arm()
   return {
     touch() {
-      if (!stopped && !paused) arm()
+      if (!stopped && !pauses) arm()
     },
     pause() {
-      paused = true
+      pauses++
       if (timer) clearTimeout(timer)
       timer = null
     },
     resume() {
       if (stopped) return
-      paused = false
+      if (pauses > 0) pauses--
       arm()
     },
     stop() {
@@ -287,6 +333,123 @@ function createDeltaCoalescer(onFlush, intervalMs = 50) {
   }
 }
 
+/** Coalesced streaming text/reasoning trace items, keyed by item id (the reply text is built from the text items). */
+function createStreamCoalescer(onItem) {
+  return createDeltaCoalescer((id, { delta, meta }) => {
+    const item = meta.kind === 'reasoning' ? { id, kind: 'reasoning', title: 'Thinking', text: delta, streaming: true } : { id, kind: 'text', text: delta, streaming: true }
+    onItem?.(item, 'append_text')
+  })
+}
+
+// ─── Pending approval / question requests ────────────────────────────────────
+
+const APPROVAL_OPTIONS = [
+  { id: 'accept', label: 'Approve', decision: 'accept' },
+  { id: 'acceptForSession', label: 'Always allow', decision: 'acceptForSession' },
+  { id: 'decline', label: 'Decline', decision: 'decline' },
+]
+
+/** requestId -> entry ({ resolve, ...adapter fields }); resolve gets the user's response. */
+function createPendingRequests() {
+  const entries = new Map()
+  /** Removes and returns the requests `match` picks, without answering them. */
+  const take = (match) => {
+    const out = []
+    for (const [requestId, entry] of entries) {
+      if (!match(entry)) continue
+      entries.delete(requestId)
+      out.push([requestId, entry])
+    }
+    return out
+  }
+  return {
+    add(requestId, entry) {
+      entries.set(requestId, entry)
+    },
+    /** Hands the user's response to a waiting request; false when it is no longer pending. */
+    respond(requestId, response) {
+      const entry = entries.get(requestId)
+      if (!entry) return false
+      entries.delete(requestId)
+      entry.resolve(response)
+      return true
+    },
+    take,
+    /** Answers the requests `match` picks (all by default) as cancelled. */
+    cancel(match = () => true) {
+      for (const [, entry] of take(match)) entry.resolve({ decision: 'cancel', cancelled: true })
+    },
+  }
+}
+
+// ─── JSON-RPC 2.0 client over a line-delimited stream (Codex app-server, ACP) ─
+
+// `write(obj, logger)` sends one message and throws when the process is gone. A timeoutMs of 0 waits as long as it takes.
+function createJsonRpcClient({ label, write, timeoutMs = 120_000 }) {
+  let nextId = 1
+  const pending = new Map() // id -> { resolve, reject, timer }
+  const message = (fields, params) => ({ jsonrpc: '2.0', ...fields, ...(params !== undefined ? { params } : {}) })
+  return {
+    request(method, params, { timeoutMs: ms = timeoutMs, logger } = {}) {
+      const id = nextId++
+      return new Promise((resolve, reject) => {
+        const timer =
+          ms > 0
+            ? setTimeout(() => {
+                pending.delete(id)
+                reject(new Error(`${label} RPC "${method}" timed out after ${Math.round(ms / 1000)}s`))
+              }, ms)
+            : null
+        timer?.unref?.()
+        pending.set(id, { resolve, reject, timer })
+        try {
+          write(message({ id, method }, params), logger)
+        } catch (err) {
+          clearTimeout(timer)
+          pending.delete(id)
+          reject(err)
+        }
+      })
+    },
+    notify(method, params, logger) {
+      write(message({ method }, params), logger)
+    },
+    respond(id, result, logger) {
+      try {
+        write({ jsonrpc: '2.0', id, result }, logger)
+      } catch {
+        /* process already gone */
+      }
+    },
+    respondError(id, code, errorMessage, logger) {
+      try {
+        write({ jsonrpc: '2.0', id, error: { code, message: errorMessage } }, logger)
+      } catch {
+        /* process already gone */
+      }
+    },
+    /** Settles the request a response belongs to. False when msg is not a response. */
+    handleResponse(msg) {
+      if (msg.id === undefined || msg.method) return false
+      const waiter = pending.get(msg.id)
+      if (waiter) {
+        clearTimeout(waiter.timer)
+        pending.delete(msg.id)
+        if (msg.error) waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)))
+        else waiter.resolve(msg.result)
+      }
+      return true
+    },
+    rejectAll(err) {
+      for (const waiter of pending.values()) {
+        clearTimeout(waiter.timer)
+        waiter.reject(err)
+      }
+      pending.clear()
+    },
+  }
+}
+
 // ─── Diff Stats & Truncation Helpers ─────────────────────────────────────────
 
 function countPatchStats(patch) {
@@ -313,21 +476,25 @@ function truncateTail(text, limit = 8000) {
 
 module.exports = {
   PINNED_VERSIONS,
-  DEFAULT_QUIET_WATCHDOG_MS,
+  CLIENT_VERSION,
   EXIT_STATUS_GRACE_MS,
-  STDERR_DRAIN_MS,
+  APPROVAL_OPTIONS,
   parseSemver,
   gteSemver,
   validCwd,
-  logFilePathFor,
+  cleanModelId,
+  mcpServersKey,
+  abortedError,
   createThreadLogger,
   spawnInProcessGroup,
   killProcessGroup,
-  stripAnsi,
   redactSensitive,
   attachStderrTail,
   createTurnWatchdog,
   createDeltaCoalescer,
+  createStreamCoalescer,
+  createPendingRequests,
+  createJsonRpcClient,
   countPatchStats,
   truncateHead,
   truncateTail,

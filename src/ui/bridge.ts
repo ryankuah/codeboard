@@ -3,7 +3,6 @@ import type { BrowserContextSnapshot, TerminalContextSnapshot } from '../core/ca
 import type { Connection, DetectResult, ProviderStatus, Show, Started } from '../core/connections'
 import type { Board, Project } from '../core/model'
 import type { AgentApi, AgentEvent } from '../core/runner'
-export type { AgentEvent }
 
 type IpcReply<T = unknown> = { ok: boolean; value?: T; error?: string }
 type RawBridge = {
@@ -40,17 +39,15 @@ export type ExecResult = {
   durationMs: number
 }
 
-export type FsEntry = {
-  name: string
-  path: string
-  kind: 'file' | 'dir'
-  size: number
-}
+/** A board tool call from the Codeboard MCP server (board_list, card_read, thread_read, card_create, card_update). */
+export type McpRequest = { requestId: string; op: string; projectId?: string; threadId?: string; args?: Record<string, unknown> }
 
 export const boardStore = {
   available: () => Boolean(raw('board')),
   pathForFile: (file: File) => raw('board')?.pathForFile?.(file) || '',
   list: () => call<{ projects: Project[] }>('board', 'list'),
+  /** Serve an inline reply widget's page; returns its name under board-asset://<board>/widgets/. */
+  putInlineWidget: (html: string) => call<string>('board', 'putInlineWidget', { html }),
   saveProjects: (projects: Project[]) => call<{ savedAt: number }>('board', 'saveProjects', { projects }),
   defaultParentDir: () => call<string>('board', 'defaultParentDir'),
   createFolder: (folderPath: string) => call<{ path: string; name: string }>('board', 'createFolder', { folderPath }),
@@ -60,7 +57,6 @@ export const boardStore = {
   delete: (projectId: string) => call<boolean>('board', 'delete', { projectId }),
   pickCodebase: () => call<string | null>('board', 'pickCodebase'),
   pickMedia: () => call<string[]>('board', 'pickMedia'),
-  pathExists: (target: string) => call<boolean>('board', 'pathExists', { target }),
   importAsset: (req: { projectId: string; filePath?: string; dataUrl?: string; filename?: string }) =>
     call<ImportedAsset>('board', 'importAsset', req),
   assetAbsPath: (projectId: string, name: string) => call<string>('board', 'assetAbsPath', { projectId, name }),
@@ -90,13 +86,11 @@ export const boardStore = {
     call<{ ok: boolean }>('board', 'secretsSet', { projectId, name, value, host }),
   secretsDelete: (projectId: string, name: string) =>
     call<{ ok: boolean }>('board', 'secretsDelete', { projectId, name }),
-  onMcpRequest: (cb: (req: { requestId: string; op: string; projectId?: string; threadId?: string; args?: Record<string, unknown> }) => void): (() => void) => {
+  onMcpRequest: (cb: (req: McpRequest) => void): (() => void) => {
     const b = raw('board')
     if (!b?.onMcpRequest) return () => {}
     return b.onMcpRequest((payload) => {
-      if (payload && typeof payload === 'object' && 'requestId' in payload) {
-        cb(payload as { requestId: string; op: string; projectId?: string; threadId?: string; args?: Record<string, unknown> })
-      }
+      if (payload && typeof payload === 'object' && 'requestId' in payload) cb(payload as McpRequest)
     })
   },
   mcpReply: (payload: { requestId: string; ok: boolean; value?: unknown; error?: string }) => {
@@ -144,7 +138,7 @@ export type BrowserDiagnostics = {
 export type BrowserEvent =
   | { type: 'activity'; artifactId: string; active: boolean; label: string }
   | { type: 'devtools'; artifactId: string; open: boolean }
-  | { type: 'open-card'; requestId: string; url: string; title?: string; viewportPreset?: 'desktop' | 'mobile' }
+  | { type: 'open-card'; requestId: string; projectId?: string; url: string; title?: string; viewportPreset?: 'desktop' | 'mobile' }
 
 export const browserBridge = {
   available: () => Boolean(raw('browser')),
@@ -170,9 +164,9 @@ export const browserBridge = {
   attachDevTools: (browserCardId: string, devtoolsWebContentsId: number) =>
     call<{ ok: boolean }>('browser', 'attachDevTools', { browserCardId, devtoolsWebContentsId }),
   closeDevTools: (browserCardId: string) => call<{ ok: boolean }>('browser', 'closeDevTools', { browserCardId }),
-  captureThumbnail: (artifactId: string) => call<string | null>('browser', 'captureThumbnail', { artifactId }),
-  captureContext: (projectId: string, artifactId: string, includeScreenshot = true) =>
-    call<BrowserContextSnapshot | null>('browser', 'captureContext', { projectId, artifactId, includeScreenshot }),
+  /** `fromAgent`: an agent asked (card_read), so the card's "Allow agent" and "Take over" settings apply. */
+  captureContext: (projectId: string, artifactId: string, { includeScreenshot = true, fromAgent = false } = {}) =>
+    call<BrowserContextSnapshot | null>('browser', 'captureContext', { projectId, artifactId, includeScreenshot, fromAgent }),
 }
 
 export type TerminalSnapshot = TerminalContextSnapshot & {

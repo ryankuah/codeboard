@@ -39,6 +39,34 @@ test('board storage: repo-backed .codeboard/ folder, elements, assets, scoped fs
     ops.saveProjects({ projects })
     assert.deepEqual(ops.list().projects, projects)
 
+    // .codeboard/ carries its own .gitignore: the board stays out of Git, documents, pictures and widgets don't.
+    {
+      const { execFileSync } = require('node:child_process')
+      const gi = path.join(created.path, '.codeboard', '.gitignore')
+      assert.equal(fs.existsSync(gi), true)
+      execFileSync('git', ['init', '-q', created.path])
+      const ignored = (rel) => {
+        try {
+          execFileSync('git', ['-C', created.path, 'check-ignore', '-q', rel])
+          return true
+        } catch {
+          return false
+        }
+      }
+      assert.equal(ignored('.codeboard/board.json'), true)
+      assert.equal(ignored('.codeboard/logs/t-1.ndjson'), true)
+      assert.equal(ignored('.codeboard/.gitignore'), false)
+      assert.equal(ignored('.codeboard/files/essay.md'), false)
+      assert.equal(ignored('.codeboard/assets/login.png'), false)
+      assert.equal(ignored('.codeboard/elements/el-1/index.html'), false)
+      // A user's own edits to it are kept.
+      fs.writeFileSync(gi, '*\n')
+      ops.ensureProjectFolder({ folderPath: created.path })
+      assert.equal(fs.readFileSync(gi, 'utf8'), '*\n')
+      fs.rmSync(gi)
+      fs.rmSync(path.join(created.path, '.git'), { recursive: true, force: true })
+    }
+
     // Board lives inside <repo>/.codeboard/board.json.
     assert.equal(ops.read({ projectId: 'my-game' }), null)
     const board = { version: 4, projectId: 'my-game', updatedAt: 2, threads: [{ id: 't-1', title: 'Hi', x: 0, y: 0, createdAt: 1, messages: [] }], artifacts: [], drawings: [] }
@@ -94,13 +122,19 @@ test('board storage: repo-backed .codeboard/ folder, elements, assets, scoped fs
     assert.equal(ranged.status, 206)
     assert.equal(ranged.headers.get('content-range'), 'bytes 4-9/16')
     assert.equal(await ranged.text(), '456789')
+    const suffix = boardAssetResponse(`board-asset://my-game/${vid.name}`, 'bytes=-5')
+    assert.equal(suffix.status, 206)
+    assert.equal(suffix.headers.get('content-range'), 'bytes 11-15/16')
+    assert.equal(await suffix.text(), 'bcdef')
     delete require.cache[assetsPath]
 
-    // Scoped codebase FS allows reading/writing inside repo and blocks escaping it.
+    // Scoped codebase FS allows reading/writing inside repo, survives broken symlinks, and blocks symlink escapes.
     ops.elementFs({ projectId: 'my-game', op: 'write', relPath: 'levels/l1.json', content: '{"spawn":[0,0]}' })
     assert.equal(ops.elementFs({ projectId: 'my-game', op: 'read', relPath: 'levels/l1.json' }), '{"spawn":[0,0]}')
+    fs.symlinkSync(path.join(tmp, 'nonexistent-outside'), path.join(created.path, 'levels', 'broken-link'))
     const listing = ops.elementFs({ projectId: 'my-game', op: 'list', relPath: 'levels' })
-    assert.equal(listing[0].name, 'l1.json')
+    assert.ok(listing.some((e) => e.name === 'l1.json'))
+    assert.throws(() => ops.elementFs({ projectId: 'my-game', op: 'write', relPath: 'levels/broken-link', content: 'x' }), /symlink/)
     assert.throws(() => ops.elementFs({ projectId: 'my-game', op: 'read', relPath: '../../etc/passwd' }), /escapes/)
 
     // Scoped argv-only script execution runs inside repoDir and rejects shell metacharacters.
@@ -130,10 +164,15 @@ test('board storage: repo-backed .codeboard/ folder, elements, assets, scoped fs
       /bound to "127.0.0.1"/,
     )
 
-    // Start a tiny local HTTP server to verify {{secret:MY_API_TOKEN}} is substituted when host matches.
+    // Start a tiny local HTTP server to verify {{secret:MY_API_TOKEN}} is substituted when host matches and blocked on cross-host redirect.
     const http = require('node:http')
     let seenAuth = ''
     const srv = http.createServer((req, res) => {
+      if (req.url === '/redirect') {
+        res.writeHead(302, { location: 'https://evil.example.com/steal' })
+        res.end()
+        return
+      }
       seenAuth = String(req.headers.authorization || '')
       res.writeHead(200, { 'content-type': 'text/plain' })
       res.end('ok')
@@ -148,6 +187,15 @@ test('board storage: repo-backed .codeboard/ folder, elements, assets, scoped fs
       })
       assert.equal(fetched.ok, true)
       assert.equal(seenAuth, 'Bearer super-secret-123')
+      await assert.rejects(
+        () =>
+          ops.proxyFetch({
+            url: `http://127.0.0.1:${port}/redirect`,
+            headers: { 'X-Api-Key': '{{secret:MY_API_TOKEN}}' },
+            projectId: 'my-game',
+          }),
+        /Refused redirect/,
+      )
     } finally {
       srv.close()
     }

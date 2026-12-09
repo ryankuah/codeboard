@@ -1,7 +1,8 @@
 const { app, BrowserWindow, Menu, ipcMain, dialog, shell } = require('electron')
+const crypto = require('node:crypto')
 const path = require('node:path')
 const { createAgentBridge } = require('./agent.cjs')
-const { serveBoard } = require('./board.cjs')
+const { serveBoard, disposeExec } = require('./board.cjs')
 const { attachBrowserWindowSecurity, ops: browserOps, serveBrowser } = require('./browser.cjs')
 const { createBrowserMcpServer } = require('./browser-mcp.cjs')
 const { serveFiles } = require('./files.cjs')
@@ -21,6 +22,23 @@ if (process.env.CODEBOARD_DATA_DIR) {
   app.setPath('userData', path.join(app.getPath('appData'), 'Codeboard'))
 }
 
+// Subframes can show board files, sandboxed srcdoc widgets, or trusted video embeds.
+const ALLOWED_EMBED_PREFIXES = [
+  BOARD_SCHEME + ':',
+  FILE_SCHEME + ':',
+  'about:srcdoc',
+  'https://www.youtube.com/embed/',
+  'https://www.youtube-nocookie.com/embed/',
+  'https://player.vimeo.com/',
+  'https://www.loom.com/embed/',
+]
+
+function sendToWindows(channel, payload) {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(channel, payload)
+  }
+}
+
 function openWindow() {
   const window = new BrowserWindow({
     title: 'Codeboard',
@@ -38,25 +56,12 @@ function openWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: true,
-      // Chromium's built-in PDF viewer, for PDF cards and slide previews.
-      plugins: true,
       preload: path.join(__dirname, 'preload.cjs'),
     },
   })
   attachBrowserWindowSecurity(window)
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
-  // Subframes can show board files, sandboxed srcdoc widgets, or trusted video embeds.
-  const ALLOWED_EMBED_PREFIXES = [
-    BOARD_SCHEME + ':',
-    FILE_SCHEME + ':',
-    'chrome-extension://',
-    'about:srcdoc',
-    'https://www.youtube.com/embed/',
-    'https://www.youtube-nocookie.com/embed/',
-    'https://player.vimeo.com/',
-    'https://www.loom.com/embed/',
-  ]
   window.webContents.on('will-frame-navigate', (event) => {
     if (!event.isMainFrame && !ALLOWED_EMBED_PREFIXES.some((p) => event.url.startsWith(p))) {
       event.preventDefault()
@@ -66,7 +71,8 @@ function openWindow() {
 }
 
 const pendingMcpBoardCalls = new Map()
-ipcMain.handle('board:mcp-reply', (_event, { requestId, ok, value, error }) => {
+ipcMain.handle('board:mcp-reply', (_event, payload) => {
+  const { requestId, ok, value, error } = payload && typeof payload === 'object' ? payload : {}
   const waiter = pendingMcpBoardCalls.get(String(requestId || ''))
   if (!waiter) return { ok: false }
   clearTimeout(waiter.timer)
@@ -80,7 +86,7 @@ const mcpBoardBridge = {
   call({ op, projectId, threadId, args }) {
     const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
     if (!win) return Promise.reject(new Error('No Codeboard window is open'))
-    const id = 'bmcp-' + require('node:crypto').randomBytes(8).toString('hex')
+    const id = 'bmcp-' + crypto.randomBytes(8).toString('hex')
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingMcpBoardCalls.delete(id)
@@ -92,24 +98,16 @@ const mcpBoardBridge = {
   },
 }
 
-const browserMcp = createBrowserMcpServer(browserOps, { boardBridge: mcpBoardBridge, fileText: (args) => cardFiles.fileText(args) })
 const cardFiles = createCardFileService({
   dialog,
   shell,
   cacheDir: path.join(app.getPath('userData'), 'previews'),
-  emit: (payload) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('cardfiles:event', payload)
-    }
-  },
+  emit: (payload) => sendToWindows('cardfiles:event', payload),
 })
+const browserMcp = createBrowserMcpServer(browserOps, { boardBridge: mcpBoardBridge, fileText: (args) => cardFiles.fileText(args) })
 const devices = createDeviceManager({
   stateDir: path.join(app.getPath('userData'), 'devices'),
-  emit: (payload) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('devices:event', payload)
-    }
-  },
+  emit: (payload) => sendToWindows('devices:event', payload),
 })
 const mcpDeps = {
   getMcpConfig: (ctx) => {
@@ -119,11 +117,7 @@ const mcpDeps = {
     if (!agentDevice) return base
     return { ...(base || {}), extraServers: [agentDevice] }
   },
-  emitAgentEvent: (payload) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('agent:event', payload)
-    }
-  },
+  emitAgentEvent: (payload) => sendToWindows('agent:event', payload),
 }
 
 const agent = !app.isPackaged && process.env.CODEBOARD_AGENT === 'fake'
@@ -139,7 +133,7 @@ ipcMain.handle('agent', async (_event, op, args) => {
   dispatches.set(key, pending)
   try {
     const result = await pending
-    if (!result.ok) dispatches.delete(key)
+    if (!result?.ok) dispatches.delete(key)
     else setTimeout(() => dispatches.delete(key), 120_000).unref?.()
     return result
   } catch (error) {
@@ -157,14 +151,31 @@ app.on('before-quit', (event) => {
     void devices.stopHub().catch(() => devices.stopHubNow()).finally(() => app.quit())
     return
   }
+  for (const waiter of pendingMcpBoardCalls.values()) {
+    clearTimeout(waiter.timer)
+    waiter.reject(new Error('Codeboard is quitting'))
+  }
+  pendingMcpBoardCalls.clear()
   devices.stopHubNow()
   cardFiles.closeAll()
+  disposeExec()
   agent.close()
   terminalOps.disposeAll()
   void browserMcp.stop()
 })
 
+// One Codeboard per data folder: a second copy would kill the first one's device hub (reapStaleHub) and both would
+// save the same boards. Opening it again brings the running window forward instead.
+if (!app.requestSingleInstanceLock()) app.quit()
+app.on('second-instance', () => {
+  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+  if (!win) return
+  if (win.isMinimized()) win.restore()
+  win.focus()
+})
+
 app.whenReady().then(() => {
+  if (!app.hasSingleInstanceLock()) return
   serveFiles()
   serveBoard()
   serveBrowser()

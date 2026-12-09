@@ -1,20 +1,6 @@
-// App shell: the project sidebar (unified card tree + archive) and the infinite board.
-import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import {
-  Archive,
-  ChevronDown,
-  ChevronRight,
-  FolderOpen,
-  FolderPlus,
-  GitBranch,
-  Loader2,
-  MoreHorizontal,
-  Network,
-  Plus,
-  Settings,
-  Trash2,
-  X,
-} from 'lucide-react'
+// App shell: the project sidebar (unified card tree + archive), the infinite board, settings, menus and dialogs.
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { FolderPlus, Loader2, Plus, Settings, X } from 'lucide-react'
 import {
   addCard,
   addDrawing,
@@ -23,7 +9,6 @@ import {
   attachCard,
   convertForkToDoc,
   createCardFromChatDrop,
-  createThreadSubcard,
   makeMainCard,
   forkThread,
   moveCard,
@@ -38,7 +23,6 @@ import {
   selectCardChild,
   toggleCardSidebar,
   undoDrawing,
-  updateCardContent,
   updateDrawing,
 } from '../core/board'
 import { browserTitleFromUrl, cardKindForFile, getCardCore, normalizeBrowserUrl, openableExtensions } from '../core/cards'
@@ -46,17 +30,13 @@ import {
   baseName,
   cardAbsPath,
   cardFileOf,
-  dirName,
-  docFileFormat,
   FILES_DIR,
   findCardForFile,
   renamedFilePath,
   resolveFilePath,
-  slugForFile,
   titleFromPath,
   toStoredPath,
 } from '../core/files'
-import { isHtmlBody } from '../core/html'
 import {
   addAnnotation,
   classifyImageSrc,
@@ -73,7 +53,6 @@ import type { Connection, ProviderStatus, ThinkingLevel } from '../core/connecti
 import type { Board, Card, CardKind, MessageRef, Project } from '../core/model'
 import {
   ancestorsOf,
-  archivedCards,
   cardKind,
   cardNodeWidth,
   cardOf,
@@ -93,19 +72,20 @@ import {
   threadPropsOf,
 } from '../core/model'
 import { Runner } from '../core/runner'
+import { listenForBoardTools } from './board-mcp'
 import { agentBridge, boardStore, browserBridge, cardFiles, terminalBridge } from './bridge'
 import { Canvas } from './canvas'
 import type { FocusState } from './canvas'
-import { renderCardIcon } from './card-registry'
+import { cardRefOf } from './card-ref'
 import { ConnectionsModal } from './connections'
 import type { AgentControlProps } from './connections'
 import { Dialog, Menu } from './dialogs'
 import type { DialogState, MenuState } from './dialogs'
-import { htmlToFileText } from './doc-editor'
 import { pickRelinkPath } from './file-doc'
 import { createFileSyncer } from './file-sync'
 import { imageFileOf, isLocalImage, markedCopyForAgent, writeFlattened } from './image-flatten'
 import type { FrameActions } from './frames'
+import { Sidebar, sidebarCardIcon } from './sidebar'
 import { AppStore } from './store'
 
 const store = new AppStore()
@@ -137,13 +117,6 @@ async function renameCardAndFile(projectId: string, cardId: string, title: strin
   }
 }
 
-/** A doc's file text from an agent's content: Markdown is written as is, HTML is converted. */
-function docTextFor(content: string, format: 'markdown' | 'text'): string {
-  const trimmed = content.trim()
-  if (!trimmed) return ''
-  if (isHtmlBody(trimmed)) return htmlToFileText(trimmed, format)
-  return trimmed + '\n'
-}
 const agent = agentBridge()
 let currentConnection: Connection | undefined
 
@@ -166,21 +139,9 @@ const runner = new Runner({
     if (!boardStore.available()) return undefined
     return boardStore.assetAbsPath(projectId, name).catch(() => undefined)
   },
-  writeElementHtml: async (projectId, elementId, html) => {
-    if (!boardStore.available()) return
-    await boardStore.writeElementHtml(projectId, elementId, html)
-  },
-  captureBrowserContext: async (projectId, cardId) => {
-    if (!browserBridge.available()) return undefined
-    return (await browserBridge.captureContext(projectId, cardId, true).catch(() => null)) ?? undefined
-  },
-  readTerminalContext: async (cardId) => {
-    if (!terminalBridge.available()) return undefined
-    return (await terminalBridge.read(cardId).catch(() => null)) ?? undefined
-  },
 })
 
-window.addEventListener('beforeunload', () => void store.flush())
+window.addEventListener('beforeunload', () => store.flush())
 
 const CONN_KEY = 'codeboard.canvas.connections.v1'
 type ConnState = { connections: Connection[]; activeConnection: string }
@@ -196,217 +157,6 @@ function loadConnections(): ConnState {
     /* corrupt storage */
   }
   return { connections: [], activeConnection: '' }
-}
-
-function sidebarCardIcon(c: Card) {
-  if (isThreadCard(c) && threadPropsOf(c).forkOf) return <GitBranch size={13} className="item-icon fork" />
-  return renderCardIcon(cardKind(c), 13)
-}
-
-/** A row in the sidebar's tree, with its attached children underneath. */
-function SideNode(props: {
-  label: string
-  hint: string
-  icon: React.ReactNode
-  active: boolean
-  busy?: boolean
-  open: boolean
-  onToggle?(): void
-  onOpen(): void
-  children: React.ReactNode
-}) {
-  return (
-    <li className="side-node">
-      <div className={`side-item-row${props.active ? ' on' : ''}`}>
-        {props.onToggle ? (
-          <button type="button" className="side-twisty" aria-label={props.open ? 'Collapse' : 'Expand'} aria-expanded={props.open} onClick={props.onToggle}>
-            {props.open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-          </button>
-        ) : (
-          <span className="side-twisty" aria-hidden="true" />
-        )}
-        <button type="button" className="side-item" onClick={props.onOpen} aria-current={props.active ? 'page' : undefined} title={props.hint}>
-          {props.icon}
-          <span className="side-item-name">{props.label}</span>
-          {props.busy && <Loader2 size={11} className="spin" />}
-        </button>
-      </div>
-      {props.open && props.onToggle && props.children}
-    </li>
-  )
-}
-
-function Sidebar(props: {
-  projects: Project[]
-  boards: Record<string, Board>
-  activeId: string
-  focusId: string | null
-  busy: Set<string>
-  openProjectBoard(id: string): void
-  openSidebarFrame(projectId: string, cardId: string): void
-  restoreArchived(projectId: string, cardId: string): void
-  deleteArchived(projectId: string, cardId: string): void
-  newProject(): void
-  projectMenu(p: Project, rect: DOMRect): void
-  footer: React.ReactNode
-}) {
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
-
-  const toggleCollapse = (id: string) => {
-    setCollapsed((old) => {
-      const next = new Set(old)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
-  const toggleExpanded = (id: string) => {
-    setExpanded((old) => {
-      const next = new Set(old)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
-  // Opening a child card expands its parent row in the sidebar tree.
-  const activeBoard = props.boards[props.activeId]
-  useEffect(() => {
-    if (!activeBoard || !props.focusId) return
-    const up: string[] = []
-    const seen = new Set<string>()
-    let c = cardOf(activeBoard, props.focusId)
-    while (c?.parentId && !seen.has(c.id)) {
-      seen.add(c.id)
-      up.push(c.parentId)
-      c = cardOf(activeBoard, c.parentId)
-    }
-    if (up.length) setExpanded((old) => (up.every((x) => old.has(x)) ? old : new Set([...old, ...up])))
-  }, [props.focusId, props.activeId]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const cardNode = (p: Project, b: Board, c: Card, isActiveProject: boolean): React.ReactNode => {
-    const kids = childrenOf(b, c.id)
-    const spec = getCardCore(cardKind(c))
-    return (
-      <SideNode
-        key={c.id}
-        label={c.title}
-        hint={`${spec.label}: ${c.title}`}
-        icon={sidebarCardIcon(c)}
-        active={isActiveProject && props.focusId === c.id}
-        busy={isRunning(c)}
-        open={expanded.has(c.id)}
-        onToggle={kids.length ? () => toggleExpanded(c.id) : undefined}
-        onOpen={() => props.openSidebarFrame(p.id, c.id)}
-      >
-        <ul className="side-items nested">{kids.map((k) => cardNode(p, b, k, isActiveProject))}</ul>
-      </SideNode>
-    )
-  }
-
-  return (
-    <nav className="side" aria-label="Projects">
-      <div className="rail drag" />
-      <div className="brand">
-        <span className="brandicon">
-          <Network size={16} />
-        </span>
-        <span>Codeboard</span>
-      </div>
-      <div className="side-head">
-        <span>Projects</span>
-        <button type="button" className="iconbtn" aria-label="Add project" title="Open or create a project folder" onClick={props.newProject}>
-          <Plus size={15} />
-        </button>
-      </div>
-      <ul className="side-scroll projects">
-        {props.projects.map((p) => {
-          const b = props.boards[p.id]
-          const isActiveProject = p.id === props.activeId
-          const isBoardActive = isActiveProject && !props.focusId
-          const isOpen = !collapsed.has(p.id)
-          const roots = b ? rootCards(b) : []
-          const nonThreads = roots.filter((c) => c.kind !== 'thread')
-          const threads = roots.filter((c) => c.kind === 'thread')
-          const archived = b ? archivedCards(b) : []
-          const archiveKey = `archive:${p.id}`
-          const archiveOpen = expanded.has(archiveKey)
-          const hasChildren = roots.length > 0 || archived.length > 0
-
-          return (
-            <li key={p.id} className="project-group">
-              <div className={`project-row${isBoardActive ? ' on' : ''}`}>
-                <button
-                  type="button"
-                  className="chevron-btn"
-                  aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${p.name}`}
-                  onClick={() => toggleCollapse(p.id)}
-                >
-                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                </button>
-                <button
-                  type="button"
-                  className="project-item"
-                  onClick={() => props.openProjectBoard(p.id)}
-                  aria-current={isBoardActive ? 'page' : undefined}
-                  title={p.codebasePath || p.name}
-                >
-                  <span className="project-name">{p.name}</span>
-                  {p.codebasePath && <FolderOpen size={12} className="folder" />}
-                  {props.busy.has(p.id) && <Loader2 size={12} className="spin" />}
-                </button>
-                <button type="button" className="iconbtn" aria-label={`${p.name} options`} onClick={(e) => props.projectMenu(p, e.currentTarget.getBoundingClientRect())}>
-                  <MoreHorizontal size={14} />
-                </button>
-              </div>
-
-              {isOpen && hasChildren && (
-                <ul className="side-items" aria-label={`${p.name} elements and threads`}>
-                  {b && nonThreads.map((c) => cardNode(p, b, c, isActiveProject))}
-                  {b && threads.map((c) => cardNode(p, b, c, isActiveProject))}
-                  {archived.length > 0 && (
-                    <li className="side-node side-archive">
-                      <div className="side-item-row">
-                        <button type="button" className="side-item" aria-expanded={archiveOpen} title="Archived cards" onClick={() => toggleExpanded(archiveKey)}>
-                          <span className="side-twisty" aria-hidden="true">
-                            {archiveOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                          </span>
-                          <Archive size={13} className="item-icon thread" />
-                          <span className="side-item-name">Archived</span>
-                          <span className="side-count">{archived.length}</span>
-                        </button>
-                      </div>
-                      {archiveOpen && (
-                        <ul className="side-items nested" aria-label={`${p.name} archived`}>
-                          {archived.map((c) => (
-                            <li key={c.id} className="side-node">
-                              <div className="side-item-row">
-                                <span className="side-twisty" aria-hidden="true" />
-                                <button type="button" className="side-item" aria-label={`Restore ${c.title}`} title="Put it back on the board" onClick={() => props.restoreArchived(p.id, c.id)}>
-                                  {sidebarCardIcon(c)}
-                                  <span className="side-item-name">{c.title}</span>
-                                </button>
-                                <button type="button" className="iconbtn side-row-action" aria-label={`Delete ${c.title}`} title="Delete for good" onClick={() => props.deleteArchived(p.id, c.id)}>
-                                  <Trash2 size={12} />
-                                </button>
-                              </div>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </li>
-                  )}
-                </ul>
-              )}
-            </li>
-          )
-        })}
-      </ul>
-      {props.footer}
-    </nav>
-  )
 }
 
 export function App() {
@@ -442,223 +192,15 @@ export function App() {
     void agent?.detect().then((r) => setProviders(r.providers)).catch(() => {})
   }, [])
 
-  // Handle Codeboard MCP server board tools (board_list, card_read, thread_read, card_create, card_update).
-  useEffect(() => {
-    if (!boardStore.available()) return
-    return boardStore.onMcpRequest(async (req) => {
-      const reply = (ok: boolean, value?: unknown, error?: string) =>
-        void boardStore.mcpReply({ requestId: req.requestId, ok, value, error })
-      try {
-        const pid = req.projectId || store.getSnapshot().activeId
-        const curBoard = pid ? store.board(pid) : undefined
-        if (!pid || !curBoard) throw new Error('No active Codeboard project is open.')
-        const args = req.args ?? {}
+  // Answer the Codeboard MCP server's board tools; agents see the board only through these.
+  useEffect(() => listenForBoardTools({ store, fileSync, renameCardAndFile }), [])
 
-        const codebasePath = store.project(pid)?.codebasePath
-
-        if (req.op === 'board_list') {
-          const cards = curBoard.cards
-            .filter((c) => !c.archived)
-            .map((c) => {
-              const file = cardAbsPath(c, codebasePath)
-              return { id: c.id, kind: cardKind(c), title: c.title, ...(file ? { file } : {}), ...(c.parentId ? { parentId: c.parentId } : {}) }
-            })
-          return reply(true, { projectId: pid, cards })
-        }
-
-        if (req.op === 'card_read') {
-          const id = String(args.id || '').trim()
-          const c = cardOf(curBoard, id)
-          if (!c) throw new Error(`Card not found: ${id}`)
-          const offset = Math.max(0, Number(args.offset) || 0)
-          const limit = Math.min(32000, Math.max(200, Number(args.limit) || 8000))
-          const ck = cardKind(c)
-          const paginate = (text: string) => {
-            const slice = text.slice(offset, offset + limit)
-            return {
-              content: slice,
-              totalLength: text.length,
-              offset,
-              hasMore: offset + slice.length < text.length,
-              ...(offset + slice.length < text.length ? { nextOffset: offset + slice.length } : {}),
-            }
-          }
-          const file = cardAbsPath(c, codebasePath)
-          if (file && cardFiles.available()) {
-            // A file card: its content is the file's readable text (Markdown, code, sheet rows, document text…).
-            const t = await cardFiles.fileText(file, offset, limit)
-            return reply(true, {
-              id: c.id,
-              kind: ck,
-              title: c.title,
-              path: file,
-              content: t.text,
-              totalLength: t.total,
-              offset: t.offset,
-              hasMore: t.hasMore,
-              ...(t.hasMore ? { nextOffset: t.offset + t.text.length } : {}),
-              editWith: 'Edit the file at `path` with your own tools; the card reloads when it changes.',
-            })
-          }
-          if (ck === 'doc') {
-            return reply(true, { id: c.id, kind: 'doc', title: c.title, ...paginate(c.body || '') })
-          }
-          if (ck === 'html') {
-            const [html, state, absPath] = await Promise.all([
-              boardStore.readElementHtml(pid, c.id).catch(() => null),
-              boardStore.readElementState(pid, c.id).catch(() => null),
-              boardStore.elementAbsPath(pid, c.id).catch(() => undefined),
-            ])
-            return reply(true, {
-              id: c.id,
-              kind: 'html',
-              title: c.title,
-              filePath: absPath ?? c.htmlFile,
-              liveContext: c.liveContext,
-              statusBadge: c.statusBadge,
-              state,
-              ...paginate(html ?? c.body ?? ''),
-            })
-          }
-          if (ck === 'browser') {
-            const snap = browserBridge.available() ? await browserBridge.captureContext(pid, c.id, true).catch(() => null) : null
-            return reply(true, {
-              id: c.id,
-              kind: 'browser',
-              title: snap?.title || c.title,
-              url: snap?.url || (c.props?.url as string) || '',
-              screenshotPath: snap?.screenshotAbsPath,
-              consoleErrors: snap?.consoleErrors ?? [],
-              networkErrors: snap?.networkErrors ?? [],
-              ...paginate(snap?.text || ''),
-            })
-          }
-          if (ck === 'terminal') {
-            const snap = terminalBridge.available() ? await terminalBridge.read(c.id).catch(() => null) : null
-            return reply(true, {
-              id: c.id,
-              kind: 'terminal',
-              title: c.title,
-              cwd: snap?.cwd || (c.props?.cwd as string) || '',
-              running: Boolean(snap?.running),
-              command: snap?.command || '',
-              exitCode: snap?.exitCode ?? null,
-              ...paginate(snap?.output || ''),
-            })
-          }
-          if (ck === 'thread') {
-            const msgs = threadPropsOf(c).messages
-            return reply(true, {
-              id: c.id,
-              kind: 'thread',
-              title: c.title,
-              messageCount: msgs.length,
-              messages: msgs.slice(offset, offset + Math.min(40, limit)).map((m) => ({ id: m.id, role: m.role, text: m.text })),
-            })
-          }
-          const absPath = c.asset ? await boardStore.assetAbsPath(pid, c.asset).catch(() => undefined) : undefined
-          return reply(true, { id: c.id, kind: ck, title: c.title, filePath: absPath ?? c.asset })
-        }
-
-        if (req.op === 'thread_read') {
-          const id = String(args.id || '').trim()
-          const c = cardOf(curBoard, id)
-          if (!c || !isThreadCard(c)) throw new Error(`Thread not found: ${id}`)
-          const msgs = threadPropsOf(c).messages
-          const offset = Math.max(0, Number(args.offset) || 0)
-          const limit = Math.min(100, Math.max(1, Number(args.limit) || 40))
-          const slice = msgs.slice(offset, offset + limit)
-          return reply(true, {
-            id: c.id,
-            title: c.title,
-            totalMessages: msgs.length,
-            offset,
-            hasMore: offset + slice.length < msgs.length,
-            messages: slice.map((m) => ({ id: m.id, role: m.role, text: m.text, ...(m.quote ? { quote: m.quote } : {}) })),
-          })
-        }
-
-        if (req.op === 'card_create') {
-          const kind = args.kind === 'html' ? 'html' : 'doc'
-          const title = String(args.title || '').trim() || (kind === 'html' ? 'HTML Element' : 'Document')
-          const content = String(args.content ?? '')
-          const placement = args.placement === 'main' ? 'main' : 'subcard'
-          // A doc is a Markdown file under .codeboard/files/ (projects with a folder); board.json keeps only its path.
-          let docPath: string | undefined
-          if (kind === 'doc' && codebasePath && cardFiles.available()) {
-            await fileSync.filesDirReady(codebasePath)
-            const created = await cardFiles.createFile({
-              dir: resolveFilePath(codebasePath, FILES_DIR),
-              stem: slugForFile(title),
-              ext: 'md',
-              text: docTextFor(content, 'markdown'),
-            })
-            docPath = created.path
-          }
-          const file = docPath ? toStoredPath(codebasePath, docPath) : undefined
-          let createdId = ''
-          let writtenHtml: string | undefined
-          store.commit(pid, (b) => {
-            const res = req.threadId
-              ? createThreadSubcard(b, req.threadId, { kind, title, content, placement, file })
-              : addCard(b, { kind, title, body: file ? '' : content, ...(file ? { props: { file } } : {}), x: 120, y: 120 })
-            createdId = res.id
-            if (kind === 'html') writtenHtml = content
-            return res.board
-          })
-          if (writtenHtml !== undefined && createdId) {
-            await boardStore.writeElementHtml(pid, createdId, writtenHtml).catch(() => {})
-          }
-          return reply(true, {
-            id: createdId,
-            kind,
-            title,
-            ...(docPath ? { path: docPath } : {}),
-            placement: req.threadId ? placement : 'main',
-            ...(req.threadId ? (placement === 'main' ? { threadIsNowSubcardOf: createdId } : { attachedToThread: req.threadId }) : {}),
-          })
-        }
-
-        if (req.op === 'card_update') {
-          const id = String(args.id || '').trim()
-          const existing = cardOf(curBoard, id)
-          if (!existing || (existing.kind !== 'doc' && existing.kind !== 'html')) {
-            throw new Error(`Editable doc/html card not found: ${id}`)
-          }
-          const title = typeof args.title === 'string' ? args.title : undefined
-          const content = typeof args.content === 'string' ? args.content : undefined
-          const docFile = existing.kind === 'doc' ? cardAbsPath(existing, codebasePath) : undefined
-          if (docFile && cardFiles.available()) {
-            // A file-backed doc: write the file (the card reloads), and rename it with the card.
-            if (content !== undefined) await cardFiles.writeText(docFile, docTextFor(content, docFileFormat(docFile)), { notify: true })
-            if (title?.trim() && title.trim() !== existing.title) await renameCardAndFile(pid, id, title.trim())
-            return reply(true, { id, kind: existing.kind, title: title?.trim() || existing.title, path: cardAbsPath(cardOf(store.board(pid)!, id), codebasePath), updated: true })
-          }
-          let writtenHtml: string | undefined
-          store.commit(pid, (b) => {
-            const res = updateCardContent(b, id, { title, content })
-            writtenHtml = res.html
-            return res.board
-          })
-          if (writtenHtml !== undefined) {
-            await boardStore.writeElementHtml(pid, id, writtenHtml).catch(() => {})
-          }
-          return reply(true, { id, kind: existing.kind, title: title ?? existing.title, updated: true })
-        }
-
-        throw new Error(`Unknown board MCP op: ${req.op}`)
-      } catch (e) {
-        reply(false, undefined, e instanceof Error ? e.message : String(e))
-      }
-    })
-  }, [])
-
-  // Agent MCP `browser_open` requests spawn a live browser card right onto the active board.
+  // Agent MCP `browser_open` requests spawn a live browser card on the calling thread's board (else the active one).
   useEffect(() => {
     if (!browserBridge.available()) return
     return browserBridge.onEvent((ev) => {
       if (ev.type !== 'open-card') return
-      const pid = store.getSnapshot().activeId
+      const pid = ev.projectId && store.board(ev.projectId) ? ev.projectId : store.getSnapshot().activeId
       const curBoard = pid ? store.board(pid) : undefined
       if (!pid || !curBoard) {
         void browserBridge.openCardReply(ev.requestId, { error: 'No active Codeboard project is open.' }).catch(() => {})
@@ -725,10 +267,15 @@ export function App() {
     if (!c || c.archived) setFocus(null)
   }, [board, focus])
 
+  const openSettings = useCallback((section: 'providers' | 'secrets' | 'devices' = 'providers') => {
+    setSettingsSection(section)
+    setConnectionsOpen(true)
+  }, [])
+
   function ensureConnection(): boolean {
     if (currentConnection) return true
     setConnectionError('Add an agent connection to start.')
-    setConnectionsOpen(true)
+    openSettings()
     return false
   }
 
@@ -819,51 +366,54 @@ export function App() {
     if (id) showNew(id)
   }
 
-  const deleteCardConfirmed = useCallback(
-    (cardId: string, skipConfirm = false) => {
-      const b = store.board(projectId)
-      const item = b && cardOf(b, cardId)
-      if (!item) return
-      const codebasePath = store.project(projectId)?.codebasePath
-      const fileAbs = item.kind === 'html' ? undefined : cardAbsPath(item, codebasePath)
-      // Files Codeboard made in .codeboard/files/ go to the Trash with their card; the user's own files stay put.
-      const ownedFile = fileAbs && cardFileOf(item)?.startsWith(`${FILES_DIR}/`) ? fileAbs : undefined
-      const perform = () => {
-        commit((cur) => removeCard(cur, cardId))
-        if (ownedFile && cardFiles.available()) {
-          void cardFiles.trash(ownedFile).catch((e) => store.setNotice(`Couldn't move ${baseName(ownedFile)} to the Trash: ${errorText(e)}`))
-        }
-        if (focus?.id === cardId) setFocus(null)
-        if (item.kind === 'html' && boardStore.available()) {
-          void boardStore.deleteElementFiles(projectId, cardId).catch(() => {})
-        }
-        if (item.kind === 'terminal' && terminalBridge.available()) {
-          void terminalBridge.dispose(cardId).catch(() => {})
-        }
+  /** Delete a card for good (from the board or the archive), asking first unless it's an empty thread. */
+  const deleteCardConfirmed = useCallback((pid: string, cardId: string) => {
+    const b = store.board(pid)
+    const item = b && cardOf(b, cardId)
+    if (!item) return
+    const codebasePath = store.project(pid)?.codebasePath
+    const fileAbs = item.kind === 'html' ? undefined : cardAbsPath(item, codebasePath)
+    // Files Codeboard made in .codeboard/files/ go to the Trash with their card; the user's own files stay put.
+    const ownedFile = fileAbs && cardFileOf(item)?.startsWith(`${FILES_DIR}/`) ? fileAbs : undefined
+    const perform = () => {
+      // A reply still running is stopped first, so the agent doesn't keep working for a card that's gone.
+      const cur = cardOf(store.board(pid)!, cardId)
+      if (cur && isThreadCard(cur)) {
+        for (const m of threadPropsOf(cur).messages) if (m.status === 'running') runner.cancel(pid, cardId, m.id)
       }
-      if (skipConfirm || (isThreadCard(item) && threadPropsOf(item).messages.length === 0)) {
-        perform()
-        return
+      store.commit(pid, (x) => removeCard(x, cardId))
+      if (ownedFile && cardFiles.available()) {
+        void cardFiles.trash(ownedFile).catch((e) => store.setNotice(`Couldn't move ${baseName(ownedFile)} to the Trash: ${errorText(e)}`))
       }
-      const kidCount = childrenOf(b, cardId).length
-      const kidsNote = kidCount
-        ? `Its ${kidCount} subcard${kidCount === 1 ? '' : 's'} move${kidCount === 1 ? 's' : ''} up to ${item.parentId ? 'its parent card' : 'the board'}.`
-        : ''
-      setDialog({
-        kind: 'confirm',
-        title: `Delete “${item.title}”?`,
-        body: ownedFile
-          ? `Its file ${baseName(ownedFile)} moves to the Trash.${kidsNote ? ` ${kidsNote}` : ''}`
-          : fileAbs
-            ? `The card is removed; the file stays on disk at ${fileAbs}.${kidsNote ? ` ${kidsNote}` : ''}`
-            : kidsNote || "It's deleted for good.",
-        submit: 'Delete',
-        danger: true,
-        onSubmit: perform,
-      })
-    },
-    [projectId, commit, focus?.id],
-  )
+      if (item.kind === 'html' && boardStore.available()) {
+        void boardStore.deleteElementFiles(pid, cardId).catch(() => {})
+      }
+      if (item.kind === 'terminal' && terminalBridge.available()) {
+        void terminalBridge.dispose(cardId).catch(() => {})
+      }
+    }
+    // An empty thread goes without asking.
+    if (isThreadCard(item) && threadPropsOf(item).messages.length === 0) {
+      perform()
+      return
+    }
+    const kidCount = childrenOf(b, cardId).length
+    const kidsNote = kidCount
+      ? `Its ${kidCount} subcard${kidCount === 1 ? '' : 's'} move${kidCount === 1 ? 's' : ''} up to ${item.parentId ? 'its parent card' : 'the board'}.`
+      : ''
+    setDialog({
+      kind: 'confirm',
+      title: `Delete “${item.title}”?`,
+      body: ownedFile
+        ? `Its file ${baseName(ownedFile)} moves to the Trash.${kidsNote ? ` ${kidsNote}` : ''}`
+        : fileAbs
+          ? `The card is removed; the file stays on disk at ${fileAbs}.${kidsNote ? ` ${kidsNote}` : ''}`
+          : kidsNote || "It's deleted for good.",
+      submit: 'Delete',
+      danger: true,
+      onSubmit: perform,
+    })
+  }, [])
 
   const actions: FrameActions = {
     send: (threadId, text, quote, refs) => {
@@ -902,9 +452,6 @@ export function App() {
     archiveCards: (cardIds) => {
       commit((b) => archiveCards(b, cardIds))
     },
-    restoreCard: (cardId) => {
-      commit((b) => restoreCard(b, cardId))
-    },
     convertForkToDoc: (forkId) => {
       let docId: string | undefined
       commit((b) => {
@@ -933,7 +480,7 @@ export function App() {
         }).board
       })
     },
-    deleteCard: (cardId) => deleteCardConfirmed(cardId),
+    deleteCard: (cardId) => deleteCardConfirmed(projectId, cardId),
     toggleSidebar: (cardId, open) => {
       commit((b) => toggleCardSidebar(b, cardId, open))
     },
@@ -984,8 +531,7 @@ export function App() {
       const b = store.board(projectId)
       const c = b && cardOf(b, cardId)
       if (!b || !c) return
-      const ck = cardKind(c)
-      const ref: MessageRef = { kind: 'card', id: c.id, title: c.title, cardKind: ck, artifactKind: ck, ...(c.asset ? { asset: c.asset } : {}) }
+      const ref = cardRefOf(c)
       // Nearest thread above the card, else the card's own latest thread subcard, else a new one attached to it.
       let threadId =
         ancestorsOf(b, c).find((a) => isThreadCard(a) && !a.archived)?.id ??
@@ -1009,12 +555,7 @@ export function App() {
         focusFrame(threadId, [ref])
       }
     },
-    focusFrame,
     openRef,
-    saveHtmlSource: async (cardId, html) => {
-      // The body is written to the element's index.html by the file sync, then cleared from the board.
-      commit((b) => patchCard(b, cardId, (a) => ({ ...a, body: html, updatedAt: Date.now() })))
-    },
     saveDocBody: (cardId, body) => {
       commit((b) => patchCard(b, cardId, (a) => ({ ...a, body, updatedAt: Date.now() })))
     },
@@ -1062,21 +603,15 @@ export function App() {
         })
         .catch(() => {})
     },
-    openSettings: (section) => {
-      setSettingsSection(section ?? 'providers')
-      setConnectionsOpen(true)
-    },
-    menu: setMenu,
-    close: unfocus,
+    openSettings,
   }
 
   // ─── Board actions ─────────────────────────────────────────────────────────
 
-  const newThreadAt = (x: number, y: number, avoidOverlap = false) => {
+  const newThreadAt = (x: number, y: number) => {
     let id = ''
     commit((b) => {
-      const spot = avoidOverlap ? freeSpotNear(b, x, y, NODE_THREAD_W) : { x, y }
-      const r = addThread(b, spot)
+      const r = addThread(b, { x, y })
       id = r.id
       return r.board
     })
@@ -1251,11 +786,12 @@ export function App() {
       kind === 'html'
         ? '<!doctype html>\n<html><body style="font-family:system-ui;padding:24px;color:#ddd;background:#18191c">\n  <h2>New HTML card</h2>\n  <p>Ask a thread to build something here.</p>\n</body></html>\n'
         : undefined
+    // An HTML card's body is written to its index.html by the file sync, then cleared from the board.
     let id = ''
     commit((b) => {
       const r = addCard(b, {
         kind,
-        title: kind === 'doc' ? 'Untitled doc' : core.label,
+        title: core.label,
         ...(starterHtml ? { body: starterHtml } : {}),
         x: Math.round(at.x - w / 2),
         y: Math.round(at.y - 40),
@@ -1263,9 +799,7 @@ export function App() {
       id = r.id
       return r.board
     })
-    if (!id) return
-    if (starterHtml && boardStore.available()) void boardStore.writeElementHtml(projectId, id, starterHtml).catch(() => {})
-    showNew(id)
+    if (id) showNew(id)
   }
 
   const startThreadWithRefs = (refs: MessageRef[], at: { x: number; y: number }) => {
@@ -1343,19 +877,15 @@ export function App() {
     return map
   }
 
+  /** A dropped reply becomes a card; an HTML card's body reaches its index.html through the file sync. */
   const dropChatToCard = async (content: string, at: { x: number; y: number }): Promise<string | undefined> => {
     const images = await resolveDropImages(content)
     let createdId: string | undefined
-    let writtenHtml: { id: string; html: string } | undefined
     commit((b) => {
       const r = createCardFromChatDrop(b, content, at, Date.now(), images)
       createdId = r.id
-      if (r.kind === 'html' && r.html) writtenHtml = { id: r.id, html: r.html }
       return r.board
     })
-    if (writtenHtml && boardStore.available()) {
-      void boardStore.writeElementHtml(projectId, writtenHtml.id, writtenHtml.html).catch(() => {})
-    }
     return createdId
   }
 
@@ -1364,7 +894,7 @@ export function App() {
     const item = b && cardOf(b, id)
     if (!item) return
     const kind = cardKind(item)
-    const ref: MessageRef = { kind: 'card', id: item.id, title: item.title, cardKind: kind, artifactKind: kind, asset: item.asset }
+    const ref = cardRefOf(item)
     const fileOfItem = kind === 'html' || !cardFiles.available() ? undefined : cardAbsPath(item, project?.codebasePath)
 
     setMenu({
@@ -1408,7 +938,7 @@ export function App() {
         {
           label: getCardCore(kind).deleteLabel,
           danger: true,
-          onClick: () => deleteCardConfirmed(id),
+          onClick: () => deleteCardConfirmed(projectId, id),
         },
       ],
     })
@@ -1505,27 +1035,31 @@ export function App() {
   // ─── Render ────────────────────────────────────────────────────────────────
 
   const busy = new Set(Object.values(snap.boards).filter((b) => b.cards.some(isRunning)).map((b) => b.projectId))
-  const agentControls: AgentControlProps = {
-    connections: connState.connections,
-    activeId: connState.activeConnection,
-    providers,
-    onSelect: (id) => setConnState((s) => ({ ...s, activeConnection: id })),
-    onModelChange: (id, model) => setConnState((s) => ({ ...s, connections: s.connections.map((c) => (c.id === id ? { ...c, model } : c)) })),
-    onSelectModel: (id, model) =>
-      setConnState((s) => ({
-        activeConnection: id,
-        connections: s.connections.map((c) => (c.id === id ? { ...c, model } : c)),
-      })),
-    onEffortChange: (id, effort: ThinkingLevel) =>
-      setConnState((s) => ({
-        activeConnection: id,
-        connections: s.connections.map((c) => (c.id === id ? { ...c, effort } : c)),
-      })),
-    onManage: () => setConnectionsOpen(true),
-  }
+  // Memoized: every card gets these, so a new object each render would re-render every card.
+  const agentControls = useMemo<AgentControlProps>(
+    () => ({
+      connections: connState.connections,
+      activeId: connState.activeConnection,
+      providers,
+      onSelect: (id) => setConnState((s) => ({ ...s, activeConnection: id })),
+      onModelChange: (id, model) => setConnState((s) => ({ ...s, connections: s.connections.map((c) => (c.id === id ? { ...c, model } : c)) })),
+      onSelectModel: (id, model) =>
+        setConnState((s) => ({
+          activeConnection: id,
+          connections: s.connections.map((c) => (c.id === id ? { ...c, model } : c)),
+        })),
+      onEffortChange: (id, effort: ThinkingLevel) =>
+        setConnState((s) => ({
+          activeConnection: id,
+          connections: s.connections.map((c) => (c.id === id ? { ...c, effort } : c)),
+        })),
+      onManage: () => openSettings('providers'),
+    }),
+    [connState, providers, openSettings],
+  )
   const sideFooter = (
     <div className="side-footer">
-      <button type="button" className="settings-btn" aria-label="Settings" onClick={() => { setSettingsSection('providers'); setConnectionsOpen(true) }}>
+      <button type="button" className="settings-btn" aria-label="Settings" onClick={() => openSettings()}>
         <Settings size={15} />
         <span>Settings</span>
       </button>
@@ -1553,19 +1087,7 @@ export function App() {
           store.commit(pid, (b) => restoreCard(b, cardId))
           void store.open(pid).then(() => focusFrame(cardId, undefined, pid))
         }}
-        deleteArchived={(pid, cardId) => {
-          const b = store.board(pid)
-          const c = b && cardOf(b, cardId)
-          if (!b || !c) return
-          setDialog({
-            kind: 'confirm',
-            title: `Delete “${c.title}”?`,
-            body: "It's deleted for good.",
-            submit: 'Delete',
-            danger: true,
-            onSubmit: () => store.commit(pid, (cur) => removeCard(cur, cardId)),
-          })
-        }}
+        deleteArchived={deleteCardConfirmed}
         newProject={openAddProjectDialog}
         projectMenu={projectMenu}
         footer={sideFooter}
@@ -1642,7 +1164,6 @@ export function App() {
               actions={actions}
               agentControls={agentControls}
               keysBlocked={Boolean(menu || dialog || connectionsOpen)}
-              newThreadAt={newThreadAt}
               unfocus={unfocus}
               onConsumedInitialRefs={() => setFocus((cur) => (cur?.initialRefs ? { ...cur, initialRefs: undefined } : cur))}
               move={(id, x, y) => commit((b) => moveCard(b, id, x, y))}
@@ -1655,7 +1176,6 @@ export function App() {
               undoDrawing={() => commit((b) => undoDrawing(b))}
               importMediaData={importMediaData}
               addBrowserAt={addBrowserAt}
-              addTerminalAt={addTerminalAt}
               addCardAt={addCardAt}
               createCardFromChatDrop={dropChatToCard}
               openFilesAt={openFilesAt}

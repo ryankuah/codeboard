@@ -2,7 +2,7 @@
   "name": "codeboard",
   "productName": "Codeboard",
   "version": "0.3.0",
-  "description": "Plan with local AI agents in a tree of sections: plans, open questions and context, with agents that merge their work.",
+  "description": "An infinite board for working with AI agents: threads, files, previews and live widgets side by side.",
   "private": true,
   "type": "module",
   "main": "electron/main.cjs",
@@ -11,7 +11,7 @@
     "build": "tsc --noEmit && vite build",
     "test": "node --experimental-strip-types --test src/core/*.test.ts tests/*.test.cjs",
     "test:desktop": "npm run build && node tests/desktop.mjs",
-    "demo": "npm run build && node scripts/demo/record.mjs",
+    "demo": "npm run build && node scripts/demo/record-all.mjs",
     "dist:mac": "sh scripts/dist-mac.sh",
     "licenses": "node scripts/third-party-licenses.mjs"
   },

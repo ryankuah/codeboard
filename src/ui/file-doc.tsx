@@ -14,7 +14,22 @@ export type FileDocIO<T> = {
   /** Read the file: its content for the editor and the hash of the bytes on disk. `null` when it doesn't exist. */
   load(absPath: string): Promise<{ content: T; hash: string } | null>
   /** Write content; resolves the hash of what was written (main records it, so the watcher ignores our own save). */
-  save?(absPath: string, content: T): Promise<{ hash: string }>
+  save(absPath: string, content: T): Promise<{ hash: string }>
+}
+
+// Binary files travel between main and the page as base64.
+export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer())
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  return btoa(bin)
 }
 
 export const textIO: FileDocIO<string> = {
@@ -40,17 +55,18 @@ export const binaryIO: FileDocIO<string> = {
 export type FileDoc<T> = {
   status: FileDocStatus
   error: string
+  /** What's on disk as far as the card knows: as loaded, then as last saved (an editor mounted again starts from it). */
   content: T | undefined
   /** Bumps whenever content was (re)loaded from disk, so editors know to replace what they show. */
   version: number
   dirty: boolean
   conflict: boolean
   /**
-   * The editor's content changed: remember it and save shortly (unless read-only, locked or in conflict). Heavy editors
+   * The editor's content changed: remember it and save shortly (unless locked, in conflict or missing). Heavy editors
    * pass a function that serializes on demand, so the card is dirty at once but only serializes when it saves.
    */
   change(content: T | (() => T | Promise<T>)): void
-  /** Save pending edits now (e.g. on blur or unmount). */
+  /** Save pending edits now (e.g. when the card is deselected). */
   flush(): Promise<void>
   /** Throw away unsaved edits and show what's on disk. */
   reload(): Promise<void>
@@ -61,7 +77,7 @@ export type FileDoc<T> = {
 export function useFileDoc<T>(
   absPath: string | undefined,
   io: FileDocIO<T>,
-  opts: { readOnly?: boolean; locked?: boolean; saveAfterMs?: number } = {},
+  opts: { locked?: boolean; saveAfterMs?: number } = {},
 ): FileDoc<T> {
   const saveAfterMs = opts.saveAfterMs ?? SAVE_AFTER_MS
   const [status, setStatus] = useState<FileDocStatus>(absPath ? 'loading' : 'unavailable')
@@ -74,12 +90,22 @@ export function useFileDoc<T>(
   const pending = useRef<{ content: T | (() => T | Promise<T>) } | null>(null)
   const timer = useRef<number | undefined>(undefined)
   const saving = useRef<Promise<void> | null>(null)
-  const state = useRef({ dirty: false, conflict: false, readOnly: Boolean(opts.readOnly), locked: Boolean(opts.locked) })
-  state.current.readOnly = Boolean(opts.readOnly)
+  // Counters, so a slow load can tell it was overtaken by a newer load or by an edit.
+  const loads = useRef(0)
+  const edits = useRef(0)
+  const state = useRef({ dirty: false, conflict: false, missing: false, loading: false, locked: Boolean(opts.locked) })
   state.current.locked = Boolean(opts.locked)
   const ioRef = useRef(io)
   ioRef.current = io
+  // Saves go to the path the card shows now: when its file is renamed or moved, edits still pending follow it there
+  // instead of bringing back the old name.
+  const pathRef = useRef(absPath)
+  pathRef.current = absPath
 
+  const markStatus = (s: FileDocStatus) => {
+    state.current.missing = s === 'missing'
+    setStatus(s)
+  }
   const markDirty = (d: boolean) => {
     state.current.dirty = d
     setDirty(d)
@@ -89,11 +115,23 @@ export function useFileDoc<T>(
     setConflict(c)
   }
 
-  const loadFromDisk = useCallback(async (p: string) => {
+  /** Read the file and show it. `keepEdits`: an edit made while it was being read isn't thrown away (it's a conflict). */
+  const loadFromDisk = useCallback(async (p: string, keepEdits = false) => {
+    const load = ++loads.current
+    const editsBefore = edits.current
+    state.current.loading = true
     try {
+      // Not while our own save is being written: the read could see the file from before it.
+      while (saving.current) await saving.current
       const r = await ioRef.current.load(p)
+      if (load !== loads.current) return
       if (!r) {
-        setStatus('missing')
+        markStatus('missing')
+        return
+      }
+      if (keepEdits && edits.current !== editsBefore) {
+        markConflict(true)
+        markStatus('ready')
         return
       }
       baseHash.current = r.hash
@@ -102,29 +140,37 @@ export function useFileDoc<T>(
       markConflict(false)
       setContent(r.content)
       setVersion((v) => v + 1)
-      setStatus('ready')
+      markStatus('ready')
       setError('')
     } catch (e) {
-      setStatus('error')
+      if (load !== loads.current) return
+      markStatus('error')
       setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (load === loads.current) state.current.loading = false
     }
   }, [])
 
   const doSave = useCallback(async (force = false) => {
     window.clearTimeout(timer.current)
-    const p = absPath
-    const save = ioRef.current.save
-    if (!p || !save || !pending.current) return
-    if (!force && (state.current.readOnly || state.current.locked || state.current.conflict)) return
-    if (saving.current) await saving.current
+    // One save at a time: a call made meanwhile waits, then saves whatever is pending by then.
+    while (saving.current) await saving.current
+    const p = pathRef.current
     const next = pending.current
-    if (!next) return
+    if (!p || !next) return
+    // Not over an outside change (being read, or in conflict), a missing file (that would bring back a file someone
+    // deleted or moved) or a file an agent holds.
+    const s = state.current
+    if (!force && (s.locked || s.conflict || s.missing || s.loading)) return
+    const load = loads.current
+    const save = ioRef.current.save
     const run = (async () => {
       try {
         const content = typeof next.content === 'function' ? await (next.content as () => T | Promise<T>)() : next.content
         const r = await save(p, content)
         baseHash.current = r.hash
         setError('')
+        if (load === loads.current) setContent(content)
         if (pending.current === next) {
           pending.current = null
           markDirty(false)
@@ -135,29 +181,31 @@ export function useFileDoc<T>(
     })()
     saving.current = run
     await run
-    saving.current = null
-  }, [absPath])
+    if (saving.current === run) saving.current = null
+  }, [])
 
   // Load and watch the file; follow outside changes.
   useEffect(() => {
     if (!absPath || !cardFiles.available()) {
-      setStatus('unavailable')
+      markStatus('unavailable')
       return
     }
     let alive = true
-    setStatus('loading')
+    markStatus('loading')
     void cardFiles.watch(absPath).catch(() => {})
     void loadFromDisk(absPath)
     const off = cardFiles.onEvent((ev) => {
       if (!alive || ev.path !== absPath) return
       if (ev.type === 'missing') {
-        setStatus('missing')
+        markStatus('missing')
         return
       }
       const decision = decideExternalChange({ diskHash: ev.hash, baseHash: baseHash.current, dirty: state.current.dirty })
-      if (decision === 'reload') void loadFromDisk(absPath)
-      else if (decision === 'conflict') markConflict(true)
-      else if (ev.type === 'restored') setStatus('ready')
+      if (decision === 'reload') void loadFromDisk(absPath, true)
+      else {
+        if (decision === 'conflict') markConflict(true)
+        if (ev.type === 'restored') markStatus('ready')
+      }
     })
     return () => {
       alive = false
@@ -169,7 +217,7 @@ export function useFileDoc<T>(
 
   const change = useCallback(
     (next: T | (() => T | Promise<T>)) => {
-      if (state.current.readOnly) return
+      edits.current++
       pending.current = { content: next }
       markDirty(true)
       window.clearTimeout(timer.current)
@@ -256,6 +304,9 @@ export function FileDocBanner({
   }
   return null
 }
+
+/** The banner's input for viewers that only watch their file (PDF, slides, images) when it's missing. */
+export const missingDoc = { status: 'missing' as const, error: '', conflict: false, reload: async () => {}, keepMine: async () => {} }
 
 /** Pick a replacement for a missing file (same extension preferred). */
 export async function pickRelinkPath(absPath: string | undefined): Promise<string | undefined> {

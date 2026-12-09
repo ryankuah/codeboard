@@ -104,6 +104,15 @@ test('new files never overwrite: "Untitled doc.md", then "Untitled doc 2.md"; re
     await wb.xlsx.readFile(sheet.path)
     assert.equal(wb.worksheets[0].name, 'Sheet1', 'a new sheet is a real, empty workbook')
     assert.throws(() => svc.rename({ from: b.path, to: a.path }), /already exists/)
+    // Changing only the case of a name works, also on a case-insensitive disk (where the new name "exists").
+    const recased = svc.rename({ from: b.path, to: path.join(dir, 'UNTITLED DOC 2.md') })
+    assert.ok(fs.readdirSync(dir).includes('UNTITLED DOC 2.md'))
+    assert.equal(fs.readFileSync(recased.path, 'utf8'), '# B\n')
+    // Traversal stems and empty paths are rejected/sanitized.
+    const safeDot = await svc.createFile({ dir, stem: '..', ext: '', text: 'ok' })
+    assert.equal(path.dirname(safeDot.path), path.resolve(dir))
+    assert.equal(path.basename(safeDot.path), 'Untitled')
+    assert.throws(() => svc.read({ path: '' }), /File path is required/)
     // Only files Codeboard made in .codeboard/files/ can be trashed.
     await assert.rejects(svc.trash({ path: a.path }), /\.codeboard\/files/)
   } finally {
@@ -159,7 +168,7 @@ test('.gitignore: a plain ".codeboard" rule is narrowed so .codeboard/files/ is 
 test('sheets: CSV round-trips; saving an .xlsx changes only edited cells, keeping dates, links and formulas', async () => {
   const dir = tmp()
   try {
-    assert.deepEqual(parseCsv('a,"b, c"\n1,"say ""hi"""\n'), [['a', 'b, c'], ['1', 'say "hi"']])
+    assert.deepEqual(parseCsv('\uFEFFa,"b, c"\n1,"say ""hi"""\n'), [['a', 'b, c'], ['1', 'say "hi"']])
     const csv = path.join(dir, 'export.csv')
     fs.writeFileSync(csv, 'name,amount\nrent,1200\n')
     const data = await readSheet(csv)
@@ -218,7 +227,7 @@ test('file_read text: plain text, xlsx rows, pptx slide text, docx paragraphs, P
     assert.equal((await readFileText(xlsx)).text, '## Sheet: Q1\n1\titem\tcost\n2\trent\t1200')
 
     const slide = (t) =>
-      `<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${t}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`
+      `<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t xml:space="preserve">${t}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`
     const pz = new JSZip()
     pz.file('ppt/slides/slide2.xml', slide('Second &amp; last'))
     pz.file('ppt/slides/slide1.xml', slide('Title slide'))

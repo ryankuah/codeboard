@@ -1,12 +1,11 @@
 // A chat column: the messages of one thread (or fork), reference chips, and its message box.
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowUp, Code2, FileText, GitBranch, Loader2, MessageSquare, Paperclip, PenTool, X } from 'lucide-react'
+import { ArrowUp, Code2, FileText, GitBranch, MessageSquare, Paperclip, PenTool, X } from 'lucide-react'
 import { htmlToPlainText, markdownBlocks, markdownToHtml } from '../core/html'
 import type { Board, Card, Message, MessageRef } from '../core/model'
-import { cardKind, isRunning, refCardKind, rootCards, threadPropsOf } from '../core/model'
+import { cardKind, deviceRefOf, isRunning, refCardKind, rootCards, threadPropsOf } from '../core/model'
 import { dragBlocks, overEmptyBoard } from './block-drag'
-import { openExternalUrl } from './bridge'
 import { renderCardIcon } from './card-registry'
 import { ComposerAgentControls } from './connections'
 import type { AgentControlProps } from './connections'
@@ -14,9 +13,11 @@ import { RichBody } from './rich'
 import { MessageTrace } from './trace'
 import type { RequestResponseHandler } from './trace'
 
+const EMPTY_FORKS: Card[] = []
+
 export function Markdown({ text, boardId, codebasePath, className = '' }: { text: string; boardId: string; codebasePath?: string; className?: string }) {
   const html = useMemo(() => markdownToHtml(text), [text])
-  return <RichBody boardId={boardId} codebasePath={codebasePath} html={html} exists={() => false} titleOf={() => undefined} onOpenExternal={(u) => void openExternalUrl(u)} className={className} />
+  return <RichBody boardId={boardId} codebasePath={codebasePath} html={html} className={className} />
 }
 
 const BLOCKS = 'p, li, h1, h2, h3, h4, h5, h6, pre, blockquote, table, .viz-block'
@@ -33,7 +34,7 @@ export function passageAt(root: HTMLElement, target: EventTarget | null): string
   return (el as HTMLElement).innerText.trim().slice(0, 1200)
 }
 
-export function refIcon(ref: MessageRef) {
+function refIcon(ref: MessageRef) {
   if (ref.kind === 'drawing') return <PenTool size={12} />
   const ck = refCardKind(ref)
   if (ck === 'thread') return <MessageSquare size={12} />
@@ -95,15 +96,18 @@ export function ForkPrompt({
   const [text, setText] = useState('')
   const boxRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  const plainQuote = useMemo(() => htmlToPlainText(markdownToHtml(quote)), [quote])
 
   useEffect(() => {
     inputRef.current?.focus({ preventScroll: true })
     const down = (e: PointerEvent) => {
-      if (!boxRef.current?.contains(e.target as Node)) onClose()
+      if (!boxRef.current?.contains(e.target as Node)) onCloseRef.current()
     }
     window.addEventListener('pointerdown', down, true)
     return () => window.removeEventListener('pointerdown', down, true)
-  }, [onClose])
+  }, [])
 
   const width = 360
   const left = Math.max(8, Math.min(x, window.innerWidth - width - 8))
@@ -130,7 +134,7 @@ export function ForkPrompt({
       <div className="fork-prompt-head">
         <GitBranch size={12} /> {title}
       </div>
-      <blockquote className="fork-prompt-quote">{htmlToPlainText(markdownToHtml(quote))}</blockquote>
+      <blockquote className="fork-prompt-quote">{plainQuote}</blockquote>
       <textarea
         ref={inputRef}
         rows={2}
@@ -158,7 +162,7 @@ export function ForkPrompt({
 }
 
 export type ChatActions = {
-  send(text: string, quote?: string, refs?: MessageRef[]): void
+  send(text: string, refs?: MessageRef[]): void
   retry(replyId: string): void
   cancel(replyId: string): void
   respondRequest?: RequestResponseHandler
@@ -171,7 +175,7 @@ export type ChatActions = {
 }
 
 /** Blocks picked in one reply (a heading picks its whole section), with their Markdown. */
-export type BlockPick = { msgId: string; ids: string[]; md: string }
+type BlockPick = { msgId: string; ids: string[]; md: string }
 
 // Clicking these does their own thing instead of picking the block they sit in.
 const INTERACTIVE = 'a, button, input, textarea, select, video, iframe, summary, [contenteditable="true"]'
@@ -246,7 +250,7 @@ function Reply({
         />
         {m.text && (
           <div className="msg-body streaming">
-            <RichBody boardId={boardId} codebasePath={codebasePath} html={html} exists={() => false} titleOf={() => undefined} onOpenExternal={(u) => void openExternalUrl(u)} />
+            <RichBody boardId={boardId} codebasePath={codebasePath} html={html} />
           </div>
         )}
       </div>
@@ -278,8 +282,9 @@ function Reply({
     const sel = window.getSelection()
     return Boolean(sel && !sel.isCollapsed && ref.current?.contains(sel.anchorNode))
   }
+  const isInteractive = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest(INTERACTIVE))
   const canLift = (e: React.PointerEvent | React.MouseEvent) =>
-    e.button === 0 && Boolean(actions.dropBlock) && !textSelected() && onPicked(e.target) && !(e.target as Element).closest(INTERACTIVE)
+    e.button === 0 && Boolean(actions.dropBlock) && !textSelected() && onPicked(e.target) && !isInteractive(e.target)
 
   return (
     <div className="msg agent" data-msg-id={m.id}>
@@ -293,7 +298,7 @@ function Reply({
             justDragged.current = false
             return
           }
-          if (e.button !== 0 || textSelected() || (e.target as Element).closest(INTERACTIVE)) return
+          if (e.button !== 0 || textSelected() || isInteractive(e.target)) return
           const el = blockAt(e.target)
           const block = el ? blocks[el.dataset.block!] : undefined
           onPick(block ? { msgId: m.id, ids: block.ids, md: block.md } : null)
@@ -341,7 +346,7 @@ function Reply({
           actions.onRightClickFork(m, passage, { x: e.clientX, y: e.clientY })
         }}
       >
-        <RichBody boardId={boardId} codebasePath={codebasePath} html={html} exists={() => false} titleOf={() => undefined} onOpenExternal={(u) => void openExternalUrl(u)} />
+        <RichBody boardId={boardId} codebasePath={codebasePath} html={html} />
         {ring && <div className="block-ring" style={{ top: ring.top - 5, height: ring.height + 10 }} aria-hidden="true" />}
       </div>
       {m.changedFiles && m.changedFiles.length > 0 && (
@@ -387,12 +392,10 @@ export function Chat({
   board,
   boardId,
   codebasePath,
-  forks = [],
+  forks = EMPTY_FORKS,
   actions,
   agentControls,
   head,
-  quote,
-  clearQuote,
   initialRefs,
   onConsumedInitialRefs,
   onEscapeEmpty,
@@ -410,8 +413,6 @@ export function Chat({
   actions: ChatActions
   agentControls?: AgentControlProps
   head?: React.ReactNode
-  quote?: string
-  clearQuote?(): void
   initialRefs?: MessageRef[]
   onConsumedInitialRefs?(): void
   onEscapeEmpty?(): void
@@ -448,8 +449,12 @@ export function Chat({
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
   }, [count, thread.id])
   useEffect(() => {
-    if ((autoFocus || quote) && composer) return focusSoon(box)
-  }, [autoFocus, quote, composer])
+    if (autoFocus && composer) return focusSoon(box)
+  }, [autoFocus, composer])
+
+  useEffect(() => {
+    if (!composer) setPickerOpen(false)
+  }, [composer])
 
   // Picked blocks stay picked until you press somewhere else, or Esc. ⌘C copies them as Markdown.
   useEffect(() => {
@@ -493,20 +498,36 @@ export function Chat({
   }, [pick])
 
   useEffect(() => {
-    if (!pickerOpen) return
+    if (!pickerOpen || !composer) return
     const down = (e: MouseEvent) => {
       if (!pickerRef.current?.contains(e.target as Node)) setPickerOpen(false)
     }
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPickerOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setPickerOpen(false)
+      }
     }
     window.addEventListener('mousedown', down)
-    window.addEventListener('keydown', key)
+    window.addEventListener('keydown', key, true)
     return () => {
       window.removeEventListener('mousedown', down)
-      window.removeEventListener('keydown', key)
+      window.removeEventListener('keydown', key, true)
     }
-  }, [pickerOpen])
+  }, [pickerOpen, composer])
+
+  const forksByMessage = useMemo(() => {
+    const map = new Map<string, Card[]>()
+    for (const f of forks) {
+      const mid = threadPropsOf(f).forkOf?.messageId
+      if (!mid) continue
+      const list = map.get(mid)
+      if (list) list.push(f)
+      else map.set(mid, [f])
+    }
+    return map
+  }, [forks])
 
   const candidates = useMemo<MessageRef[]>(() => {
     if (!board) return []
@@ -514,7 +535,16 @@ export function Chat({
     for (const c of rootCards(board)) {
       if (c.id === thread.id || c.id === thread.parentId) continue
       const ck = cardKind(c)
-      out.push({ kind: 'card', id: c.id, title: c.title, cardKind: ck, artifactKind: ck, asset: c.asset })
+      const device = ck === 'device' ? deviceRefOf(c) : undefined
+      out.push({
+        kind: 'card',
+        id: c.id,
+        title: c.title,
+        cardKind: ck,
+        artifactKind: ck,
+        ...(c.asset ? { asset: c.asset } : {}),
+        ...(device ? { device } : {}),
+      })
     }
     return out
   }, [board, thread.id, thread.parentId])
@@ -529,10 +559,9 @@ export function Chat({
 
   const send = () => {
     if (!text.trim() || busy) return
-    actions.send(text, quote, refs.length ? refs : undefined)
+    actions.send(text, refs.length ? refs : undefined)
     setText('')
     setRefs([])
-    clearQuote?.()
   }
 
   return (
@@ -585,7 +614,7 @@ export function Chat({
               boardId={boardId}
               codebasePath={codebasePath}
               actions={actions}
-              forks={forks.filter((f) => threadPropsOf(f).forkOf?.messageId === m.id)}
+              forks={forksByMessage.get(m.id) ?? EMPTY_FORKS}
               pick={pick?.msgId === m.id ? pick : null}
               onPick={setPick}
             />
@@ -616,14 +645,6 @@ export function Chat({
                 </button>
               </span>
             ))}
-          </div>
-        )}
-        {quote && (
-          <div className="composer-quote">
-            <span>{quote}</span>
-            <button type="button" className="iconbtn" aria-label="Clear passage" onClick={clearQuote}>
-              <X size={13} />
-            </button>
           </div>
         )}
         <div className="composer-input-row">

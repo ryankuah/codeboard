@@ -4,9 +4,13 @@
 // process-group isolation, stderr drain, quiet watchdog, NDJSON logging, and native forkSession.
 const crypto = require('node:crypto')
 const {
+  abortedError,
+  APPROVAL_OPTIONS,
   attachStderrTail,
+  cleanModelId,
   countPatchStats,
-  createDeltaCoalescer,
+  createPendingRequests,
+  createStreamCoalescer,
   createThreadLogger,
   createTurnWatchdog,
   killProcessGroup,
@@ -46,11 +50,10 @@ function classifyClaudeTool(rawName) {
   if (norm === 'glob' || norm === 'grep' || norm === 'ls' || norm === 'toolsearch') return 'search'
   if (norm === 'webfetch' || norm === 'websearch') return 'web'
   if (norm === 'agent' || norm === 'task') return 'subagent'
-  if (String(rawName || '').startsWith('mcp__')) return 'mcp'
   return 'mcp'
 }
 
-function summarizeToolInput(name, input) {
+function summarizeToolInput(input) {
   if (!input || typeof input !== 'object') return ''
   if (typeof input.command === 'string') return truncateHead(input.command, 4000)
   if (typeof input.file_path === 'string') return input.file_path
@@ -79,6 +82,16 @@ function extractTextFromContent(content) {
     .join('\n')
 }
 
+// Anthropic usage block -> TurnUsage (input counts include cache writes and reads).
+function usageFrom(u) {
+  return {
+    inputTokens: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0),
+    cachedInputTokens: u.cache_read_input_tokens || 0,
+    cacheCreationTokens: u.cache_creation_input_tokens || 0,
+    outputTokens: u.output_tokens || 0,
+  }
+}
+
 function formatStructuredPatch(structuredPatch, filePath) {
   if (!Array.isArray(structuredPatch) || !structuredPatch.length) return ''
   const lines = [`--- a/${filePath || 'file'}`, `+++ b/${filePath || 'file'}`]
@@ -105,18 +118,10 @@ const FAILURE_TERMINAL_REASONS = new Set([
 ])
 
 function createClaudeRuntime({ resolveCommand, envForCli }) {
-  const pendingRequests = new Map() // requestId -> { resolve, kind, toolName, toolInput, toolUseID }
-
-  function respondRequest(requestId, response = {}) {
-    const waiter = pendingRequests.get(requestId)
-    if (!waiter) return false
-    pendingRequests.delete(requestId)
-    waiter.resolve(response)
-    return true
-  }
+  const pendingRequests = createPendingRequests() // requestId -> { resolve, turnKey }
 
   return {
-    respondRequest,
+    respondRequest: (requestId, response = {}) => pendingRequests.respond(requestId, response),
 
     async runTurn({
       message,
@@ -130,7 +135,6 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
       mcpConfig,
       onItem,
       onUsage,
-      onDelta,
       onFileChange,
       signal,
     }) {
@@ -138,7 +142,7 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
       const bin = resolveCommand('claude', command)
       const cwd = validCwd(planDir)
       const logger = createThreadLogger(planDir, cardThreadId || sessionId || 'claude', 'claude')
-      const cleanModel = model && model.trim() && model.trim() !== 'default' ? model.trim() : undefined
+      const cleanModel = cleanModelId(model)
       const cleanEffort =
         typeof effort === 'string' && /^(low|medium|high|max)$/i.test(effort.trim())
           ? effort.trim().toLowerCase()
@@ -164,12 +168,23 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
         else signal.addEventListener('abort', killChild, { once: true })
       }
 
+      let timedOut = null
       const watchdog = createTurnWatchdog({
         onTimeout: (err) => {
+          timedOut = err
           logger.write('lifecycle', { event: 'watchdog_timeout', error: err.message })
           killChild()
         },
       })
+
+      // Requests this turn is waiting on; whatever is still pending when the turn ends is cancelled.
+      const turnKey = {}
+      const waitForUser = (requestId, requestSignal) =>
+        new Promise((resolve) => {
+          const entry = { resolve, turnKey }
+          pendingRequests.add(requestId, entry)
+          requestSignal?.addEventListener('abort', () => pendingRequests.cancel((e) => e === entry), { once: true })
+        })
 
       // Streaming single-turn input async iterable (matches T3 Code's streaming input pattern)
       const promptUuid = crypto.randomUUID()
@@ -229,19 +244,12 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
         onItem?.(item, mode)
       }
 
-      const deltaCoalescer = createDeltaCoalescer((key, { delta, meta }) => {
-        if (meta.kind === 'reasoning') {
-          emitItem({ id: key, kind: 'reasoning', title: 'Thinking', text: delta, streaming: true }, 'append_text')
-        } else {
-          emitItem({ id: key, kind: 'text', text: delta, streaming: true }, 'append_text')
-          onDelta?.(delta)
-        }
-      }, 50)
+      const deltaCoalescer = createStreamCoalescer(emitItem)
 
-      const emitTaskPlan = (planId = 'claude-tasks') => {
+      const emitTaskPlan = () => {
         const tasks = [...taskMap.values()]
         if (!tasks.length) return
-        emitItem({ id: planId, kind: 'plan', title: 'Tasks', tasks, at: Date.now() })
+        emitItem({ id: 'claude-tasks', kind: 'plan', title: 'Tasks', tasks, at: Date.now() })
       }
 
       // canUseTool callback handles AskUserQuestion, ExitPlanMode, and interactive approvals
@@ -280,7 +288,7 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
               multiSelect: Boolean(q.multiSelect),
               allowCustomAnswer: true,
             }))
-            emitItem({
+            const item = {
               id: `request:${requestId}`,
               kind: 'request',
               requestId,
@@ -290,28 +298,11 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
               questions,
               status: 'pending',
               at: Date.now(),
-            })
-            const answer = await new Promise((resolve) => {
-              pendingRequests.set(requestId, { resolve, kind: 'question' })
-              callbackOptions.signal?.addEventListener(
-                'abort',
-                () => {
-                  pendingRequests.delete(requestId)
-                  resolve({ cancelled: true })
-                },
-                { once: true },
-              )
-            })
+            }
+            emitItem(item)
+            const answer = await waitForUser(requestId, callbackOptions.signal)
             if (answer.cancelled) {
-              emitItem({
-                id: `request:${requestId}`,
-                kind: 'request',
-                requestId,
-                requestKind: 'question',
-                title: questions[0]?.header || 'Question',
-                questions,
-                status: 'cancelled',
-              })
+              emitItem({ ...item, status: 'cancelled' })
               return { behavior: 'deny', message: 'User cancelled the question.', toolUseID }
             }
             const formatted = {}
@@ -342,27 +333,13 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
             toolCategory: category,
             title: callbackOptions.title || `Allow ${toolName}?`,
             command: cmd,
-            detail: cmd ? undefined : summarizeToolInput(toolName, toolInput),
+            detail: cmd ? undefined : summarizeToolInput(toolInput),
             reason: callbackOptions.decisionReason || undefined,
-            options: [
-              { id: 'accept', label: 'Approve', decision: 'accept' },
-              { id: 'acceptForSession', label: 'Always allow', decision: 'acceptForSession' },
-              { id: 'decline', label: 'Decline', decision: 'decline' },
-            ],
+            options: APPROVAL_OPTIONS,
             status: 'pending',
             at: Date.now(),
           })
-          const resp = await new Promise((resolve) => {
-            pendingRequests.set(requestId, { resolve, kind: 'approval' })
-            callbackOptions.signal?.addEventListener(
-              'abort',
-              () => {
-                pendingRequests.delete(requestId)
-                resolve({ decision: 'cancel' })
-              },
-              { once: true },
-            )
-          })
+          const resp = await waitForUser(requestId, callbackOptions.signal)
           if (resp.decision === 'accept' || resp.decision === 'acceptForSession') {
             return {
               behavior: 'allow',
@@ -381,7 +358,6 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
           }
         } finally {
           watchdog.resume()
-          watchdog.touch()
         }
       }
 
@@ -444,12 +420,7 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
               streamBlocks.clear()
               const u = inner.message?.usage
               if (u) {
-                turnUsage = {
-                  inputTokens: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0),
-                  cachedInputTokens: u.cache_read_input_tokens || 0,
-                  cacheCreationTokens: u.cache_creation_input_tokens || 0,
-                  outputTokens: u.output_tokens || 0,
-                }
+                turnUsage = usageFrom(u)
                 onUsage?.(turnUsage, activeModel || undefined)
               }
             } else if (inner?.type === 'message_delta' && inner.usage) {
@@ -547,7 +518,7 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
                       name: toolName,
                       title: typeof input.description === 'string' ? input.description : toolName,
                       status: 'running',
-                      input: summarizeToolInput(toolName, input),
+                      input: summarizeToolInput(input),
                       ...(filePath ? { filePath } : {}),
                       at: Date.now(),
                     })
@@ -714,21 +685,11 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
             closeInput()
             const u = ev.usage
             if (u) {
-              turnUsage = {
-                inputTokens: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0),
-                cachedInputTokens: u.cache_read_input_tokens || 0,
-                cacheCreationTokens: u.cache_creation_input_tokens || 0,
-                outputTokens: u.output_tokens || 0,
-                reasoningTokens: u.output_tokens_details?.thinking_tokens,
-              }
+              turnUsage = { ...usageFrom(u), reasoningTokens: u.output_tokens_details?.thinking_tokens }
               onUsage?.(turnUsage, activeModel || undefined)
             }
             const terminalReason = String(ev.terminal_reason || '')
-            if (terminalReason === 'aborted_tools' || terminalReason === 'aborted_streaming') {
-              const e = new Error('Interrupted')
-              e.code = 'ABORTED'
-              throw e
-            }
+            if (terminalReason === 'aborted_tools' || terminalReason === 'aborted_streaming') throw abortedError()
             const isHiddenFailure =
               Boolean(ev.is_error) ||
               ev.subtype !== 'success' ||
@@ -745,13 +706,12 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
             if (typeof ev.result === 'string' && ev.result) resultText = ev.result
           }
         }
+        // A stopped query can end without throwing; it still must not count as a finished turn.
+        if (abortController.signal.aborted) throw abortedError()
       } catch (err) {
         deltaCoalescer.flushAll()
-        if (abortController.signal.aborted || err?.code === 'ABORTED') {
-          const e = new Error('Interrupted')
-          e.code = 'ABORTED'
-          throw e
-        }
+        if (timedOut) throw timedOut
+        if (abortController.signal.aborted || err?.code === 'ABORTED') throw abortedError()
         await stderrTail?.awaitDrained?.()
         const tail = stderrTail?.excerpt?.(400)
         const baseMsg = err?.message || String(err)
@@ -760,8 +720,10 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
         }
         throw new Error(tail && !baseMsg.includes(tail) ? `${baseMsg}\n${tail}` : baseMsg)
       } finally {
+        signal?.removeEventListener('abort', killChild)
         watchdog.stop()
         deltaCoalescer.dispose()
+        pendingRequests.cancel((e) => e.turnKey === turnKey)
         closeInput()
         try {
           q.close?.()
@@ -782,8 +744,8 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
     },
 
     async fork({ sessionId, upToMessageId }) {
-      const sdk = await loadClaudeSdk()
       if (!sessionId) throw new Error('Cannot fork Claude session without a sessionId')
+      const sdk = await loadClaudeSdk()
       // Omit `dir` so moved repositories still locate their original transcript (ClaudeAdapterV2 quirk).
       const res = await sdk.forkSession(sessionId, {
         ...(upToMessageId ? { upToMessageId } : {}),
@@ -792,10 +754,7 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
     },
 
     close() {
-      for (const [, waiter] of pendingRequests) {
-        waiter.resolve({ decision: 'cancel', cancelled: true })
-      }
-      pendingRequests.clear()
+      pendingRequests.cancel()
     },
   }
 }

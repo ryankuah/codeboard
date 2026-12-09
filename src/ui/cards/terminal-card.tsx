@@ -6,6 +6,7 @@ import { terminalPropsOf } from '../../core/model'
 import { terminalBridge } from '../bridge'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
+import { focusSoon } from '../chat'
 
 type TermUiState = {
   cwd: string
@@ -119,7 +120,7 @@ function parseAnsi(input: string): AnsiSpan[] {
   const clean = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
   const spans: AnsiSpan[] = []
   // Strip non-SGR escape sequences, parse SGR (\x1b[...m).
-  const re = /\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)/g
+  const re = /\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
   let last = 0
   let color: string | undefined
   let bold = false
@@ -158,8 +159,10 @@ function parseAnsi(input: string): AnsiSpan[] {
 
 const URL_RE = /(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/[^\s"'<>)]*)?)/g
 
+const STRIP_ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+
 function extractLastLocalUrl(output: string): string | undefined {
-  const stripped = output.replace(/\x1b\[[0-9;]*m/g, '')
+  const stripped = output.replace(STRIP_ANSI_RE, '')
   let last: string | undefined
   for (const m of stripped.matchAll(URL_RE)) last = m[1]
   return last
@@ -223,15 +226,25 @@ function TerminalCardBody({ card, codebasePath, active, autoFocus, actions }: Ca
   const outRef = useRef<HTMLPreElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const ranInitial = useRef(false)
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const initialCwd = tp.cwd || codebasePath || ''
 
   useEffect(() => {
     ensureBridgeSubscription()
     if (!terminalBridge.available()) return
+    let alive = true
     void terminalBridge
       .ensure(card.id, initialCwd)
       .then((snap) => {
+        if (!alive) return
         setTermState(card.id, () => ({
           cwd: snap.cwd || initialCwd,
           running: snap.running,
@@ -245,6 +258,9 @@ function TerminalCardBody({ card, codebasePath, active, autoFocus, actions }: Ca
         }
       })
       .catch(() => {})
+    return () => {
+      alive = false
+    }
   }, [card.id, initialCwd, tp.command])
 
   useEffect(() => {
@@ -252,7 +268,7 @@ function TerminalCardBody({ card, codebasePath, active, autoFocus, actions }: Ca
   }, [ui.output])
 
   useEffect(() => {
-    if (active && autoFocus) inputRef.current?.focus({ preventScroll: true })
+    if (active && autoFocus) return focusSoon(inputRef)
   }, [active, autoFocus])
 
   const submit = () => {
@@ -277,7 +293,7 @@ function TerminalCardBody({ card, codebasePath, active, autoFocus, actions }: Ca
       return
     }
     void terminalBridge.run(card.id, cmd, ui.cwd || initialCwd).catch((e) => {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e))
     })
   }
 

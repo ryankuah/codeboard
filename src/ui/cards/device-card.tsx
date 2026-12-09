@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExtern
 import { Camera, Home, Loader2, Power, RefreshCw, RotateCw, Settings, Smartphone, TriangleAlert } from 'lucide-react'
 import { devicePropsOf } from '../../core/model'
 import { deviceStreamUrl, devicesBridge } from '../bridge'
-import type { DeviceEvent, DeviceHubStatus, DeviceInfo, DeviceRef, DeviceScreen, DeviceSettings, DeviceToolchain } from '../bridge'
+import type { DeviceEvent, DeviceHubStatus, DeviceInfo, DeviceRef, DeviceScreen, DeviceToolchain } from '../bridge'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps } from '../card-registry'
 
@@ -164,6 +164,9 @@ function DeviceStream({ device, onError }: { device: DeviceRef; onError(msg: str
   const [natural, setNatural] = useState({ w: 0, h: 0 })
   const [gen, setGen] = useState(0)
   const pressed = useRef(false)
+  const lastPoint = useRef<{ x: number; y: number } | null>(null)
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
 
   useEffect(() => {
     const el = boxRef.current
@@ -180,6 +183,7 @@ function DeviceStream({ device, onError }: { device: DeviceRef; onError(msg: str
     const t = window.setInterval(() => {
       const img = imgRef.current
       if (img && img.naturalWidth > 0) {
+        onErrorRef.current('')
         setNatural((n) => (n.w === img.naturalWidth && n.h === img.naturalHeight ? n : { w: img.naturalWidth, h: img.naturalHeight }))
       }
     }, 250)
@@ -187,11 +191,8 @@ function DeviceStream({ device, onError }: { device: DeviceRef; onError(msg: str
   }, [gen, device.id])
 
   useEffect(() => {
-    let cancelled = false
-    void devicesBridge.connectInput(device).catch(() => {})
+    void devicesBridge.connectInput({ id: device.id, platform: device.platform }).catch(() => {})
     return () => {
-      cancelled = true
-      void cancelled
       void devicesBridge.disconnectInput(device.id).catch(() => {})
     }
   }, [device.id, device.platform])
@@ -228,18 +229,23 @@ function DeviceStream({ device, onError }: { device: DeviceRef; onError(msg: str
       data-streaming={streaming ? 'true' : 'false'}
       onPointerDown={(e) => {
         if (e.button !== 0) return
+        if (e.target instanceof Element && e.target.closest('button')) return
         e.stopPropagation()
-        ;(e.currentTarget as HTMLElement).focus()
+        e.currentTarget.focus()
         const p = toPoint(e)
         if (!p) return
         pressed.current = true
-        ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+        lastPoint.current = p
+        e.currentTarget.setPointerCapture(e.pointerId)
         send('begin', p)
       }}
       onPointerMove={(e) => {
         if (!pressed.current) return
         const p = toPoint(e)
-        if (p) send('move', p)
+        if (p) {
+          lastPoint.current = p
+          send('move', p)
+        }
       }}
       onPointerUp={(e) => {
         if (!pressed.current) return
@@ -247,10 +253,16 @@ function DeviceStream({ device, onError }: { device: DeviceRef; onError(msg: str
         const el = boxRef.current
         const r = el?.getBoundingClientRect()
         const p = toPoint(e) ?? (r && fit ? { x: Math.min(1, Math.max(0, (e.clientX - r.left - fit.ox) / fit.cw)), y: Math.min(1, Math.max(0, (e.clientY - r.top - fit.oy) / fit.ch)) } : null)
+        lastPoint.current = null
         if (p) send('end', p)
       }}
       onPointerCancel={() => {
+        if (!pressed.current) return
         pressed.current = false
+        if (lastPoint.current) {
+          send('end', lastPoint.current)
+          lastPoint.current = null
+        }
       }}
       onKeyDown={(e) => {
         if (e.metaKey) return
@@ -284,7 +296,17 @@ function DeviceStream({ device, onError }: { device: DeviceRef; onError(msg: str
         </div>
       )}
       {streaming && state && !state.inputConnected && <span className="device-input-badge">View only · input connecting…</span>}
-      <button type="button" className="device-reconnect iconbtn" aria-label="Reconnect stream" title="Reconnect" onClick={() => setGen((g) => g + 1)}>
+      <button
+        type="button"
+        className="device-reconnect iconbtn"
+        aria-label="Reconnect stream"
+        title="Reconnect"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={() => {
+          onError('')
+          setGen((g) => g + 1)
+        }}
+      >
         <RefreshCw size={12} />
       </button>
     </div>
@@ -295,14 +317,16 @@ function DeviceStream({ device, onError }: { device: DeviceRef; onError(msg: str
 
 type Phase = 'checking' | 'missing' | 'pick' | 'booting' | 'live' | 'error' | 'unsupported'
 
-function DeviceCardBody({ board, card, actions }: CardBodyProps) {
-  ensureSubscribed()
+function DeviceCardBody({ card, actions }: CardBodyProps) {
   useDeviceStore()
   const props = devicePropsOf(card)
-  const device: DeviceRef | null = props.deviceId && props.platform ? { id: props.deviceId, platform: props.platform, name: props.deviceName } : null
+  const device = useMemo<DeviceRef | null>(
+    () => (props.deviceId && props.platform ? { id: props.deviceId, platform: props.platform, name: props.deviceName } : null),
+    [props.deviceId, props.platform, props.deviceName],
+  )
   const [phase, setPhase] = useState<Phase>('checking')
+  const [checked, setChecked] = useState(false)
   const [toolchain, setToolchain] = useState<DeviceToolchain | null>(null)
-  const [settings, setSettings] = useState<DeviceSettings | null>(null)
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [warnings, setWarnings] = useState<string[]>([])
   const [listing, setListing] = useState(false)
@@ -310,21 +334,31 @@ function DeviceCardBody({ board, card, actions }: CardBodyProps) {
   const [busy, setBusy] = useState('')
   const [retry, setRetry] = useState(0)
   const startedFor = useRef<string>('')
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    ensureSubscribed()
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const refreshList = useCallback(async () => {
     setListing(true)
     setError('')
     try {
       const r = await devicesBridge.list()
+      if (!mounted.current) return []
       setDevices(r.devices)
       setWarnings(r.warnings)
       setToolchain(r.toolchain)
       return r.devices
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e))
       return []
     } finally {
-      setListing(false)
+      if (mounted.current) setListing(false)
     }
   }, [])
 
@@ -347,7 +381,7 @@ function DeviceCardBody({ board, card, actions }: CardBodyProps) {
     void devicesBridge.status().then(async (st) => {
       if (cancelled) return
       setToolchain(st.toolchain)
-      setSettings(st.settings)
+      setChecked(true)
       if (!st.toolchain.ios.available && !st.toolchain.android.available) return setPhase('missing')
       if (!st.toolchain.tools.hub.installed) return setPhase('missing')
       if (!device) {
@@ -371,7 +405,7 @@ function DeviceCardBody({ board, card, actions }: CardBodyProps) {
 
   // With a device chosen: boot it if needed, attach its stream, then go live.
   useEffect(() => {
-    if (!device || !devicesBridge.available()) return
+    if (!device || !devicesBridge.available() || !checked) return
     if (phase === 'missing') return
     const key = `${device.id}:${device.platform}`
     if (startedFor.current === key) return
@@ -386,6 +420,7 @@ function DeviceCardBody({ board, card, actions }: CardBodyProps) {
     void (async () => {
       try {
         const list = await refreshList()
+        if (cancelled) return
         const info = list.find((d) => d.id === device.id)
         if (!info) throw new Error(`${device.name || 'This device'} is no longer installed.`)
         if (!info.booted) {
@@ -409,7 +444,7 @@ function DeviceCardBody({ board, card, actions }: CardBodyProps) {
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [device?.id, device?.platform, phase === 'missing', retry])
+  }, [device?.id, device?.platform, checked, phase === 'missing', retry])
 
   // A restarted hub needs the stream attached again: re-run boot/attach for a live card.
   const hubStartedAt = hubStatus.state === 'running' ? hubStatus.startedAt ?? 0 : 0
@@ -436,17 +471,15 @@ function DeviceCardBody({ board, card, actions }: CardBodyProps) {
     setBusy('Capturing…')
     try {
       const { dataUrl } = await devicesBridge.screenshot(device)
-      actions.addImageCard?.(card.id, dataUrl, `${device.name || 'Device'} screenshot`)
+      if (mounted.current) actions.addImageCard?.(card.id, dataUrl, `${device.name || 'Device'} screenshot`)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setBusy('')
+      if (mounted.current) setBusy('')
     }
   }
 
   const openSettings = actions.openSettings ? () => actions.openSettings?.('devices') : undefined
-  void board
-  void settings
 
   return (
     <div className="device-card">
@@ -479,9 +512,14 @@ function DeviceCardBody({ board, card, actions }: CardBodyProps) {
             </button>
             <button type="button" className="iconbtn" aria-label="Shut down device" title="Shut down"
               onClick={() => {
+                const target = device
                 startedFor.current = ''
-                void devicesBridge.shutdown(device).then(() => setPhase('pick')).catch((e) => setError(String(e?.message || e)))
+                setPhase('pick')
                 actions.updateCardProps(card.id, { deviceId: undefined, platform: undefined, deviceName: undefined, osVersion: undefined })
+                void devicesBridge
+                  .shutdown(target)
+                  .then(() => mounted.current && void refreshList())
+                  .catch((e) => mounted.current && setError(e instanceof Error ? e.message : String(e)))
               }}>
               <Power size={13} />
             </button>

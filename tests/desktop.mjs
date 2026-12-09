@@ -92,6 +92,34 @@ async function send(scope, text) {
   await box.press('Enter')
 }
 
+async function dragCardToThread(fromId, toThreadId, { fromRight = true } = {}) {
+  const head = await cardById(fromId).locator('.rf-card-head').boundingBox()
+  const target = await cardById(toThreadId).locator('.card-main-col').boundingBox()
+  assert.ok(head && target, `source card (${fromId}) and target thread (${toThreadId}) are visible on screen`)
+  const grabX = await page.evaluate(
+    ({ id, y, x0, x1, fromRight }) => {
+      const check = (x) => {
+        const el = document.elementFromPoint(x, y)
+        return Boolean(el?.closest('.rf-card-head') && el.closest('.rf-card')?.getAttribute('data-frame-id') === id && !el.closest('button'))
+      }
+      if (fromRight) {
+        for (let x = x1; x > x0; x -= 12) if (check(x)) return x
+      } else {
+        for (let x = x0 + 40; x < x1; x += 12) if (check(x)) return x
+      }
+      return null
+    },
+    { id: fromId, y: head.y + 14, x0: head.x, x1: head.x + head.width - 8, fromRight },
+  )
+  assert.ok(grabX, `card header (${fromId}) has a visible grab spot`)
+  await page.mouse.move(grabX, head.y + 14)
+  await page.mouse.down()
+  await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 12 })
+  await settle(150)
+  await page.mouse.up()
+  await settle(250)
+}
+
 // A pane-relative point whose topmost element is the bare board (no card, toolbar or panel over it).
 async function emptyPanePoint(prefer = { x: 300, y: 300 }) {
   const box = await pane().boundingBox()
@@ -296,25 +324,8 @@ try {
     const c = cardOfBoard(x, docData.id)
     return { parentId: c.parentId, x: c.x, y: c.y }
   })
-  const docHeadBox = await cardById(docData.id).locator('.rf-card-head').boundingBox()
-  const mainThreadBox = await cardById(mainId).locator('.card-main-col').boundingBox()
-  assert.ok(docHeadBox && mainThreadBox, 'both doc panel and picked-up thread are visible on screen')
-
   // The floating picked-up thread can overlap the panel's left side, so grab a visible spot on the header (clear of its buttons).
-  const grab = await page.evaluate(({ id, y, x0, x1 }) => {
-    for (let x = x1; x > x0; x -= 12) {
-      const el = document.elementFromPoint(x, y)
-      if (el?.closest('.rf-card-head') && el.closest('.rf-card')?.getAttribute('data-frame-id') === id && !el.closest('button')) return x
-    }
-    return null
-  }, { id: docData.id, y: docHeadBox.y + 14, x0: docHeadBox.x, x1: docHeadBox.x + docHeadBox.width - 8 })
-  assert.ok(grab, 'doc panel header has a visible grab spot')
-  await page.mouse.move(grab, docHeadBox.y + 14)
-  await page.mouse.down()
-  await page.mouse.move(mainThreadBox.x + mainThreadBox.width / 2, mainThreadBox.y + mainThreadBox.height / 2, { steps: 12 })
-  await settle(150)
-  await page.mouse.up()
-  await settle(250)
+  await dragCardToThread(docData.id, mainId)
 
   await cardById(mainId).locator('.composer-refs').getByText(docData.title).waitFor({ timeout: 5000 })
   b = await readBoard()
@@ -390,6 +401,7 @@ try {
     assert.equal(zeroReload, true, 'neither browser webview nor attached terminal unmounted')
     assert.equal(await cardById(termData.id).getByText('browser-child-terminal-works').isVisible(), true)
   } finally {
+    srv.closeAllConnections?.()
     srv.close()
   }
 
@@ -525,21 +537,7 @@ try {
       await addFromMenu(260, 200, 'Thread')
       await settle(250)
       const devThreadId = await page.locator('.rf-thread-card[data-active="true"]').getAttribute('data-frame-id')
-      const head = await devEl.locator('.rf-card-head').boundingBox()
-      const target = await cardById(devThreadId).locator('.card-main-col').boundingBox()
-      const grabX = await page.evaluate(({ id, y, x0, x1 }) => {
-        for (let x = x0 + 40; x < x1; x += 12) {
-          const el = document.elementFromPoint(x, y)
-          if (el?.closest('.rf-card-head') && el.closest('.rf-card')?.getAttribute('data-frame-id') === id && !el.closest('button')) return x
-        }
-        return null
-      }, { id: devCard.id, y: head.y + 14, x0: head.x, x1: head.x + head.width - 8 })
-      assert.ok(grabX && target, 'device header and thread visible')
-      await page.mouse.move(grabX, head.y + 14)
-      await page.mouse.down()
-      await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 12 })
-      await settle(150)
-      await page.mouse.up()
+      await dragCardToThread(devCard.id, devThreadId, { fromRight: false })
       await cardById(devThreadId).locator('.composer-refs').getByText(devProps.deviceName).waitFor({ timeout: 5000 })
       await send(cardById(devThreadId), 'Open Settings on the simulator')
       await idle()
@@ -856,22 +854,7 @@ try {
   await settle(200)
   await page.locator('.side-items').getByRole('button', { name: 'Show me a screenshot of the login page', exact: true }).first().click()
   await settle(500)
-  const imgHead = await imgEl.locator('.rf-card-head').boundingBox()
-  const threadCol = await shotThreadEl.locator('.card-main-col').boundingBox()
-  assert.ok(imgHead && threadCol, 'image card and thread both on screen')
-  const imgGrab = await page.evaluate(({ id, y, x0, x1 }) => {
-    for (let x = x1; x > x0; x -= 12) {
-      const el = document.elementFromPoint(x, y)
-      if (el?.closest('.rf-card-head') && el.closest('.rf-card')?.getAttribute('data-frame-id') === id && !el.closest('button')) return x
-    }
-    return null
-  }, { id: imgCard.id, y: imgHead.y + 14, x0: imgHead.x, x1: imgHead.x + imgHead.width - 8 })
-  assert.ok(imgGrab, 'image card header has a visible grab spot')
-  await page.mouse.move(imgGrab, imgHead.y + 14)
-  await page.mouse.down()
-  await page.mouse.move(threadCol.x + threadCol.width / 2, threadCol.y + threadCol.height / 2, { steps: 12 })
-  await settle(150)
-  await page.mouse.up()
+  await dragCardToThread(imgCard.id, shotThreadId)
   await shotThreadEl.locator('.composer-refs').getByText('Login screen').waitFor({ timeout: 5000 })
   await send(shotThreadEl, 'Fix what I circled')
   await idle()
@@ -910,6 +893,7 @@ try {
 
   // 8. Restart Electron and verify board persistence.
   await app.close()
+  app = null
   // Quitting stops the device hub and removes its record.
   assert.equal(existsSync(join(data, 'devices', 'hub.json')), false, 'device hub stopped on quit')
   await launch()

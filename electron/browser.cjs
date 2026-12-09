@@ -4,9 +4,9 @@
 // and safe action execution driven by the local MCP server (electron/browser-mcp.cjs).
 const { app, BrowserWindow, ipcMain, session, webContents } = require('electron')
 const crypto = require('node:crypto')
-const fs = require('node:fs')
 const path = require('node:path')
 const { boardDirOf } = require('./board.cjs')
+const { writeAtomic } = require('./card-files.cjs')
 
 const BROWSER_PARTITION = 'persist:codeboard-browser'
 const SAFE_ID = /^[\w-]{1,80}$/
@@ -44,17 +44,6 @@ function cleanUserAgent(ua) {
     .trim()
 }
 
-function writeAtomic(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temp = path.join(path.dirname(file), '.tmp-' + crypto.randomUUID())
-  try {
-    fs.writeFileSync(temp, data)
-    fs.renameSync(temp, file)
-  } finally {
-    fs.rmSync(temp, { force: true })
-  }
-}
-
 /** In-memory registry of mounted live browser cards: artifactId -> entry. */
 const registry = new Map()
 /** WebContents IDs of embedded DevTools <webview> panels (allowed to load devtools://). */
@@ -65,6 +54,8 @@ const wcBuffers = new Map()
 const pausedCards = new Set()
 /** Pending browser_open requests waiting for the renderer to mount a new card. */
 const pendingOpens = new Map()
+/** Pending idle-clear timers for live agent activity badges, keyed by artifactId. */
+const activityTimers = new Map()
 let securityInstalled = false
 
 function broadcast(payload) {
@@ -78,7 +69,25 @@ function broadcast(payload) {
 }
 
 function setActivity(artifactId, active, label = '') {
-  broadcast({ type: 'activity', artifactId: String(artifactId), active: Boolean(active), label: String(label || '') })
+  const id = String(artifactId)
+  const prev = activityTimers.get(id)
+  if (prev) {
+    clearTimeout(prev)
+    activityTimers.delete(id)
+  }
+  broadcast({ type: 'activity', artifactId: id, active: Boolean(active), label: String(label || '') })
+}
+
+function scheduleActivityClear(artifactId) {
+  const id = String(artifactId)
+  const prev = activityTimers.get(id)
+  if (prev) clearTimeout(prev)
+  const timer = setTimeout(() => {
+    activityTimers.delete(id)
+    broadcast({ type: 'activity', artifactId: id, active: false, label: '' })
+  }, 900)
+  timer.unref?.()
+  activityTimers.set(id, timer)
 }
 
 function getOrCreateBuffer(wc) {
@@ -138,7 +147,12 @@ function getOrCreateBuffer(wc) {
   wc.once('destroyed', () => {
     wcBuffers.delete(wcId)
     for (const [aid, entry] of registry.entries()) {
-      if (entry.webContentsId === wcId) registry.delete(aid)
+      if (entry.webContentsId === wcId) {
+        registry.delete(aid)
+        pausedCards.delete(aid)
+        clearTimeout(activityTimers.get(aid))
+        activityTimers.delete(aid)
+      }
     }
   })
   return buf
@@ -309,6 +323,8 @@ const ops = {
     const cleanId = String(artifactId || '')
     registry.delete(cleanId)
     pausedCards.delete(cleanId)
+    clearTimeout(activityTimers.get(cleanId))
+    activityTimers.delete(cleanId)
     return { ok: true }
   },
 
@@ -330,15 +346,21 @@ const ops = {
   },
 
   openCardReply({ requestId, artifactId, error }) {
-    const waiter = pendingOpens.get(String(requestId || ''))
+    const key = String(requestId || '')
+    const waiter = pendingOpens.get(key)
     if (!waiter) return { ok: false }
-    pendingOpens.delete(String(requestId || ''))
+    pendingOpens.delete(key)
+    clearTimeout(waiter.timer)
     if (error) {
       waiter.reject(new Error(String(error)))
       return { ok: true }
     }
     // If already registered, resolve immediately; otherwise wait briefly for dom-ready registration.
     const cleanId = String(artifactId || '')
+    if (!SAFE_ID.test(cleanId)) {
+      waiter.reject(new Error('Invalid browser artifact id'))
+      return { ok: false }
+    }
     const live = getLiveWebContents(cleanId)
     if (live) {
       waiter.resolve({ artifactId: cleanId, url: live.wc.getURL(), title: live.wc.getTitle() })
@@ -351,6 +373,7 @@ const ops = {
     pendingOpens.set(cleanId, {
       url: waiter.url,
       title: waiter.title,
+      timer,
       resolve: (val) => {
         clearTimeout(timer)
         waiter.resolve(val)
@@ -363,9 +386,9 @@ const ops = {
     return { ok: true }
   },
 
-  requestOpenCard({ url, title, viewportPreset = 'desktop' }) {
+  requestOpenCard({ projectId, url, title, viewportPreset = 'desktop' }) {
     const cleanUrl = String(url || '').trim()
-    if (!isAllowedBrowserUrl(cleanUrl)) throw new Error('Only http:// and https:// URLs are allowed')
+    if (!cleanUrl || !isAllowedBrowserUrl(cleanUrl)) throw new Error('Only http:// and https:// URLs are allowed')
     const requestId = 'open-' + crypto.randomUUID().slice(0, 8)
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -375,6 +398,7 @@ const ops = {
       pendingOpens.set(requestId, {
         url: cleanUrl,
         title,
+        timer,
         resolve: (val) => {
           clearTimeout(timer)
           resolve(val)
@@ -387,6 +411,7 @@ const ops = {
       broadcast({
         type: 'open-card',
         requestId,
+        ...(projectId ? { projectId: String(projectId) } : {}),
         url: cleanUrl,
         title: title ? String(title) : undefined,
         viewportPreset: viewportPreset === 'mobile' ? 'mobile' : 'desktop',
@@ -446,8 +471,9 @@ const ops = {
   attachDevTools({ browserCardId, devtoolsWebContentsId }) {
     const live = getLiveWebContents(browserCardId)
     if (!live) throw new Error('Browser card is not mounted')
-    const dtWc = webContents.fromId(Number(devtoolsWebContentsId))
-    if (!dtWc || dtWc.isDestroyed()) throw new Error('DevTools panel is not ready')
+    const dtId = Number(devtoolsWebContentsId)
+    const dtWc = Number.isInteger(dtId) ? webContents.fromId(dtId) : null
+    if (!dtWc || dtWc.isDestroyed() || dtWc.getType() !== 'webview') throw new Error('DevTools panel is not ready')
     devtoolsWcIds.add(dtWc.id)
     try {
       if (live.wc.isDevToolsOpened()) live.wc.closeDevTools()
@@ -496,7 +522,6 @@ const ops = {
       const title = wc.getTitle()
       const dom = await extractPageDom(wc)
 
-      let screenshotAsset
       let screenshotAbsPath
       let screenshotBase64
       if (includeScreenshot) {
@@ -504,12 +529,10 @@ const ops = {
           const img = await wc.capturePage()
           if (!img.isEmpty()) {
             const png = img.toPNG()
+            // In .codeboard/cache, which Git ignores: a page can show private things (assets/ is committed).
             if (pid) {
-              const filename = `browser-${cleanId}.png`
-              const full = path.join(boardDirOf(pid), 'assets', filename)
-              writeAtomic(full, png)
-              screenshotAsset = filename
-              screenshotAbsPath = full
+              screenshotAbsPath = path.join(boardDirOf(pid), 'cache', `browser-${cleanId}.png`)
+              writeAtomic(screenshotAbsPath, png)
             }
             if (fromAgent) screenshotBase64 = png.toString('base64')
           }
@@ -526,13 +549,11 @@ const ops = {
         ...(includeElements ? { elements: dom.elements } : {}),
         consoleErrors: [...buf.consoleErrors],
         networkErrors: [...buf.networkErrors],
-        ...(screenshotAsset ? { screenshotAsset, screenshotAbsPath } : {}),
+        ...(screenshotAbsPath ? { screenshotAbsPath } : {}),
         ...(screenshotBase64 ? { screenshotBase64 } : {}),
       }
     } finally {
-      if (fromAgent) {
-        setTimeout(() => setActivity(cleanId, false, ''), 900)
-      }
+      if (fromAgent) scheduleActivityClear(cleanId)
     }
   },
 
@@ -561,8 +582,9 @@ const ops = {
     if (fromAgent) setActivity(cleanId, true, actLabel)
     try {
       if (action === 'navigate') {
-        if (!isAllowedBrowserUrl(url)) throw new Error('Only http:// and https:// URLs are allowed')
-        await wc.loadURL(String(url))
+        const targetUrl = String(url || '').trim()
+        if (!targetUrl || !isAllowedBrowserUrl(targetUrl)) throw new Error('Only http:// and https:// URLs are allowed')
+        await wc.loadURL(targetUrl)
         return { ok: true, url: wc.getURL(), title: wc.getTitle() }
       }
       if (action === 'reload') {
@@ -604,8 +626,14 @@ const ops = {
             el.focus();
             const val = ${JSON.stringify(String(text ?? ''))};
             if ('value' in el) {
-              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+              const proto = el.tagName === 'TEXTAREA'
+                ? HTMLTextAreaElement.prototype
+                : el.tagName === 'SELECT'
+                  ? HTMLSelectElement.prototype
+                  : el.tagName === 'INPUT'
+                    ? HTMLInputElement.prototype
+                    : null;
+              const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
               if (setter) setter.call(el, val);
               else el.value = val;
               el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -628,23 +656,23 @@ const ops = {
         return { ok: true, key: k }
       }
       if (action === 'scroll') {
-        await wc.executeJavaScript(`window.scrollBy({ top: ${Number(deltaY) || 0}, behavior: 'smooth' })`, true)
+        const dy = Number.isFinite(Number(deltaY)) ? Number(deltaY) : 0
+        await wc.executeJavaScript(`window.scrollBy({ top: ${dy}, behavior: 'smooth' })`, true)
         return { ok: true }
       }
       throw new Error(`Unknown browser action: ${action}`)
     } finally {
-      if (fromAgent) {
-        setTimeout(() => setActivity(cleanId, false, ''), 900)
-      }
+      if (fromAgent) scheduleActivityClear(cleanId)
     }
   },
 }
 
 function serveBrowser() {
-  ipcMain.handle('browser', async (_event, op, args = {}) => {
+  ipcMain.handle('browser', async (_event, op, args) => {
     try {
       if (!Object.hasOwn(ops, op)) return { ok: false, error: 'Unknown browser operation ' + op }
-      return { ok: true, value: await ops[op](args) }
+      const payload = args && typeof args === 'object' ? args : {}
+      return { ok: true, value: await ops[op](payload) }
     } catch (e) {
       return { ok: false, error: e?.message || String(e) }
     }
@@ -659,5 +687,4 @@ module.exports = {
   attachBrowserWindowSecurity,
   serveBrowser,
   ops,
-  setActivity,
 }

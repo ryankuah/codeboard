@@ -13,10 +13,12 @@ export type FileSyncer = {
   run(projectId: string): void
   /** Ready `.codeboard/files/` (and check git tracks it) before creating a file there; once per folder. */
   filesDirReady(codebasePath: string): Promise<void>
+  /** Resolves once the card's pending writes have landed (or failed). */
+  settled(projectId: string, cardId: string): Promise<void>
 }
 
 export function createFileSyncer(store: AppStore, notify: (note: string) => void): FileSyncer {
-  const inFlight = new Set<string>()
+  const inFlight = new Map<string, Promise<void>>()
   /** Last body that failed to write, per card, so a failing write isn't retried in a tight loop. */
   const failed = new Map<string, string>()
   const readyFolders = new Map<string, Promise<void>>()
@@ -37,8 +39,9 @@ export function createFileSyncer(store: AppStore, notify: (note: string) => void
 
   async function syncOne(projectId: string, codebasePath: string | undefined, s: FileSync): Promise<void> {
     if (s.type === 'write-html') {
-      const abs = await boardStore.elementAbsPath(projectId, s.cardId)
-      await cardFiles.writeText(abs, s.html, { notify: true })
+      // One call, sent as the card is committed: a new card's file is on disk before its frame asks for it (a path
+      // lookup first would lose that race and leave the widget blank). Open cards see the change through the watcher.
+      await boardStore.writeElementHtml(projectId, s.cardId, s.html)
       store.commit(projectId, (b) => settleFileSync(b, s.cardId, s.html))
       return
     }
@@ -67,23 +70,28 @@ export function createFileSyncer(store: AppStore, notify: (note: string) => void
     for (const s of pendingFileSyncs(board, { docsToFiles: Boolean(codebasePath) })) {
       const key = `${projectId}:${s.cardId}`
       if (inFlight.has(key) || failed.get(key) === s.html) continue
-      inFlight.add(key)
-      syncOne(projectId, codebasePath, s)
-        .then(
-          () => {
-            failed.delete(key)
-            inFlight.delete(key)
-            // The body may have changed again while this write was in flight.
-            run(projectId)
-          },
-          (e) => {
-            failed.set(key, s.html)
-            inFlight.delete(key)
-            console.warn(`Couldn't write ${s.type} for ${s.cardId}:`, e)
-          },
-        )
+      const write = syncOne(projectId, codebasePath, s).then(
+        () => {
+          failed.delete(key)
+          inFlight.delete(key)
+          // The body may have changed again while this write was in flight.
+          run(projectId)
+        },
+        (e) => {
+          failed.set(key, s.html)
+          inFlight.delete(key)
+          console.warn(`Couldn't write ${s.type} for ${s.cardId}:`, e)
+        },
+      )
+      inFlight.set(key, write)
     }
   }
 
-  return { run, filesDirReady }
+  async function settled(projectId: string, cardId: string): Promise<void> {
+    // A write that finds a newer body queues the next one before it resolves, so keep waiting until none is left.
+    const key = `${projectId}:${cardId}`
+    for (let write = inFlight.get(key); write; write = inFlight.get(key)) await write
+  }
+
+  return { run, filesDirReady, settled }
 }

@@ -49,7 +49,7 @@ function a1ToRange(a1: string): Range | undefined {
 const rangeToA1 = (r: Range) => `${colName(r.startColumn)}${r.startRow + 1}:${colName(r.endColumn)}${r.endRow + 1}`
 
 /** File shape → Univer workbook. */
-export function toWorkbook(data: SheetData, id: string): UWorkbook {
+function toWorkbook(data: SheetData, id: string): UWorkbook {
   const sheets: Record<string, USheet> = {}
   const order: string[] = []
   data.sheets.forEach((s, idx) => {
@@ -87,7 +87,7 @@ export function toWorkbook(data: SheetData, id: string): UWorkbook {
 }
 
 /** Univer workbook → file shape. */
-export function fromWorkbook(wb: UWorkbook): SheetData {
+function fromWorkbook(wb: UWorkbook): SheetData {
   const styleOf = (s: unknown) => (typeof s === 'string' ? wb.styles?.[s] : (s as { bl?: number; it?: number } | null | undefined))
   return {
     sheets: wb.sheetOrder
@@ -149,13 +149,23 @@ export default function SheetEditor({
   onChangeRef.current = onChange
   const latest = useRef({ data, editable })
   latest.current = { data, editable }
+  // The grid as last read back, and whether it was edited since. A save can still be waiting when the grid closes (one
+  // was in flight), so closing reads it a last time and a later read gets that, never the data the grid opened with.
+  const lastRead = useRef<SheetData | null>(null)
+  const unread = useRef(false)
 
   const read = () => {
     const wb = apiRef.current?.getActiveWorkbook()
-    return wb ? fromWorkbook(wb.save() as unknown as UWorkbook) : latest.current.data
+    if (wb) {
+      lastRead.current = fromWorkbook(wb.save() as unknown as UWorkbook)
+      unread.current = false
+    }
+    return lastRead.current ?? latest.current.data
   }
 
   const load = (api: FUniver) => {
+    lastRead.current = null
+    unread.current = false
     applying.current = true
     try {
       if (unitRef.current) api.disposeUnit(unitRef.current)
@@ -178,10 +188,12 @@ export default function SheetEditor({
     load(univerAPI)
     const sub = univerAPI.addEvent(univerAPI.Event.CommandExecuted, (ev) => {
       if (applying.current || ev.type !== CommandType.MUTATION || !changesFile(ev.id)) return
+      unread.current = true
       onChangeRef.current(read)
     })
     return () => {
       sub.dispose()
+      if (unread.current) read()
       apiRef.current = null
       unitRef.current = ''
       univer.dispose()

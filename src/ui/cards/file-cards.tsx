@@ -12,7 +12,7 @@ import type { CardBodyProps, CardHeaderProps } from '../card-registry'
 import { cardFiles } from '../bridge'
 import type { SheetData } from '../bridge'
 import { CodeEditor } from '../code-editor'
-import { binaryIO, FileDocBanner, textIO, useFileDoc, useFileWatch } from '../file-doc'
+import { binaryIO, FileDocBanner, missingDoc, textIO, useFileDoc, useFileWatch } from '../file-doc'
 import type { FileDocIO } from '../file-doc'
 
 const SheetEditor = React.lazy(() => import('../sheet-editor'))
@@ -27,7 +27,7 @@ export function useCardPath(card: Card, codebasePath: string | undefined): strin
 }
 
 /** "Being edited by <thread>": a running agent turn references this binary file, so the card is read-only. */
-export function lockedByOf(board: Board, card: Card): string | undefined {
+function lockedByOf(board: Board, card: Card): string | undefined {
   return getCardCore(cardKind(card)).files?.lockable ? fileLockOf(board, card.id)?.title : undefined
 }
 
@@ -58,7 +58,7 @@ function Loading({ label = 'Loading…' }: { label?: string }) {
 }
 
 /** Unsaved edits are saved when the card is deselected, not only after the typing pause. */
-function useFlushOnBlur(active: boolean, flush: () => Promise<void>) {
+export function useFlushOnBlur(active: boolean, flush: () => Promise<void>) {
   useEffect(() => {
     if (!active) void flush()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -100,8 +100,6 @@ function PdfCardBody({ card, codebasePath, active, isCanvasDragging, actions }: 
   )
 }
 
-const missingDoc = { status: 'missing' as const, error: '', conflict: false, reload: async () => {}, keepMine: async () => {} }
-
 // ─── Slides (.pptx): a preview; agents do the editing ───
 
 type SlidesPreview = { state: 'converting' } | { state: 'pdf'; path: string; version: number } | { state: 'none'; reason: string; outline: string }
@@ -118,8 +116,7 @@ function SlidesCardBody({ card, codebasePath, active, isCanvasDragging, actions 
       const r = await cardFiles.slidesPreview(abs).catch((e) => ({ ok: false as const, reason: e instanceof Error ? e.message : String(e) }))
       if (!alive) return
       if (r.ok) {
-        await cardFiles.watch(r.pdfPath).catch(() => {})
-        if (alive) setPreview({ state: 'pdf', path: r.pdfPath, version: w.version })
+        setPreview({ state: 'pdf', path: r.pdfPath, version: w.version })
         return
       }
       const outline = await cardFiles.fileText(abs, 0, 20000).then((t) => t.text, () => '')

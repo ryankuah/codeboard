@@ -14,6 +14,7 @@ function ext(p) {
 // ─── CSV ───
 
 function parseCsv(text) {
+  if (text.startsWith('\uFEFF')) text = text.slice(1)
   const rows = []
   let row = []
   let cell = ''
@@ -63,7 +64,7 @@ function cellValue(v) {
   if (v === null || v === undefined) return undefined
   if (typeof v !== 'object') return v
   if (v instanceof Date) return v.toISOString().slice(0, 10)
-  if ('richText' in v) return v.richText.map((r) => r.text).join('')
+  if ('richText' in v && Array.isArray(v.richText)) return v.richText.map((r) => r.text).join('')
   if ('text' in v) return String(v.text)
   if ('error' in v) return String(v.error)
   if ('result' in v) return cellValue(v.result)
@@ -83,7 +84,7 @@ function formulaOf(cell) {
 async function readSheet(abs) {
   if (ext(abs) === 'csv') {
     const rows = parseCsv(fs.readFileSync(abs, 'utf8')).map((r) => r.map(asCell))
-    return { sheets: [{ name: path.basename(abs, '.csv') || 'Sheet1', rows }] }
+    return { sheets: [{ name: path.basename(abs, path.extname(abs)) || 'Sheet1', rows }] }
   }
   const ExcelJS = require('exceljs')
   const wb = new ExcelJS.Workbook()
@@ -122,13 +123,6 @@ async function readSheet(abs) {
   return { sheets }
 }
 
-function writeAtomicBuffer(abs, buf) {
-  fs.mkdirSync(path.dirname(abs), { recursive: true })
-  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${process.pid}.${Date.now()}.tmp`)
-  fs.writeFileSync(tmp, buf)
-  fs.renameSync(tmp, abs)
-}
-
 /** Serialize grid JSON to bytes for `abs` (.csv text, or .xlsx updated in place when the file exists). */
 async function sheetBytes(abs, data) {
   const sheets = Array.isArray(data?.sheets) && data.sheets.length ? data.sheets : [{ name: 'Sheet1', rows: [] }]
@@ -139,7 +133,7 @@ async function sheetBytes(abs, data) {
   }
   const ExcelJS = require('exceljs')
   const wb = new ExcelJS.Workbook()
-  if (fs.existsSync(abs)) await wb.xlsx.readFile(abs)
+  if (fs.existsSync(abs) && fs.statSync(abs).size > 0) await wb.xlsx.readFile(abs)
   const keep = new Set(sheets.map((s) => s.name))
   for (const ws of [...wb.worksheets]) if (!keep.has(ws.name)) wb.removeWorksheet(ws.id)
   for (const s of sheets) {
@@ -184,12 +178,6 @@ async function sheetBytes(abs, data) {
   return Buffer.from(await wb.xlsx.writeBuffer())
 }
 
-async function writeSheet(abs, data) {
-  const buf = await sheetBytes(abs, data)
-  writeAtomicBuffer(abs, buf)
-  return buf
-}
-
 /** Bytes of a new, empty workbook (for New ▸ Sheet). */
 async function emptyWorkbookBytes() {
   const ExcelJS = require('exceljs')
@@ -198,4 +186,4 @@ async function emptyWorkbookBytes() {
   return Buffer.from(await wb.xlsx.writeBuffer())
 }
 
-module.exports = { readSheet, writeSheet, sheetBytes, emptyWorkbookBytes, parseCsv }
+module.exports = { readSheet, sheetBytes, emptyWorkbookBytes, parseCsv }

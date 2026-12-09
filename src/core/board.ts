@@ -46,21 +46,26 @@ export function patchThreadProps(b: Board, id: string, fn: (tp: ThreadProps, car
     id,
     (c) => {
       if (!isThreadCard(c)) return c
-      const nextProps = fn(threadPropsOf(c), c)
+      const tp = threadPropsOf(c)
+      const nextProps = fn(tp, c)
+      if (nextProps === tp) return c
       return { ...c, props: nextProps as unknown as Record<string, unknown>, updatedAt: now }
     },
     now,
   )
 }
 
-export function patchMessage(b: Board, threadId: string, messageId: string, patch: Partial<Message>, now = Date.now()): Board {
+function patchMessage(b: Board, threadId: string, messageId: string, patch: Partial<Message>, now = Date.now()): Board {
   return patchThreadProps(
     b,
     threadId,
-    (tp) => ({
-      ...tp,
-      messages: tp.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)),
-    }),
+    (tp) => {
+      if (!tp.messages.some((m) => m.id === messageId)) return tp
+      return {
+        ...tp,
+        messages: tp.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)),
+      }
+    },
     now,
   )
 }
@@ -109,11 +114,26 @@ export function addThread(
 /** Clear or move a parent's open panel when `goneIds` leave it: prefer `preferId`, else another subcard, else none. */
 function fixActiveChild(c: Card, goneIds: Set<string>, cards: Card[], preferId?: string): Card {
   if (!c.activeChildId || !goneIds.has(c.activeChildId)) return c
-  const next = (preferId && cards.some((k) => k.id === preferId && k.parentId === c.id) ? preferId : undefined) ??
+  const next = (preferId && cards.some((k) => k.id === preferId && k.parentId === c.id && !k.archived) ? preferId : undefined) ??
     cards.find((k) => k.parentId === c.id && !k.archived && !goneIds.has(k.id))?.id
   if (next) return { ...c, activeChildId: next }
   const { activeChildId: _drop, ...rest } = c
   return rest
+}
+
+/** Expand a set of card ids to include any locked subcards attached underneath them (at any depth). */
+function withLockedDescendants(cards: Card[], ids: Set<string>): Set<string> {
+  let added = true
+  while (added) {
+    added = false
+    for (const c of cards) {
+      if (!ids.has(c.id) && c.lockedToParent && c.parentId && ids.has(c.parentId)) {
+        ids.add(c.id)
+        added = true
+      }
+    }
+  }
+  return ids
 }
 
 /**
@@ -123,18 +143,23 @@ function fixActiveChild(c: Card, goneIds: Set<string>, cards: Card[], preferId?:
 export function removeCard(b: Board, id: string, now = Date.now()): Board {
   const target = cardOf(b, id)
   if (!target) return b
-  const removed = new Set([id, ...b.cards.filter((c) => c.parentId === id && c.lockedToParent).map((c) => c.id)])
-  const newParent = target.parentId ? cardOf(b, target.parentId) : undefined
-  const moved = b.cards.filter((c) => !removed.has(c.id) && c.parentId && removed.has(c.parentId))
+  const removed = withLockedDescendants(b.cards, new Set([id]))
+  const rawParent = target.parentId ? cardOf(b, target.parentId) : undefined
+  const newParent = rawParent && !rawParent.archived ? rawParent : undefined
+  const movedIds = new Set(b.cards.filter((c) => !removed.has(c.id) && c.parentId && removed.has(c.parentId)).map((c) => c.id))
   let row = 0
   let cards = b.cards
     .filter((c) => !removed.has(c.id))
     .map((c) => {
-      if (!moved.some((m) => m.id === c.id)) return c
+      if (!movedIds.has(c.id)) return c
       if (newParent) return { ...c, parentId: newParent.id, updatedAt: now }
-      return promoteCardRecord(c, { x: target.x, y: target.y + row++ * (FRAME_H / 2 + ROW_GAP / 2) })
+      if (c.archived) {
+        const { parentId: _drop, ...rest } = c
+        return { ...rest, updatedAt: now }
+      }
+      return { ...promoteCardRecord(c, { x: target.x, y: target.y + row++ * (FRAME_H / 2 + ROW_GAP / 2) }), updatedAt: now }
     })
-  const firstMoved = moved.find((m) => !m.archived)?.id
+  const firstMoved = b.cards.find((c) => movedIds.has(c.id) && !c.archived)?.id
   cards = cards.map((c) => fixActiveChild(c, removed, cards, c.id === newParent?.id ? firstMoved : undefined))
   return touch({ ...b, cards }, now)
 }
@@ -205,21 +230,18 @@ export function attachCard(b: Board, cardId: string, parentId: string, now = Dat
   if (!card || !parent || parent.archived || card.lockedToParent) return b
   // A card can't be attached inside its own subtree; attach to exactly the card it was dropped on (any depth).
   if (descendantsOf(b, cardId).some((d) => d.id === parentId)) return b
-  const targetParentId = parentId
   const oldParentId = card.parentId
+  const gone = new Set([cardId])
   const cards = b.cards.map((c) => {
     if (c.id === cardId) {
       const { archived: _dropArch, ...rest } = c
-      return { ...rest, parentId: targetParentId, sidebarOpen: false, updatedAt: now }
+      return { ...rest, parentId, sidebarOpen: false, updatedAt: now }
     }
-    if (c.id === targetParentId) {
+    if (c.id === parentId) {
       return { ...c, activeChildId: cardId, updatedAt: now }
     }
-    if (oldParentId && oldParentId !== targetParentId && c.id === oldParentId && c.activeChildId === cardId) {
-      const nextKid = b.cards.find((k) => k.parentId === oldParentId && k.id !== cardId && !k.archived)?.id
-      if (nextKid) return { ...c, activeChildId: nextKid }
-      const { activeChildId: _drop, ...rest } = c
-      return rest
+    if (oldParentId && oldParentId !== parentId && c.id === oldParentId) {
+      return fixActiveChild(c, gone, b.cards)
     }
     return c
   })
@@ -231,14 +253,10 @@ export function promoteCard(b: Board, cardId: string, at: { x: number; y: number
   const card = cardOf(b, cardId)
   if (!card || card.lockedToParent) return b
   const oldParentId = card.parentId
+  const gone = new Set([cardId])
   const cards = b.cards.map((c) => {
     if (c.id === cardId) return { ...promoteCardRecord(c, at), updatedAt: now }
-    if (oldParentId && c.id === oldParentId && c.activeChildId === cardId) {
-      const nextKid = b.cards.find((k) => k.parentId === oldParentId && k.id !== cardId && !k.archived)?.id
-      if (nextKid) return { ...c, activeChildId: nextKid }
-      const { activeChildId: _drop, ...rest } = c
-      return rest
-    }
+    if (oldParentId && c.id === oldParentId) return fixActiveChild(c, gone, b.cards)
     return c
   })
   return touch({ ...b, cards }, now)
@@ -253,7 +271,7 @@ export function makeMainCard(b: Board, childId: string, now = Date.now()): Board
   const child = cardOf(b, childId)
   if (!child?.parentId || child.lockedToParent || child.archived) return b
   const parent = cardOf(b, child.parentId)
-  if (!parent || parent.archived) return b
+  if (!parent || parent.archived || parent.lockedToParent) return b
   const grandId = parent.parentId
   const withSize = (c: Card, from: Card): Card => {
     const next = { ...c }
@@ -285,28 +303,44 @@ export function makeMainCard(b: Board, childId: string, now = Date.now()): Board
  * (onto the nearest ancestor that stays, or onto the board); locked subcards are archived with them.
  */
 export function archiveCards(b: Board, ids: Iterable<string>, now = Date.now()): Board {
-  const set = new Set([...ids].filter((id) => cardOf(b, id) && !cardOf(b, id)!.archived))
+  const set = new Set([...ids].filter((id) => {
+    const c = cardOf(b, id)
+    return Boolean(c && !c.archived)
+  }))
   if (!set.size) return b
+  withLockedDescendants(b.cards.filter((c) => !c.archived), set)
   const stayingAncestor = (archivedId: string): string | undefined => {
+    const seen = new Set([archivedId])
     let p = cardOf(b, archivedId)?.parentId
-    while (p && (set.has(p) || cardOf(b, p)?.archived)) p = cardOf(b, p)?.parentId
-    return p
+    while (p && !seen.has(p)) {
+      seen.add(p)
+      const card = cardOf(b, p)
+      if (!card) return undefined
+      if (!set.has(p) && !card.archived) return p
+      p = card.parentId
+    }
+    return undefined
   }
   const movedTo = new Map<string, string>()
+  const promotedRows = new Map<string, number>()
   const cards = b.cards.map((c) => {
     if (set.has(c.id)) {
       const { activeChildId: _drop, ...rest } = c
       return { ...rest, archived: true, sidebarOpen: false, updatedAt: now }
     }
     if (!c.archived && c.parentId && set.has(c.parentId)) {
-      if (c.lockedToParent) return { ...c, archived: true, updatedAt: now }
       const np = stayingAncestor(c.parentId)
       if (np) {
         if (!movedTo.has(np)) movedTo.set(np, c.id)
         return { ...c, parentId: np, updatedAt: now }
       }
       const anchor = rootOfCard(b, cardOf(b, c.parentId)!)
-      return promoteCardRecord(c, { x: anchor.x + 40, y: anchor.y + 40 })
+      const row = promotedRows.get(anchor.id) ?? 0
+      promotedRows.set(anchor.id, row + 1)
+      return {
+        ...promoteCardRecord(c, { x: anchor.x + 40, y: anchor.y + 40 + row * (FRAME_H / 2 + ROW_GAP / 2) }),
+        updatedAt: now,
+      }
     }
     return c
   })
@@ -346,7 +380,8 @@ export function addDrawing(
 export function removeDrawings(b: Board, ids: Iterable<string>, now = Date.now()): Board {
   const gone = new Set(ids)
   if (!gone.size) return b
-  return touch({ ...b, drawings: b.drawings.filter((d) => !gone.has(d.id)) }, now)
+  const next = b.drawings.filter((d) => !gone.has(d.id))
+  return next.length === b.drawings.length ? b : touch({ ...b, drawings: next }, now)
 }
 
 export function updateDrawing(b: Board, id: string, patch: Partial<Omit<DrawingShape, 'id' | 'createdAt'>>, now = Date.now()): Board {
@@ -364,9 +399,9 @@ export function undoDrawing(b: Board, now = Date.now()): Board {
 
 export function moveDrawings(b: Board, ids: Iterable<string>, dx: number, dy: number, now = Date.now()): Board {
   const set = new Set(ids)
-  if (!set.size) return b
   const rdx = Math.round(dx)
   const rdy = Math.round(dy)
+  if (!set.size || (!rdx && !rdy) || !b.drawings.some((d) => set.has(d.id))) return b
   return touch(
     {
       ...b,
@@ -436,20 +471,7 @@ export function createCardFromChatDrop(
   now = Date.now(),
   images?: Map<string, ResolvedImage>,
 ): { board: Board; id: string; kind: 'doc' | 'html' | 'image'; html?: string } {
-  const trimmed = rawContent.trim()
-  const plan = images?.size ? planImageDrop(trimmed, images) : undefined
-  if (plan?.kind === 'image') {
-    const res = addCard(
-      b,
-      { kind: 'image', title: plan.title, ...(plan.file ? { props: { file: plan.file } } : { asset: plan.url }), x: at.x, y: at.y },
-      now,
-    )
-    return { board: res.board, id: res.id, kind: 'image' }
-  }
-  if (plan?.kind === 'doc') {
-    const res = addCard(b, { kind: 'doc', title: dropTitle(plan.markdown), body: plan.markdown, x: at.x, y: at.y }, now)
-    return { board: res.board, id: res.id, kind: 'doc' }
-  }
+  const trimmed = rawContent.replace(/\r\n/g, '\n').trim()
   const fence = /^```([a-zA-Z0-9_-]*)\n([\s\S]*?)\n```$/.exec(trimmed)
   if (fence) {
     const lang = fence[1].toLowerCase()
@@ -470,12 +492,28 @@ export function createCardFromChatDrop(
     const res = addCard(b, { kind: 'html', title: 'HTML Element', body: trimmed, x: at.x, y: at.y }, now)
     return { board: res.board, id: res.id, kind: 'html', html: trimmed }
   }
+  const plan = images?.size ? planImageDrop(trimmed, images) : undefined
+  if (plan?.kind === 'image') {
+    const res = addCard(
+      b,
+      { kind: 'image', title: plan.title, ...(plan.file ? { props: { file: plan.file } } : { asset: plan.url }), x: at.x, y: at.y },
+      now,
+    )
+    return { board: res.board, id: res.id, kind: 'image' }
+  }
+  if (plan?.kind === 'doc') {
+    const res = addCard(b, { kind: 'doc', title: dropTitle(plan.markdown), body: plan.markdown, x: at.x, y: at.y }, now)
+    return { board: res.board, id: res.id, kind: 'doc' }
+  }
   const res = addCard(b, { kind: 'doc', title: dropTitle(trimmed), body: trimmed, x: at.x, y: at.y }, now)
   return { board: res.board, id: res.id, kind: 'doc' }
 }
 
 function dropTitle(markdown: string): string {
-  const plain = htmlToPlainText(markdownToHtml(markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, ' '))).replace(/\s+/g, ' ').trim()
+  // A section dragged out (heading + its text) is named after its heading.
+  const lead = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(markdown.trimStart().split('\n')[0] ?? '')
+  const source = lead ? lead[1] : markdown
+  const plain = htmlToPlainText(markdownToHtml(source.replace(/!\[[^\]]*\]\([^)]*\)/g, ' '))).replace(/\s+/g, ' ').trim()
   return plain.length > 48 ? plain.slice(0, 45).trimEnd() + '…' : plain || 'Note'
 }
 
@@ -656,22 +694,13 @@ export function updateCardContent(
       ...c,
       title: nextTitle,
       body: nextBody,
-      ...(c.kind === 'doc' ? { format: 'html' as const } : {}),
+      ...(c.kind === 'doc' && patch.content !== undefined ? { format: 'html' as const } : {}),
       ...(htmlFile ? { htmlFile } : {}),
       updatedAt: now,
     }),
     now,
   )
   return { board, ...(existing.kind === 'html' && patch.content !== undefined ? { html: patch.content } : {}) }
-}
-
-/**
- * Put the agent's reply in.
- * Handles both plain replies (Phase 2+ MCP flow) and legacy marker replies gracefully:
- * if a reply creates a doc/HTML element, it becomes an attached subcard of the thread.
- */
-export function finishReply(b: Board, threadId: string, replyId: string, raw: string, now = Date.now()): Board {
-  return finishReplyDetailed(b, threadId, replyId, raw, now).board
 }
 
 function settleTraceItems(items: TraceItem[] | undefined, terminal: 'completed' | 'failed' | 'interrupted'): TraceItem[] | undefined {
@@ -696,6 +725,11 @@ function settleTraceItems(items: TraceItem[] | undefined, terminal: 'completed' 
   })
 }
 
+/**
+ * Put the agent's reply in.
+ * Handles both plain replies (MCP flow) and legacy marker replies:
+ * if a reply creates a doc/HTML element, it becomes an attached subcard of the thread.
+ */
 export function finishReplyDetailed(
   b: Board,
   threadId: string,
@@ -710,7 +744,7 @@ export function finishReplyDetailed(
     model?: string
     finishedAt?: number
   },
-): { board: Board; writtenHtml?: { id: string; html: string }; writtenCardId?: string } {
+): { board: Board; writtenHtml?: { id: string; html: string } } {
   const t = cardOf(b, threadId)
   if (!t || !isThreadCard(t)) return { board: b }
   const reply = parseReply(raw)
@@ -718,7 +752,6 @@ export function finishReplyDetailed(
   let wrote = false
   let wroteKind: 'doc' | 'html' | undefined
   let writtenHtml: { id: string; html: string } | undefined
-  let writtenCardId: string | undefined
 
   if (reply.artifact) {
     wrote = true
@@ -729,12 +762,10 @@ export function finishReplyDetailed(
     if (existing) {
       const upd = updateCardContent(board, existing.id, { title: reply.artifact.title, content: reply.artifact.body }, now)
       board = upd.board
-      writtenCardId = existing.id
       if (upd.html !== undefined) writtenHtml = { id: existing.id, html: upd.html }
     } else {
       const created = createThreadSubcard(board, threadId, { kind: reply.artifact.kind, title: reply.artifact.title, content: reply.artifact.body }, now)
       board = created.board
-      writtenCardId = created.id
       if (created.html !== undefined) writtenHtml = { id: created.id, html: created.html }
     }
   }
@@ -762,9 +793,18 @@ export function finishReplyDetailed(
     },
     now,
   )
-  return { board, writtenHtml, writtenCardId }
+  return { board, writtenHtml }
 }
 
+
+// Streamed command output (a dev server, a long build) keeps only its last part, like the final output the runtimes
+// send; otherwise it grows without limit and is saved in board.json with every chunk.
+const MAX_STREAMED_OUTPUT = 16_000
+
+function streamedOutput(prev: string | undefined, chunk: string | undefined): string {
+  const out = (prev || '') + (chunk || '')
+  return out.length > MAX_STREAMED_OUTPUT ? '[Earlier output truncated]\n\n' + out.slice(out.length - MAX_STREAMED_OUTPUT) : out
+}
 /** Create-or-replace a structured TraceItem by item.id on an in-flight reply. */
 export function upsertReplyItem(
   b: Board,
@@ -787,15 +827,20 @@ export function upsertReplyItem(
     const prev = curItems[idx]
     let merged: TraceItem = item
     if (mode === 'append_text' && (prev.kind === 'text' || prev.kind === 'reasoning') && prev.kind === item.kind) {
-      merged = { ...prev, ...item, text: (prev.text || '') + (item.text || '') } as TraceItem
-    } else if (mode === 'append_output' && prev.kind === 'tool' && item.kind === 'tool') {
-      merged = { ...prev, ...item, output: (prev.output || '') + (item.output || '') }
+      merged = {
+        ...prev,
+        ...item,
+        ...(prev.kind === 'reasoning' && item.kind === 'reasoning'
+          ? { title: item.title !== undefined ? item.title : prev.title }
+          : {}),
+        text: (prev.text || '') + (item.text || ''),
+      } as TraceItem
     } else if (prev.kind === 'tool' && item.kind === 'tool') {
       merged = {
         ...prev,
         ...item,
         input: item.input !== undefined ? item.input : prev.input,
-        output: item.output !== undefined ? item.output : prev.output,
+        output: mode === 'append_output' ? streamedOutput(prev.output, item.output) : item.output !== undefined ? item.output : prev.output,
         exitCode: item.exitCode !== undefined ? item.exitCode : prev.exitCode,
         filePath: item.filePath !== undefined ? item.filePath : prev.filePath,
         title: item.title !== undefined ? item.title : prev.title,
@@ -832,6 +877,7 @@ export function upsertReplyItem(
 
 /** Update token usage and/or active model on an in-flight reply. */
 export function updateReplyUsage(b: Board, threadId: string, replyId: string, usage?: TurnUsage, model?: string): Board {
+  if (!usage && !model) return b
   const t = cardOf(b, threadId)
   if (!t || !isThreadCard(t)) return b
   const tp = threadPropsOf(t)
@@ -857,6 +903,7 @@ export function resolveReplyRequest(
   requestId: string,
   resolution: string,
   status: 'resolved' | 'cancelled' = 'resolved',
+  now = Date.now(),
 ): Board {
   const t = cardOf(b, threadId)
   if (!t || !isThreadCard(t)) return b
@@ -872,18 +919,7 @@ export function resolveReplyRequest(
     return it
   })
   if (!changed) return b
-  return patchMessage(b, threadId, replyId, { items: nextItems }, Date.now())
-}
-
-/** Append a streamed text delta to an in-flight reply. */
-export function appendReplyDelta(b: Board, threadId: string, replyId: string, delta: string): Board {
-  if (!delta) return b
-  const t = cardOf(b, threadId)
-  if (!t || !isThreadCard(t)) return b
-  const tp = threadPropsOf(t)
-  const msg = tp.messages.find((m) => m.id === replyId)
-  if (!msg || msg.status !== 'running') return b
-  return patchMessage(b, threadId, replyId, { text: (msg.text || '') + delta }, b.updatedAt)
+  return patchMessage(b, threadId, replyId, { items: nextItems }, now)
 }
 
 /** Record an edited file path on an in-flight reply. */
@@ -918,6 +954,19 @@ export const retryReply = (b: Board, threadId: string, replyId: string, now = Da
     b,
     threadId,
     replyId,
-    { status: 'running', error: undefined, text: '', items: [], startedAt: now, finishedAt: undefined, usage: undefined },
+    {
+      status: 'running',
+      error: undefined,
+      text: '',
+      items: [],
+      startedAt: now,
+      finishedAt: undefined,
+      usage: undefined,
+      changedFiles: undefined,
+      wroteArtifact: undefined,
+      wroteArtifactKind: undefined,
+      providerMessageId: undefined,
+      providerTurnId: undefined,
+    },
     now,
   )

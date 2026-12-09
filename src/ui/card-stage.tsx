@@ -36,13 +36,13 @@ import {
   cardOf,
   childrenOf,
   descendantsOf,
-  deviceRefOf,
   hasRunningDescendant,
   isRunning,
   isThreadCard,
   rootOfCard,
   threadPropsOf,
 } from '../core/model'
+import { cardRefOf } from './card-ref'
 import { getCardUI, renderCardIcon } from './card-registry'
 import { isTerminalRunning, subscribeTerminals } from './cards/terminal-card'
 import { ForkPrompt } from './chat'
@@ -113,27 +113,18 @@ type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 const ALL_DIRS: ResizeDir[] = ['nw', 'ne', 'sw', 'se', 'n', 's', 'e', 'w']
 const PANEL_DIRS: ResizeDir[] = ['e', 's', 'se']
 
-function makeCardRef(c: Card): MessageRef {
-  const ck = cardKind(c)
-  const device = ck === 'device' ? deviceRefOf(c) : undefined
-  return {
-    kind: 'card',
-    id: c.id,
-    title: c.title,
-    cardKind: ck,
-    artifactKind: ck,
-    ...(c.asset ? { asset: c.asset } : {}),
-    ...(device ? { device } : {}),
-  }
-}
-
-function useTerminalActivityTick() {
-  return useSyncExternalStore(subscribeTerminals, () => 0)
+/**
+ * Which of these terminal cards are running. The terminal store notifies on every output chunk; the card only
+ * re-renders when the running set changes.
+ */
+function useRunningTerminals(ids: string[]): Set<string> {
+  const key = useSyncExternalStore(subscribeTerminals, () => ids.filter((id) => isTerminalRunning(id)).join('\n'))
+  return useMemo(() => new Set(key ? key.split('\n') : []), [key])
 }
 
 /**
  * Determine drop intent while dragging a card:
- * 1. Near the right edge of any top-level card (within magnetic dock band) → attach as subcard.
+ * 1. Near the right edge of any visible card (within magnetic dock band) → attach as subcard.
  * 2. Directly over a Thread card body → reference chip in that thread's chat composer.
  */
 function findDropTarget(
@@ -142,30 +133,27 @@ function findDropTarget(
   clientX: number,
   clientY: number,
   excludeIds: Set<string>,
-  canAttach: boolean,
 ): DropIntent {
-  // Check right-edge dock zone on every visible top-level card first.
-  if (canAttach) {
-    let bestAttach: { id: string; title: string; dist: number } | null = null
-    for (const c of board.cards) {
-      if (c.archived || excludeIds.has(c.id)) continue
-      const el = cardEls.get(c.id)
-      if (!el || getComputedStyle(el).visibility === 'hidden') continue
-      const r = el.getBoundingClientRect()
-      if (r.width === 0 || r.height === 0) continue
-      const inVert = clientY >= r.top - 16 && clientY <= r.bottom + 16
-      const distRight = clientX - r.right
-      // Magnetic dock band: slightly inside the right edge (-28px) out to +64px to the right.
-      if (inVert && distRight >= -28 && distRight <= 64) {
-        const d = Math.abs(distRight)
-        if (!bestAttach || d < bestAttach.dist) {
-          bestAttach = { id: c.id, title: c.title, dist: d }
-        }
+  // Check the right-edge dock zone on every visible card first (subcards nest to any depth).
+  let bestAttach: { id: string; title: string; dist: number } | null = null
+  for (const c of board.cards) {
+    if (c.archived || excludeIds.has(c.id)) continue
+    const el = cardEls.get(c.id)
+    if (!el || el.classList.contains('is-hidden-card')) continue
+    const r = el.getBoundingClientRect()
+    if (r.width === 0 || r.height === 0) continue
+    const inVert = clientY >= r.top - 16 && clientY <= r.bottom + 16
+    const distRight = clientX - r.right
+    // Magnetic dock band: slightly inside the right edge (-28px) out to +64px to the right.
+    if (inVert && distRight >= -28 && distRight <= 64) {
+      const d = Math.abs(distRight)
+      if (!bestAttach || d < bestAttach.dist) {
+        bestAttach = { id: c.id, title: c.title, dist: d }
       }
     }
-    if (bestAttach) {
-      return { kind: 'attach', targetId: bestAttach.id, targetTitle: bestAttach.title }
-    }
+  }
+  if (bestAttach) {
+    return { kind: 'attach', targetId: bestAttach.id, targetTitle: bestAttach.title }
   }
 
   // Otherwise check if dropped directly over a Thread card (for chat composer reference).
@@ -220,12 +208,14 @@ const FloatingSubcardBar = memo(function FloatingSubcardBar({
   card,
   childrenCards,
   activeChildId,
+  runningTerminals,
   actions,
   onStartChildDrag,
 }: {
   card: Card
   childrenCards: Card[]
   activeChildId?: string
+  runningTerminals: Set<string>
   actions: FrameActions
   onStartChildDrag(child: Card, e: React.PointerEvent): void
 }) {
@@ -242,7 +232,7 @@ const FloatingSubcardBar = memo(function FloatingSubcardBar({
       <div className="subbar-chips">
         {childrenCards.map((child) => {
           const isOpen = activeChildId === child.id
-          const childRunning = isRunning(child) || (child.kind === 'terminal' && isTerminalRunning(child.id))
+          const childRunning = isRunning(child) || runningTerminals.has(child.id)
           const isFork = child.kind === 'thread' && Boolean(threadPropsOf(child).forkOf)
           return (
             <div key={child.id} className={`subbar-chip${isOpen ? ' active' : ''}${child.lockedToParent ? ' locked' : ''}`}>
@@ -329,11 +319,16 @@ const FloatingSubcardBar = memo(function FloatingSubcardBar({
 
 // ─── Single Unified Card Shell ───────────────────────────────────────────────
 
+// Placement goes in as plain values (not the placement object): its x/y move through transforms, not renders, so
+// dragging or resizing one card doesn't re-render the others.
 type CardShellProps = {
   board: Board
   card: Card
   codebasePath?: string
-  placement: CardPlacement
+  width: number
+  height?: number
+  zIndex: number
+  visible: boolean
   selected: boolean
   active: boolean
   isPickedUp: boolean
@@ -344,7 +339,7 @@ type CardShellProps = {
   showCode: boolean
   autoFocus: boolean
   initialRefs?: MessageRef[]
-  onConsumedInitialRefs(): void
+  onConsumedCardRefs(cardId: string): void
   agentControls: AgentControlProps
   actions: FrameActions
   registerEl(id: string, el: HTMLDivElement | null): void
@@ -366,7 +361,10 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
     board,
     card,
     codebasePath,
-    placement,
+    width,
+    height,
+    zIndex,
+    visible,
     selected,
     active,
     isPickedUp,
@@ -377,7 +375,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
     showCode,
     autoFocus,
     initialRefs,
-    onConsumedInitialRefs,
+    onConsumedCardRefs,
     agentControls,
     actions,
     registerEl,
@@ -397,8 +395,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const [ask, setAsk] = useState<{ quote: string; x: number; y: number } | null>(null)
   const closeAsk = useCallback(() => setAsk(null), [])
-
-  useTerminalActivityTick()
+  const consumeRefs = useCallback(() => onConsumedCardRefs(card.id), [onConsumedCardRefs, card.id])
 
   const kind = cardKind(card)
   const coreSpec = getCardCore(kind)
@@ -411,17 +408,16 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
   const icon = isFork ? <GitBranch size={13} className="item-icon fork" /> : renderCardIcon(kind, 13)
   const childrenCards = useMemo(() => childrenOf(board, card.id), [board, card.id])
   // Every card, subcards included, has its own floating subcard row (subcards nest to any depth).
-  const canHaveSubbar = true
-  const subbarOpen = canHaveSubbar && Boolean(card.sidebarOpen)
-  const hasOpenSplitChild = canHaveSubbar && Boolean(card.activeChildId && childrenCards.some((k) => k.id === card.activeChildId))
+  const subbarOpen = Boolean(card.sidebarOpen)
+  const hasOpenSplitChild = Boolean(card.activeChildId && childrenCards.some((k) => k.id === card.activeChildId))
 
-  const selfBusy = isRunning(card) || (kind === 'terminal' && isTerminalRunning(card.id))
-  const childBusy =
-    hasRunningDescendant(board, card.id) ||
-    childrenCards.some((k) => k.kind === 'terminal' && isTerminalRunning(k.id))
-
-  const sized = Boolean(placement.h)
-  const mainW = placement.w
+  const terminalIds = useMemo(
+    () => [...(kind === 'terminal' ? [card.id] : []), ...childrenCards.filter((k) => k.kind === 'terminal').map((k) => k.id)],
+    [kind, card.id, childrenCards],
+  )
+  const runningTerminals = useRunningTerminals(terminalIds)
+  const selfBusy = isRunning(card) || runningTerminals.has(card.id)
+  const childBusy = hasRunningDescendant(board, card.id) || childrenCards.some((k) => runningTerminals.has(k.id))
 
   const setRef = useCallback(
     (el: HTMLDivElement | null) => {
@@ -468,14 +464,14 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
   return (
     <div
       ref={setRef}
-      className={`card-stage-item${isPickedUp ? ' is-picked-up' : ''}${isSplitChild ? ' is-split-child' : ''}${!placement.visible ? ' is-hidden-card' : ''}${isDraggingSelf ? ' is-dragging-self' : ''}`}
+      className={`card-stage-item${isPickedUp ? ' is-picked-up' : ''}${isSplitChild ? ' is-split-child' : ''}${!visible ? ' is-hidden-card' : ''}${isDraggingSelf ? ' is-dragging-self' : ''}`}
       data-stage-card={card.id}
       style={{
-        width: mainW,
-        ...(placement.h ? { height: placement.h } : {}),
-        zIndex: placement.zIndex,
-        visibility: placement.visible ? 'visible' : 'hidden',
-        pointerEvents: placement.visible ? 'auto' : 'none',
+        width,
+        ...(height ? { height } : {}),
+        zIndex,
+        visibility: visible ? 'visible' : 'hidden',
+        pointerEvents: visible ? 'auto' : 'none',
       }}
       onPointerDown={(e) => {
         if (e.button !== 0) return
@@ -484,7 +480,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
       }}
     >
       <div
-        className={`rf-card${isThread ? ' rf-thread-card' : ' rf-artifact-card'} kind-${kind}${isFork ? ' is-fork' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}${sized ? ' sized' : ''}${hasOpenSplitChild ? ' has-split-child' : ''}${isSplitChild ? ' split-child-card' : ''}${isPickedUp ? ' picked-up-card' : ''}${dropTargetKind === 'reference' ? ' drop-ref-target' : ''}${dropTargetKind === 'attach' ? ' drop-attach-target' : ''}`}
+        className={`rf-card${isThread ? ' rf-thread-card' : ' rf-artifact-card'} kind-${kind}${isFork ? ' is-fork' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}${height ? ' sized' : ''}${hasOpenSplitChild ? ' has-split-child' : ''}${isSplitChild ? ' split-child-card' : ''}${isPickedUp ? ' picked-up-card' : ''}${dropTargetKind === 'reference' ? ' drop-ref-target' : ''}${dropTargetKind === 'attach' ? ' drop-attach-target' : ''}`}
         aria-label={isFork ? `Fork: ${card.title}` : `${coreSpec.label}: ${card.title}`}
         data-frame-id={card.id}
         data-card-kind={kind}
@@ -500,7 +496,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
           />
         )}
 
-        <div className="card-main-col" style={{ width: mainW }}>
+        <div className="card-main-col" style={{ width }}>
           <header
             className={`rf-card-head${isLocked ? ' locked' : ' rf-drag-handle'}`}
             onPointerDown={(e) => {
@@ -566,23 +562,21 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                 />
               )}
 
-              {canHaveSubbar && (
-                <button
-                  type="button"
-                  className={`iconbtn sidebar-toggle-btn${subbarOpen || hasOpenSplitChild ? ' on' : ''}`}
-                  aria-pressed={subbarOpen}
-                  aria-label={`Toggle sidebar for ${card.title}`}
-                  title={subbarOpen ? 'Hide subcards bar' : 'Show attached subcards'}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    actions.toggleSidebar(card.id)
-                  }}
-                >
-                  <PanelRight size={13} />
-                  {childrenCards.length > 0 && <span className="sidebar-count">{childrenCards.length}</span>}
-                  {childBusy && !hasOpenSplitChild && <span className="sidebar-live-dot" />}
-                </button>
-              )}
+              <button
+                type="button"
+                className={`iconbtn sidebar-toggle-btn${subbarOpen || hasOpenSplitChild ? ' on' : ''}`}
+                aria-pressed={subbarOpen}
+                aria-label={`Toggle sidebar for ${card.title}`}
+                title={subbarOpen ? 'Hide subcards bar' : 'Show attached subcards'}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  actions.toggleSidebar(card.id)
+                }}
+              >
+                <PanelRight size={13} />
+                {childrenCards.length > 0 && <span className="sidebar-count">{childrenCards.length}</span>}
+                {childBusy && !hasOpenSplitChild && <span className="sidebar-live-dot" />}
+              </button>
 
               {!isLocked &&
                 (isPickedUp ? (
@@ -729,6 +723,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               card={card}
               childrenCards={childrenCards}
               activeChildId={card.activeChildId}
+              runningTerminals={runningTerminals}
               actions={actions}
               onStartChildDrag={onStartChildDrag}
             />
@@ -743,7 +738,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
             showCode={showCode}
             autoFocus={autoFocus}
             initialRefs={initialRefs}
-            onConsumedInitialRefs={onConsumedInitialRefs}
+            onConsumedInitialRefs={consumeRefs}
             agentControls={agentControls}
             onCodeSaved={() => onToggleCode(card.id, false)}
             onAsk={(quote, point) => setAsk({ quote, ...point })}
@@ -826,9 +821,10 @@ export function CardStage(props: CardStageProps) {
   const [dropIntent, setDropIntent] = useState<DropIntent>(null)
   const [childGhost, setChildGhost] = useState<{ title: string; kind: Card['kind']; x: number; y: number; hint: string } | null>(null)
 
-  // Unified group z-order: clicking any card OR any of its attached subpanels raises the whole parent+subpanel group!
+  // Unified group z-order: clicking any card OR any of its attached subpanels raises the whole parent+subpanel group.
   const [groupZ, setGroupZ] = useState<Record<string, number>>({})
   const groupZSeqRef = useRef(1)
+  const topGroupRef = useRef<string | null>(null)
 
   const boardRef = useRef(board)
   boardRef.current = board
@@ -841,8 +837,11 @@ export function CardStage(props: CardStageProps) {
     const c = cardOf(boardRef.current, cardId)
     if (!c) return
     const rootId = rootOfCard(boardRef.current, c).id
+    // Every press inside a card lands here; the group already on top needs no re-render.
+    if (topGroupRef.current === rootId) return
+    topGroupRef.current = rootId
     const nextZ = ++groupZSeqRef.current
-    setGroupZ((old) => (old[rootId] === nextZ ? old : { ...old, [rootId]: nextZ }))
+    setGroupZ((old) => ({ ...old, [rootId]: nextZ }))
   }, [])
 
   // Whenever selection changes, raise the selected card's root group cleanly.
@@ -902,14 +901,14 @@ export function CardStage(props: CardStageProps) {
 
     const byId = new Map(liveCards.map((c) => [c.id, c]))
     const treeZ = (c: Card) => normalizedGroupZ[rootOfCard(board, c).id] ?? 10
-    const hidden = (c: Card, w: number, h = 420): CardPlacement => ({ mode: 'hidden', x: -9999, y: -9999, w, h, zIndex: 1, visible: false })
+    const hidden = (w: number, h = 420): CardPlacement => ({ mode: 'hidden', x: -9999, y: -9999, w, h, zIndex: 1, visible: false })
 
     // Panels chain to any depth: a subcard rides on the right edge of its parent's placement (A | B | C), and is
     // hidden whenever its parent is hidden or shows another subcard. Every card in a tree shares the tree's z band.
     const place = (c: Card, depth = 0): CardPlacement => {
       const done = out[c.id]
       if (done) return done
-      if (depth > 64) return (out[c.id] = hidden(c, cardNodeWidth(c, true)))
+      if (depth > 64) return (out[c.id] = hidden(cardNodeWidth(c, true)))
       if (pickedUp[c.id]) {
         const r = rootRect(c)
         return (out[c.id] = { mode: 'picked', x: r.x, y: r.y, w: r.w, h: r.h, zIndex: draggingId === c.id ? 95 : r.z, visible: true })
@@ -921,12 +920,12 @@ export function CardStage(props: CardStageProps) {
       const parent = byId.get(c.parentId)
       const childLive = liveSize[c.id]
       const childW = childLive?.w ?? cardNodeWidth(c, true)
-      if (!parent) return (out[c.id] = hidden(c, childW))
+      if (!parent) return (out[c.id] = hidden(childW))
       const pr = place(parent, depth + 1)
       const parentH = pr.h ?? measuredHeights[parent.id] ?? 480
       // Each panel keeps its own height (`cardH`), defaulting to its parent's height until resized.
       const childH = childLive?.h ?? c.cardH ?? Math.max(340, parentH)
-      if (!pr.visible || parent.activeChildId !== c.id) return (out[c.id] = hidden(c, childW, childH))
+      if (!pr.visible || parent.activeChildId !== c.id) return (out[c.id] = hidden(childW, childH))
       const childDrag = dragPos[c.id]
       const picked = pr.mode === 'picked' || pr.mode === 'child-picked'
       return (out[c.id] = {
@@ -994,7 +993,7 @@ export function CardStage(props: CardStageProps) {
 
   useLayoutEffect(() => {
     applyTransforms(viewportRef.current)
-  }, [placements, pickedUp, applyTransforms, viewportRef])
+  }, [placements, applyTransforms, viewportRef])
 
   useEffect(() => registerViewportSync(applyTransforms), [registerViewportSync, applyTransforms])
 
@@ -1020,7 +1019,6 @@ export function CardStage(props: CardStageProps) {
       // A card can't be docked inside its own subtree; dropping onto its current parent changes nothing.
       const excludeIds = new Set([card.id, ...descendantsOf(boardRef.current, card.id).map((k) => k.id)])
       if (card.parentId) excludeIds.add(card.parentId)
-      const canAttach = true
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX
@@ -1035,7 +1033,7 @@ export function CardStage(props: CardStageProps) {
         const ny = originY + dy / scale
         setDragPos((old) => ({ ...old, [card.id]: { x: nx, y: ny } }))
 
-        const intent = findDropTarget(boardRef.current, cardElsRef.current, ev.clientX, ev.clientY, excludeIds, canAttach)
+        const intent = findDropTarget(boardRef.current, cardElsRef.current, ev.clientX, ev.clientY, excludeIds)
         currentIntent = intent
         setDropIntent(intent)
       }
@@ -1054,8 +1052,8 @@ export function CardStage(props: CardStageProps) {
         })
 
         if (currentIntent?.kind === 'reference') {
-          // Insert reference chip in the target thread's chat composer; dragged card snaps cleanly back!
-          onAddComposerRef(currentIntent.targetId, makeCardRef(card))
+          // Insert a reference chip in the target thread's chat composer; the dragged card snaps back.
+          onAddComposerRef(currentIntent.targetId, cardRefOf(card))
           return
         }
         if (currentIntent?.kind === 'attach') {
@@ -1067,7 +1065,7 @@ export function CardStage(props: CardStageProps) {
         const dx = ev.clientX - startX
         const dy = ev.clientY - startY
         if (isChild) {
-          // Dragging an attached panel away detaches & promotes it into its own standalone card!
+          // Dragging an attached panel away detaches and promotes it into its own standalone card.
           if (Math.hypot(dx, dy) > 20) {
             const pt = screenToFlow({ x: ev.clientX, y: ev.clientY })
             actions.promoteCard(card.id, { x: pt.x - startPl.w / 2, y: pt.y - 20 })
@@ -1104,7 +1102,7 @@ export function CardStage(props: CardStageProps) {
           dragging = true
           onDragStateChange(true)
         }
-        const intent = findDropTarget(boardRef.current, cardElsRef.current, ev.clientX, ev.clientY, excludeIds, true)
+        const intent = findDropTarget(boardRef.current, cardElsRef.current, ev.clientX, ev.clientY, excludeIds)
         currentIntent = intent
         setDropIntent(intent)
         const hint =
@@ -1133,7 +1131,7 @@ export function CardStage(props: CardStageProps) {
         setChildGhost(null)
 
         if (currentIntent?.kind === 'reference') {
-          onAddComposerRef(currentIntent.targetId, makeCardRef(child))
+          onAddComposerRef(currentIntent.targetId, cardRefOf(child))
           return
         }
         if (currentIntent?.kind === 'attach') {
@@ -1269,7 +1267,7 @@ export function CardStage(props: CardStageProps) {
 
       <div className="card-stage">
         {liveCards.map((card) => {
-          const pl = placements[card.id] ?? { mode: 'hidden', x: -9999, y: -9999, w: cardNodeWidth(card), zIndex: 1, visible: false }
+          const pl = placements[card.id]
           const isPicked = Boolean(pickedUp[card.id])
           const isSplitChild = Boolean(card.parentId) && !isPicked
           const dropTargetKind = dropIntent?.targetId === card.id ? dropIntent.kind : null
@@ -1279,7 +1277,10 @@ export function CardStage(props: CardStageProps) {
               board={board}
               card={card}
               codebasePath={codebasePath}
-              placement={pl}
+              width={pl.w}
+              height={pl.h}
+              zIndex={pl.zIndex}
+              visible={pl.visible}
               selected={selectedIds.has(card.id)}
               active={soleSelected === card.id}
               isPickedUp={isPicked}
@@ -1290,7 +1291,7 @@ export function CardStage(props: CardStageProps) {
               showCode={codeIds.has(card.id)}
               autoFocus={autoFocusId === card.id}
               initialRefs={pendingRefsByCard[card.id]}
-              onConsumedInitialRefs={() => onConsumedCardRefs(card.id)}
+              onConsumedCardRefs={onConsumedCardRefs}
               agentControls={agentControls}
               actions={actions}
               registerEl={registerEl}

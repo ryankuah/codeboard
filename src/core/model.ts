@@ -5,16 +5,14 @@ import { htmlToPlainText, markdownToHtml } from './html.ts'
 // interactive HTML elements, live browsers, terminals, images, videos, and future registered cards)
 // plus freehand drawings. Any card can host child cards in an attached toggleable sidebar pane.
 
-export const FRAME_W = 1100
 export const FRAME_H = 800
 export const ROW_GAP = 80
-export const SIDEBAR_RAIL_W = 216
+const SIDEBAR_RAIL_W = 216
 
 // Default card widths on the board (cards can be resized).
 export const NODE_THREAD_W = 640
 export const NODE_FORK_W = 460
-export const NODE_DOC_W = 708
-export const NODE_HTML_W = 880
+const NODE_DOC_W = 708
 export const NODE_MEDIA_W = 540
 export const NODE_BROWSER_W = 960
 export const NODE_BROWSER_MOBILE_W = 410
@@ -46,8 +44,6 @@ export type BuiltinCardKind =
   | 'docx'
   | 'slides'
 export type CardKind = BuiltinCardKind | (string & {})
-/** Legacy alias kept for compatibility. */
-export type ArtifactKind = CardKind
 
 export type BrowserProps = {
   url: string
@@ -205,8 +201,6 @@ export type Message = {
   /** This reply wrote or updated a doc or HTML card. */
   wroteArtifact?: boolean
   wroteArtifactKind?: 'doc' | 'html'
-  /** Card id created or updated by this reply. */
-  wroteCardId?: string
   /** Provider-native message / turn IDs for exact-message session forking. */
   providerMessageId?: string
   providerTurnId?: string
@@ -367,12 +361,6 @@ export function refCardKind(r: MessageRef): CardKind | undefined {
   return r.cardKind ?? r.artifactKind ?? (r.kind === 'thread' ? 'thread' : 'doc')
 }
 
-function failInterruptedMessages(messages: Message[]): Message[] {
-  return messages.map((m) =>
-    m.status === 'running' ? { ...m, status: 'failed' as const, error: 'Interrupted when the app closed.' } : m,
-  )
-}
-
 function normalizeCardEntry(raw: Card): Card {
   const clean = { ...(raw as Card & { w?: unknown; h?: unknown; interactiveOnBoard?: unknown }) }
   delete clean.w
@@ -408,7 +396,6 @@ type LegacyV4Thread = {
   placed?: boolean
   cardW?: number
   cardH?: number
-  pinnedRefs?: MessageRef[]
   context?: string
   artifactId?: string
 }
@@ -422,7 +409,6 @@ type LegacyV4Artifact = {
   asset?: string
   htmlFile?: string
   liveContext?: string
-  allowExec?: boolean
   props?: Record<string, unknown>
   x: number
   y: number
@@ -437,7 +423,7 @@ function cleanParentLinks(cards: Card[]): Card[] {
   const fixed: Card[] = cards.map((c): Card => {
     if (!c.parentId) return c
     const parent = byId.get(c.parentId)
-    if (!parent || parent.id === c.id || parent.archived) {
+    if (!parent || parent.id === c.id || (!c.archived && parent.archived)) {
       const { parentId: _drop, ...rest } = c
       return rest
     }
@@ -509,7 +495,7 @@ export function normalizeBoard(raw: unknown, projectId: string): Board {
     const archived = Boolean(rawT.archived || rawT.hidden)
     const parentId = !rawT.placed ? rawT.forkOf?.threadId ?? rawT.artifactId : undefined
     const props: ThreadProps = {
-      messages: failInterruptedMessages(Array.isArray(rawT.messages) ? rawT.messages : []),
+      messages: Array.isArray(rawT.messages) ? rawT.messages : [],
       ...(rawT.agentThread ? { agentThread: rawT.agentThread } : {}),
       ...(rawT.agentSession ? { agentSession: rawT.agentSession } : {}),
       ...(rawT.forkOf ? { forkOf: rawT.forkOf } : {}),
@@ -538,7 +524,6 @@ export function normalizeBoard(raw: unknown, projectId: string): Board {
 
 export const cardKind = (c: Card | undefined): CardKind => c?.kind ?? 'doc'
 export const cardOf = (b: Board, id: string | undefined) => (id ? b.cards.find((c) => c.id === id) : undefined)
-export const drawingOf = (b: Board, id: string | undefined) => (id ? b.drawings.find((d) => d.id === id) : undefined)
 
 export const isThreadCard = (c: Card | undefined): c is Card => Boolean(c && c.kind === 'thread')
 
@@ -559,7 +544,6 @@ export const rootCards = (b: Board) => b.cards.filter((c) => !c.parentId && !c.a
 export const childrenOf = (b: Board, parentId: string) =>
   b.cards.filter((c) => c.parentId === parentId && !c.archived).sort((x, y) => x.createdAt - y.createdAt)
 
-/** All descendants of `parentId` (breadth-first / creation order). */
 /** Every card nested under `parentId`, at any depth (independent of creation order, cycle-safe). */
 export function descendantsOf(b: Board, parentId: string): Card[] {
   const out: Card[] = []
@@ -612,9 +596,6 @@ export const archivedCards = (b: Board) => b.cards.filter((c) => c.archived).sor
 
 /** All thread cards on the board (not archived). */
 export const threadCards = (b: Board) => b.cards.filter((c) => c.kind === 'thread' && !c.archived)
-
-/** All HTML element cards on the board. */
-export const htmlCards = (b: Board) => b.cards.filter((c) => c.kind === 'html' && !c.archived)
 
 /** Forks created directly from a thread (whether still nested in its sidebar or promoted). */
 export const forksOfThread = (b: Board, threadId: string) =>

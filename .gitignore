@@ -4,3 +4,4 @@ dist/
 release/
 work/visualizations/
 .codeboard/
+docs/failure-*.png

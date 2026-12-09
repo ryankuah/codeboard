@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict')
-const { mkdtempSync, realpathSync, rmSync } = require('node:fs')
+const { mkdirSync, mkdtempSync, realpathSync, rmSync } = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
@@ -22,7 +22,7 @@ function waitForIdle(cardId, timeoutMs = 5000) {
 test('terminal backend runs commands, persists cwd across commands, interrupts long processes, and cleans up', async () => {
   const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'codeboard-term-')))
   const sub = path.join(dir, 'sub')
-  require('node:fs').mkdirSync(sub)
+  mkdirSync(sub)
   const cardId = 'term-test-1'
 
   try {

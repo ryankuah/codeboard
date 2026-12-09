@@ -1,7 +1,10 @@
 // Serves a board's images, videos and HTML elements from the project's .codeboard/ folder.
 // HTML elements run in an isolated iframe and talk to the app exclusively via window.codeboard postMessage.
 const { protocol } = require('electron')
-const { readBoardAsset, readProjectMedia, readBoardElementFile, isBoardAsset } = require('./board.cjs')
+const fs = require('node:fs')
+const path = require('node:path')
+const { Readable } = require('node:stream')
+const { boardAssetPath, projectMediaPath, readBoardElementFile, readInlineWidget, isBoardAsset } = require('./board.cjs')
 
 const BOARD_SCHEME = 'board-asset'
 const TYPES = {
@@ -35,7 +38,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   let last, reqSeq = 0
   const pending = new Map()
   addEventListener('message', (e) => {
-    if (!e.data?.codeboardReply) return
+    if (e.source !== parent || !e.data?.codeboardReply) return
     const p = pending.get(e.data.id)
     if (!p) return
     pending.delete(e.data.id)
@@ -81,6 +84,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   setTimeout(measure, 120)
 })()</script>
 `
+const BASE_BUF = Buffer.from(BASE)
 
 /** Call before the app is ready. */
 function registerAssets() {
@@ -97,15 +101,22 @@ function boardAssetResponse(url, rangeHeader) {
     if (!boardId || !parts.length) return new Response(null, { status: 404 })
 
     let content
+    let file
     let name
-    if (parts.length === 1) {
+    let inline = false
+    if (parts.length === 2 && parts[0] === 'widgets') {
+      // An inline reply widget: the renderer's page already carries its own small SDK, so no BASE.
+      name = parts[1]
+      content = readInlineWidget(name)
+      inline = true
+    } else if (parts.length === 1) {
       // A board asset by file name, else an image or video in the project folder by path (replies, docs).
       name = parts[0]
       try {
         if (!isBoardAsset(name)) throw new Error('not an asset name')
-        content = readBoardAsset(boardId, name)
+        file = boardAssetPath(boardId, name)
       } catch {
-        content = readProjectMedia(boardId, name)
+        file = projectMediaPath(boardId, name)
       }
     } else if (parts.length === 3 && parts[0] === 'elements') {
       const elementId = parts[1]
@@ -115,7 +126,7 @@ function boardAssetResponse(url, rangeHeader) {
       return new Response(null, { status: 404 })
     }
 
-    const type = TYPES[name?.split('.').pop().toLowerCase()]
+    const type = TYPES[path.extname(name || '').slice(1).toLowerCase()]
     if (!type) return new Response(null, { status: 404 })
     const html = type.startsWith('text/html')
     const video = type.startsWith('video/')
@@ -127,27 +138,38 @@ function boardAssetResponse(url, rangeHeader) {
       'x-dns-prefetch-control': 'off',
       'cache-control': 'no-store',
     }
-    if (video) {
-      const total = content.byteLength
+    // Videos are streamed by range (a player asks for many), everything else is read whole.
+    if (video && file) {
+      const total = fs.statSync(file).size
       const m = typeof rangeHeader === 'string' && /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
       if (m) {
-        const start = m[1] ? Number.parseInt(m[1], 10) : Math.max(0, total - Number.parseInt(m[2] || '0', 10))
-        const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1
-        if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+        if (!m[1] && !m[2]) {
           return new Response(null, { status: 416, headers: { 'content-range': `bytes */${total}` } })
         }
-        const slice = content.subarray(start, end + 1)
-        return new Response(slice, {
+        let start
+        let end
+        if (m[1]) {
+          start = Number.parseInt(m[1], 10)
+          end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1
+        } else {
+          const suffix = Number.parseInt(m[2], 10)
+          start = Math.max(0, total - suffix)
+          end = total - 1
+        }
+        if (!total || Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+          return new Response(null, { status: 416, headers: { 'content-range': `bytes */${total}` } })
+        }
+        return new Response(Readable.toWeb(fs.createReadStream(file, { start, end })), {
           status: 206,
           headers: {
             ...baseHeaders,
             'accept-ranges': 'bytes',
             'content-range': `bytes ${start}-${end}/${total}`,
-            'content-length': String(slice.byteLength),
+            'content-length': String(end - start + 1),
           },
         })
       }
-      return new Response(content, {
+      return new Response(Readable.toWeb(fs.createReadStream(file)), {
         status: 200,
         headers: {
           ...baseHeaders,
@@ -156,7 +178,8 @@ function boardAssetResponse(url, rangeHeader) {
         },
       })
     }
-    return new Response(html ? Buffer.concat([Buffer.from(BASE), content]) : content, {
+    if (file) content = fs.readFileSync(file)
+    return new Response(html && !inline ? Buffer.concat([BASE_BUF, content]) : content, {
       headers: baseHeaders,
     })
   } catch {
@@ -168,4 +191,4 @@ function serveAssets() {
   protocol.handle(BOARD_SCHEME, (request) => boardAssetResponse(request.url, request.headers?.get?.('range') ?? undefined))
 }
 
-module.exports = { registerAssets, serveAssets, boardAssetResponse, BOARD_SCHEME, BASE }
+module.exports = { registerAssets, serveAssets, boardAssetResponse, BOARD_SCHEME }

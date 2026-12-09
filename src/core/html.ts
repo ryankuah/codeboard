@@ -1,4 +1,4 @@
-// HTML helpers for Plan and Context text: Markdown → HTML (agents may answer in Markdown), sanitizing,
+// HTML helpers for documents and agent replies: Markdown → HTML, block splitting, sanitizing,
 // plain text and video URLs. Works in the browser and in Node (unit tests) without a DOM.
 import { Lexer } from 'marked'
 import type { Token, Tokens } from 'marked'
@@ -13,33 +13,37 @@ export function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
 }
 
-export function escapeAttr(text: string): string {
+function escapeAttr(text: string): string {
   return escapeHtml(text).replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 }
 
-export function decodeHtmlEntities(text: string): string {
-  return String(text ?? '')
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&(amp|lt|gt|quot|#39|apos|nbsp);/g, (_, name) => {
-      switch (name) {
-        case 'amp':
-          return '&'
-        case 'lt':
-          return '<'
-        case 'gt':
-          return '>'
-        case 'quot':
-          return '"'
-        case '#39':
-        case 'apos':
-          return "'"
-        case 'nbsp':
-          return ' '
-        default:
-          return `&${name};`
-      }
-    })
+function decodeHtmlEntities(text: string): string {
+  return String(text ?? '').replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos|nbsp));/gi, (whole, dec, hex, name) => {
+    if (dec !== undefined) {
+      const cp = Number(dec)
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : whole
+    }
+    if (hex !== undefined) {
+      const cp = Number.parseInt(hex, 16)
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : whole
+    }
+    switch (name.toLowerCase()) {
+      case 'amp':
+        return '&'
+      case 'lt':
+        return '<'
+      case 'gt':
+        return '>'
+      case 'quot':
+        return '"'
+      case 'apos':
+        return "'"
+      case 'nbsp':
+        return ' '
+      default:
+        return whole
+    }
+  })
 }
 
 export function isHtmlBody(body: string): boolean {
@@ -73,7 +77,7 @@ export function htmlToPlainText(html: string): string {
     .trim()
 }
 
-export function sanitizeHtml(html: string): string {
+function sanitizeHtml(html: string): string {
   if (!html) return ''
   // Preserve serialized code inside data-code="..." attributes while stripping live <script>/<style> tags in the card DOM.
   return html
@@ -94,7 +98,7 @@ export function sectionIdFromHref(href: string): string | undefined {
   }
 }
 
-export function sectionLink(id: string, innerHtml: string): string {
+function sectionLink(id: string, innerHtml: string): string {
   return `<a data-section-link="${escapeAttr(id)}" href="section:${escapeAttr(encodeURIComponent(id))}">${innerHtml}</a>`
 }
 
@@ -189,7 +193,8 @@ function renderBlockTokensToHtml(tokens: Token[]): string {
           // If a paragraph consists solely of a single block media/widget image token, unwrap the <p>.
           if (p.tokens?.length === 1 && p.tokens[0].type === 'image') {
             const img = p.tokens[0] as Tokens.Image
-            if (HTML_EXT_RE.test(img.href) || VIDEO_EXT_RE.test(img.href)) {
+            const href = img.href.trim()
+            if (HTML_EXT_RE.test(href) || VIDEO_EXT_RE.test(href)) {
               return renderInlineTokensToHtml(p.tokens)
             }
           }
@@ -312,11 +317,10 @@ export function markdownBlocks(md: string): { html: string; blocks: Record<strin
  * (the title shows above the text).
  */
 export function toDocHtml(text: string, title?: string): string {
-  const src = (text || '').trim()
-  if (!src) return ''
-  let html = isHtmlBody(src) ? sanitizeHtml(src) : markdownToHtml(src)
+  let html = ensureHtmlBody(text)
+  if (!html) return ''
   const lead = /^\s*<h1[^>]*>([\s\S]*?)<\/h1>\s*/i.exec(html)
-  if (lead && title && htmlToPlainText(lead[1]).toLowerCase() === title.trim().toLowerCase()) html = html.slice(lead[0].length)
+  if (lead && title && htmlToPlainText(lead[0]).toLowerCase() === title.trim().toLowerCase()) html = html.slice(lead[0].length)
   return html.trim()
 }
 
@@ -331,8 +335,9 @@ export function ensureHtmlBody(body: string): string {
 export function parseVideoUrl(rawUrl: string): { kind: 'embed' | 'video'; src: string; title: string } | null {
   const trimmed = (rawUrl || '').trim()
   if (!trimmed) return null
-  if (VIDEO_EXT_RE.test(trimmed)) {
-    return { kind: 'video', src: trimmed, title: trimmed.split('/').pop() || 'Video' }
+  const pathOnly = trimmed.split(/[?#]/)[0]
+  if (VIDEO_EXT_RE.test(pathOnly)) {
+    return { kind: 'video', src: trimmed, title: pathOnly.split('/').pop() || 'Video' }
   }
   try {
     const u = new URL(trimmed)
@@ -359,36 +364,4 @@ export function parseVideoUrl(rawUrl: string): { kind: 'embed' | 'video'; src: s
     /* not an absolute URL */
   }
   return null
-}
-
-/** Rewrite 0.3 card links (`<a data-canvas-link … data-target-id="X">`) as section links; Q&A links become plain text. */
-export function convertLegacyLinks(html: string, exists: (id: string) => boolean): string {
-  return (html || '').replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (whole, attrs: string, inner: string) => {
-    if (/data-section-link=/.test(attrs) || /data-web-link=/.test(attrs)) return whole
-    const target = /data-target-id="([^"]+)"/.exec(attrs)?.[1] ?? sectionIdFromHref(/href="([^"]+)"/.exec(attrs)?.[1] ?? '')
-    if (target && exists(decodeHtmlEntities(target))) return sectionLink(decodeHtmlEntities(target), inner)
-    if (/data-canvas-link=|href="(?:qa|el):/.test(attrs)) return inner
-    return whole
-  })
-}
-
-/** Plan HTML for prompts: widget source code removed (agents see that a widget exists, not its code). */
-export function compactForPrompt(html: string, max = 6000): string {
-  const out = (html || '')
-    .replace(/\sdata-code="[^"]*"/gi, ' data-code="(omitted)"')
-    .replace(/<img\b[^>]*src="data:[^"]*"[^>]*>/gi, '<img alt="(inline image)">')
-  return out.length > max ? out.slice(0, max) + ' …(truncated)' : out
-}
-
-const squash = (s: string) => decodeHtmlEntities(s).replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, ' ').trim().toLowerCase()
-
-/** True when the plan's text still contains the quoted passage (whitespace and quote style ignored). */
-export function containsQuote(html: string, quote: string): boolean {
-  const q = squash(quote)
-  return Boolean(q) && squash(htmlToPlainText(html)).includes(q)
-}
-
-/** Agent text that may be Markdown or HTML → sanitized HTML. */
-export function toHtml(text: string): string {
-  return ensureHtmlBody(String(text ?? ''))
 }

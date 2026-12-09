@@ -27,7 +27,7 @@ function loadBrowserModule() {
 }
 
 test('electron browser helpers enforce http(s) URLs and strip Electron from User-Agent', () => {
-  const { isAllowedBrowserUrl, isLocalhostUrl, cleanUserAgent, BROWSER_PARTITION } = loadBrowserModule()
+  const { isAllowedBrowserUrl, isLocalhostUrl, cleanUserAgent, BROWSER_PARTITION, ops } = loadBrowserModule()
   assert.equal(BROWSER_PARTITION, 'persist:codeboard-browser')
   assert.equal(isAllowedBrowserUrl('http://localhost:3000'), true)
   assert.equal(isAllowedBrowserUrl('https://github.com/ryankuah/codeboard'), true)
@@ -38,6 +38,7 @@ test('electron browser helpers enforce http(s) URLs and strip Electron from User
   assert.equal(isLocalhostUrl('http://localhost:3000/app'), true)
   assert.equal(isLocalhostUrl('http://127.0.0.1:5173'), true)
   assert.equal(isLocalhostUrl('https://example.com'), false)
+  assert.throws(() => ops.requestOpenCard({ url: '' }), /Only http/)
 
   const ua = cleanUserAgent('Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Codeboard/0.3.0 Chrome/134.0.0.0 Electron/45.5.0 Safari/537.36')
   assert.equal(ua.includes('Electron'), false)
@@ -126,6 +127,15 @@ test('browser MCP server enforces Bearer auth and serves initialize, tools/list,
       arguments: { url: 'http://localhost:3000/mobile', viewportPreset: 'mobile' },
     })
     assert.match(opened.result.content[0].text, /br-2/)
+
+    // Empty JSON-RPC batch returns -32600 Invalid Request.
+    const emptyBatch = await fetch(cfg.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.token}` },
+      body: '[]',
+    })
+    assert.equal(emptyBatch.status, 200)
+    assert.equal((await emptyBatch.json()).error.code, -32600)
   } finally {
     await mcp.stop()
   }

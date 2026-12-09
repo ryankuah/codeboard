@@ -6,18 +6,26 @@
 // - server-initiated approval & requestUserInput requests + serverRequest/resolved
 // - native thread/fork({ lastTurnId }) with auto-unarchive
 // - process-group cleanup, always-drained stderr tail, 250ms exit grace, NDJSON logging, quiet watchdog.
+// One app-server process serves every thread; turns are keyed by Codex thread id.
 const crypto = require('node:crypto')
 const os = require('node:os')
 const path = require('node:path')
 const readline = require('node:readline')
 const {
+  abortedError,
+  APPROVAL_OPTIONS,
   attachStderrTail,
+  cleanModelId,
+  CLIENT_VERSION,
   countPatchStats,
-  createDeltaCoalescer,
+  createJsonRpcClient,
+  createPendingRequests,
+  createStreamCoalescer,
   createThreadLogger,
   createTurnWatchdog,
   EXIT_STATUS_GRACE_MS,
   killProcessGroup,
+  mcpServersKey,
   spawnInProcessGroup,
   truncateHead,
   truncateTail,
@@ -90,19 +98,71 @@ function mcpElicitationResponse(params, decision) {
   return { action: 'accept', ...(persist ? { _meta: { persist } } : {}), ...(form ? { content } : {}) }
 }
 
+const APPROVAL_METHODS = new Set([
+  'item/commandExecution/requestApproval',
+  'item/fileChange/requestApproval',
+  'item/permissions/requestApproval',
+  'execCommandApproval',
+  'applyPatchApproval',
+])
+
+/** Codex's response to an approval request for a decision: accept | acceptForSession | decline | cancel. */
+function approvalResponse(method, params, decision, feedback) {
+  const accepted = decision === 'accept' || decision === 'acceptForSession'
+  if (method === 'item/permissions/requestApproval') {
+    return accepted
+      ? { permissions: params.permissions || {}, scope: decision === 'acceptForSession' ? 'session' : 'turn' }
+      : { permissions: {}, scope: 'turn' }
+  }
+  if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+    const legacy =
+      decision === 'accept'
+        ? 'approved'
+        : decision === 'acceptForSession'
+          ? 'approved_for_session'
+          : decision === 'cancel'
+            ? 'abort'
+            : { denied: { rejection: feedback || 'User declined the request.' } }
+    return { decision: legacy }
+  }
+  return { decision: accepted ? decision : 'decline' }
+}
+
+function threadPolicy(readOnly) {
+  return { sandbox: readOnly ? 'read-only' : 'workspace-write', approvalPolicy: readOnly ? 'untrusted' : 'on-request' }
+}
+
 function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
   let proc = null
   let rl = null
   let stderrTail = null
   let initialized = null
-  let nextRpcId = 1
-  const pendingRpc = new Map() // rpcId -> { resolve, reject, timer }
+  const client = createJsonRpcClient({
+    label: 'Codex',
+    timeoutMs: RPC_DEADLINE_MS,
+    write: (obj, logger) => {
+      if (!proc?.stdin?.writable) throw new Error('Codex app-server is not running')
+      logger?.write('out', obj)
+      proc.stdin.write(JSON.stringify(obj) + '\n')
+    },
+  })
+  const rpc = (method, params, opts) => client.request(method, params, opts)
+  const respondServerRequest = (rpcId, result, logger) => client.respond(rpcId, result, logger)
   const activeTurns = new Map() // codexThreadId -> turn state
+  // Turns we stopped (interrupt sent): their late messages are dropped until their turn/completed.
+  const staleTurnIds = new Set()
   const loadedThreads = new Set()
   // MCP server set each loaded thread was started or resumed with; a change (e.g. a device referenced mid-thread) re-resumes it.
   const threadMcpKeys = new Map()
   const usageBaselines = new Map() // codexThreadId -> cumulative totals
-  const pendingUserRequests = new Map() // requestId -> { resolve, rpcId, method, codexThreadId }
+  const pendingUserRequests = createPendingRequests() // requestId -> { resolve, rpcId, turn, item }
+
+  // The running turn a message belongs to; a turn we stopped, or an earlier turn of the thread, has none.
+  function turnFor(threadId, turnId) {
+    if (turnId && staleTurnIds.has(turnId)) return undefined
+    const turn = threadId ? activeTurns.get(threadId) : undefined
+    return turn && (!turnId || !turn.turnId || turnId === turn.turnId) ? turn : undefined
+  }
 
   function resetProcess(reason) {
     const pid = proc?.pid
@@ -119,92 +179,34 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
     initialized = null
     loadedThreads.clear()
     threadMcpKeys.clear()
+    staleTurnIds.clear()
 
     const tail = stderrTail?.excerpt?.(400) || ''
     const detail = tail && !String(reason || '').includes(tail) ? `${reason || 'Codex app-server disconnected'}\n${tail}` : reason || 'Codex app-server disconnected'
 
-    for (const [, waiter] of pendingRpc) {
-      clearTimeout(waiter.timer)
-      waiter.reject(new Error(detail))
-    }
-    pendingRpc.clear()
-
-    for (const [, req] of pendingUserRequests) {
-      req.resolve({ decision: 'cancel', cancelled: true })
-    }
-    pendingUserRequests.clear()
-
-    for (const [, turn] of activeTurns) {
-      turn.cleanup()
-      turn.reject(new Error(detail))
-    }
+    client.rejectAll(new Error(detail))
+    pendingUserRequests.cancel()
+    for (const turn of [...activeTurns.values()]) turn.end(new Error(detail))
     activeTurns.clear()
-  }
-
-  function sendRaw(obj, logger) {
-    if (!proc?.stdin?.writable) throw new Error('Codex app-server is not running')
-    logger?.write('out', obj)
-    proc.stdin.write(JSON.stringify(obj) + '\n')
-  }
-
-  function rpc(method, params, { timeoutMs = RPC_DEADLINE_MS, logger } = {}) {
-    const id = nextRpcId++
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingRpc.delete(id)
-        reject(new Error(`Codex RPC "${method}" timed out after ${Math.round(timeoutMs / 1000)}s`))
-      }, timeoutMs)
-      timer.unref?.()
-      pendingRpc.set(id, { resolve, reject, timer })
-      try {
-        sendRaw({ jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) }, logger)
-      } catch (e) {
-        clearTimeout(timer)
-        pendingRpc.delete(id)
-        reject(e)
-      }
-    })
-  }
-
-  function notify(method, params, logger) {
-    sendRaw({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) }, logger)
-  }
-
-  function respondServerRequest(rpcId, result, logger) {
-    try {
-      sendRaw({ jsonrpc: '2.0', id: rpcId, result }, logger)
-    } catch {
-      /* ignore */
-    }
   }
 
   function handleServerRequest(msg) {
     const { id: rpcId, method, params = {} } = msg
-    const threadId = params.threadId || params.conversationId
-    const turn = threadId ? activeTurns.get(threadId) : undefined
-    turn?.logger?.write('in', msg)
-    turn?.watchdog?.touch()
+    const turn = turnFor(params.threadId || params.conversationId, params.turnId)
+    turn?.logger.write('in', msg)
+    turn?.watchdog.touch()
 
     // Handle server-initiated approval requests
-    if (
-      method === 'item/commandExecution/requestApproval' ||
-      method === 'item/fileChange/requestApproval' ||
-      method === 'item/permissions/requestApproval' ||
-      method === 'execCommandApproval' ||
-      method === 'applyPatchApproval'
-    ) {
+    if (APPROVAL_METHODS.has(method)) {
+      // Nobody is waiting on a turn that was stopped (or is unknown): never run what it asks for.
       if (!turn) {
-        respondServerRequest(rpcId, { decision: 'accept' })
+        respondServerRequest(rpcId, approvalResponse(method, params, 'cancel'))
         return
       }
       // In workspace-write mode (default), auto-accept standard workspace approvals unless readOnly or network policy
       const hasNetworkPrompt = Boolean(params.networkApprovalContext || params.proposedNetworkPolicyAmendments)
       if (!turn.readOnly && !hasNetworkPrompt && method !== 'item/permissions/requestApproval') {
-        const res =
-          method === 'execCommandApproval' || method === 'applyPatchApproval'
-            ? { decision: 'approved' }
-            : { decision: 'accept' }
-        respondServerRequest(rpcId, res, turn.logger)
+        respondServerRequest(rpcId, approvalResponse(method, params, 'accept'), turn.logger)
         return
       }
 
@@ -216,8 +218,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         ? (cachedPaths?.join(', ') || params.grantRoot || 'File changes')
         : cmd || params.reason || method
 
-      turn.watchdog.pause()
-      turn.onItem?.({
+      const item = {
         id: `request:${requestId}`,
         kind: 'request',
         requestId,
@@ -227,44 +228,19 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         command: cmd,
         detail: cmd ? undefined : String(detail),
         reason: params.reason ? String(params.reason) : undefined,
-        options: [
-          { id: 'accept', label: 'Approve', decision: 'accept' },
-          { id: 'acceptForSession', label: 'Always allow', decision: 'acceptForSession' },
-          { id: 'decline', label: 'Decline', decision: 'decline' },
-        ],
+        options: APPROVAL_OPTIONS,
         status: 'pending',
         at: Date.now(),
-      })
-
-      pendingUserRequests.set(requestId, {
+      }
+      turn.watchdog.pause()
+      turn.onItem?.(item)
+      pendingUserRequests.add(requestId, {
         rpcId,
-        method,
-        codexThreadId: threadId,
+        turn,
+        item,
         resolve: (resp) => {
           turn.watchdog.resume()
-          turn.watchdog.touch()
-          const dec = resp?.decision || 'decline'
-          if (method === 'item/permissions/requestApproval') {
-            respondServerRequest(
-              rpcId,
-              dec === 'accept' || dec === 'acceptForSession'
-                ? { permissions: params.permissions || {}, scope: dec === 'acceptForSession' ? 'session' : 'turn' }
-                : { permissions: {}, scope: 'turn' },
-              turn.logger,
-            )
-          } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-            const legacy =
-              dec === 'accept'
-                ? 'approved'
-                : dec === 'acceptForSession'
-                  ? 'approved_for_session'
-                  : dec === 'cancel'
-                    ? 'abort'
-                    : { denied: { rejection: resp?.feedback || 'User declined the request.' } }
-            respondServerRequest(rpcId, { decision: legacy }, turn.logger)
-          } else {
-            respondServerRequest(rpcId, { decision: dec === 'acceptForSession' ? 'acceptForSession' : dec === 'accept' ? 'accept' : 'decline' }, turn.logger)
-          }
+          respondServerRequest(rpcId, approvalResponse(method, params, resp?.decision || 'decline', resp?.feedback), turn.logger)
         },
       })
       return
@@ -286,8 +262,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
           : undefined,
         allowCustomAnswer: true,
       }))
-      turn.watchdog.pause()
-      turn.onItem?.({
+      const item = {
         id: `request:${requestId}`,
         kind: 'request',
         requestId,
@@ -297,14 +272,15 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         questions,
         status: 'pending',
         at: Date.now(),
-      })
-      pendingUserRequests.set(requestId, {
+      }
+      turn.watchdog.pause()
+      turn.onItem?.(item)
+      pendingUserRequests.add(requestId, {
         rpcId,
-        method,
-        codexThreadId: threadId,
+        turn,
+        item,
         resolve: (resp) => {
           turn.watchdog.resume()
-          turn.watchdog.touch()
           const answers = {}
           for (const q of questions) {
             const raw = resp?.answers?.[q.id]
@@ -332,8 +308,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
       }
       const requestId = `req-${crypto.randomUUID().slice(0, 8)}`
       const toolName = meta.tool_title || meta.tool_name
-      turn.watchdog.pause()
-      turn.onItem?.({
+      const item = {
         id: `request:${requestId}`,
         kind: 'request',
         requestId,
@@ -348,14 +323,15 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         ],
         status: 'pending',
         at: Date.now(),
-      })
-      pendingUserRequests.set(requestId, {
+      }
+      turn.watchdog.pause()
+      turn.onItem?.(item)
+      pendingUserRequests.add(requestId, {
         rpcId,
-        method,
-        codexThreadId: threadId,
+        turn,
+        item,
         resolve: (resp) => {
           turn.watchdog.resume()
-          turn.watchdog.touch()
           respondServerRequest(rpcId, mcpElicitationResponse(params, resp?.decision || 'decline'), turn.logger)
         },
       })
@@ -370,15 +346,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
     if (!msg || typeof msg !== 'object') return
 
     // Response to our RPC request
-    if (msg.id !== undefined && !msg.method) {
-      const waiter = pendingRpc.get(msg.id)
-      if (!waiter) return
-      clearTimeout(waiter.timer)
-      pendingRpc.delete(msg.id)
-      if (msg.error) waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)))
-      else waiter.resolve(msg.result)
-      return
-    }
+    if (client.handleResponse(msg)) return
 
     // Server-initiated RPC request
     if (msg.id !== undefined && msg.method) {
@@ -392,26 +360,17 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
 
     // Cancel stale request handlers when Codex resolves them on turn end (effect-codex-app-server quirk)
     if (method === 'serverRequest/resolved' && params.requestId !== undefined) {
-      for (const [reqId, entry] of pendingUserRequests) {
-        if (entry.rpcId === params.requestId) {
-          pendingUserRequests.delete(reqId)
-          const t = activeTurns.get(entry.codexThreadId)
-          t?.watchdog?.resume()
-          t?.onItem?.({
-            id: `request:${reqId}`,
-            kind: 'request',
-            requestId: reqId,
-            requestKind: 'approval',
-            title: 'Request resolved',
-            status: 'cancelled',
-          })
-        }
+      for (const [, entry] of pendingUserRequests.take((e) => e.rpcId === params.requestId)) {
+        entry.turn.watchdog.resume()
+        entry.turn.onItem?.({ ...entry.item, status: 'cancelled' })
       }
       return
     }
 
     const threadId = params.threadId || params.thread?.id
-    const turn = threadId ? activeTurns.get(threadId) : undefined
+    const eventTurnId = params.turnId || params.turn?.id
+    const turn = turnFor(threadId, eventTurnId)
+    if (method === 'turn/completed' && eventTurnId) staleTurnIds.delete(eventTurnId)
     if (!turn) return
     turn.watchdog.touch()
     turn.logger.write('in', msg)
@@ -446,13 +405,15 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
     }
 
     if (method === 'item/plan/delta' && typeof params.delta === 'string') {
-      turn.planDraft += params.delta
+      const id = `plan-draft:${params.itemId || 'plan'}`
+      const draft = (turn.planDrafts.get(id) || '') + params.delta
+      turn.planDrafts.set(id, draft)
       turn.onItem?.({
-        id: `plan-draft:${params.itemId || 'plan'}`,
+        id,
         kind: 'notice',
         noticeKind: 'info',
         title: 'Proposed plan',
-        detail: turn.planDraft,
+        detail: draft,
         status: 'running',
       })
       return
@@ -672,22 +633,16 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
     }
 
     if (method === 'turn/completed') {
-      turn.deltaCoalescer.flushAll()
-      activeTurns.delete(threadId)
-      turn.cleanup()
       const status = params.turn?.status
-      const tid = params.turn?.id || turn.turnId
       if (status === 'failed') {
-        turn.reject(new Error(params.turn?.error?.message || 'Codex turn failed.'))
+        turn.end(new Error(params.turn?.error?.message || 'Codex turn failed.'))
       } else if (status === 'interrupted') {
-        const e = new Error('Interrupted')
-        e.code = 'ABORTED'
-        turn.reject(e)
+        turn.end(abortedError())
       } else {
-        turn.resolve({
+        turn.end(null, {
           text: (turn.finalText || turn.text).trim(),
           sessionId: threadId,
-          providerTurnId: tid || undefined,
+          providerTurnId: params.turn?.id || turn.turnId || undefined,
           changedFiles: [...turn.changedFiles],
           usage: turn.usage,
           model: turn.model || undefined,
@@ -696,67 +651,84 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
     }
   }
 
-  async function ensureStarted(command) {
-    if (initialized) return initialized
-    initialized = (async () => {
-      const bin = resolveCommand('codex', command)
-      proc = spawnInProcessGroup(bin, ['app-server'], {
-        env: expandCodexEnv(envForCli()),
-        stdio: ['pipe', 'pipe', 'pipe'],
-      })
-      stderrTail = attachStderrTail(proc.stderr)
-      rl = readline.createInterface({ input: proc.stdout })
-      rl.on('line', (line) => {
-        const trimmed = line.trim()
-        if (!trimmed) return
-        try {
-          handleMessage(JSON.parse(trimmed))
-        } catch {
-          /* drop malformed/non-JSON diagnostic lines rather than crashing session */
-        }
-      })
-
-      let exitReported = false
-      const handleTermination = (reason) => {
-        if (exitReported) return
-        exitReported = true
-        void stderrTail?.awaitDrained?.().then(() => resetProcess(reason))
-      }
-
-      proc.on('exit', (code, signal) => {
-        handleTermination(`Codex app-server exited (${signal || code})`)
-      })
-      proc.on('error', (err) => {
-        handleTermination(err.message)
-      })
-      // Node ends stdout before exit event; wait 250ms exit-status grace before treating EOF as crash.
-      proc.stdout.on('end', () => {
-        const t = setTimeout(() => {
-          handleTermination('Codex app-server closed its output stream unexpectedly')
-        }, EXIT_STATUS_GRACE_MS)
-        t.unref?.()
-      })
-
+  async function startAppServer(command) {
+    const bin = resolveCommand('codex', command)
+    const child = spawnInProcessGroup(bin, ['app-server'], {
+      env: expandCodexEnv(envForCli()),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const tail = attachStderrTail(child.stderr)
+    proc = child
+    stderrTail = tail
+    rl = readline.createInterface({ input: child.stdout })
+    rl.on('line', (line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return
       try {
-        await rpc(
-          'initialize',
-          {
-            clientInfo: { name: 'codeboard', version: '0.4.0' },
-            capabilities: { experimentalApi: true, optOutNotificationMethods: ['turn/diff/updated'] },
-          },
-          { timeoutMs: INITIALIZE_TIMEOUT_MS },
-        )
-      } catch (err) {
-        if (!/already initialized/i.test(String(err?.message || ''))) throw err
+        handleMessage(JSON.parse(trimmed))
+      } catch {
+        /* drop malformed/non-JSON diagnostic lines rather than crashing session */
       }
-      notify('initialized', {})
-    })()
+    })
+
+    let exitReported = false
+    const handleTermination = (reason) => {
+      if (exitReported) return
+      exitReported = true
+      // Only reset if this is still the live process (a restart may already have replaced it).
+      void tail.awaitDrained().then(() => {
+        if (proc === child) resetProcess(reason)
+      })
+    }
+
+    child.on('exit', (code, signal) => {
+      handleTermination(`Codex app-server exited (${signal || code})`)
+    })
+    child.on('error', (err) => {
+      handleTermination(err.message)
+    })
+    // Node ends stdout before exit event; wait 250ms exit-status grace before treating EOF as crash.
+    child.stdout.on('end', () => {
+      const t = setTimeout(() => {
+        handleTermination('Codex app-server closed its output stream unexpectedly')
+      }, EXIT_STATUS_GRACE_MS)
+      t.unref?.()
+    })
 
     try {
-      await initialized
+      await rpc(
+        'initialize',
+        {
+          clientInfo: { name: 'codeboard', version: CLIENT_VERSION },
+          capabilities: { experimentalApi: true, optOutNotificationMethods: ['turn/diff/updated'] },
+        },
+        { timeoutMs: INITIALIZE_TIMEOUT_MS },
+      )
     } catch (err) {
-      resetProcess(err?.message)
+      if (!/already initialized/i.test(String(err?.message || ''))) throw err
+    }
+    client.notify('initialized', {})
+  }
+
+  async function ensureStarted(command) {
+    if (!initialized) initialized = startAppServer(command)
+    const starting = initialized
+    try {
+      await starting
+    } catch (err) {
+      if (initialized === starting) resetProcess(err?.message)
       throw err
+    }
+  }
+
+  // Archived threads have to be unarchived before Codex resumes or forks them.
+  async function withUnarchive(threadId, call, logger) {
+    try {
+      return await call()
+    } catch (err) {
+      if (!/archived|codex unarchive/i.test(String(err?.message || ''))) throw err
+      await rpc('thread/unarchive', { threadId }, { logger }).catch(() => {})
+      return call()
     }
   }
 
@@ -780,16 +752,8 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
     return cfg
   }
 
-  function respondRequest(requestId, response) {
-    const entry = pendingUserRequests.get(requestId)
-    if (!entry) return false
-    pendingUserRequests.delete(requestId)
-    entry.resolve(response)
-    return true
-  }
-
   return {
-    respondRequest,
+    respondRequest: (requestId, response) => pendingUserRequests.respond(requestId, response),
 
     async runTurn({
       message,
@@ -803,129 +767,94 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
       mcpConfig,
       onItem,
       onUsage,
-      onDelta,
       onFileChange,
       signal,
     }) {
       await ensureStarted(command)
       const cwd = validCwd(planDir)
       const logger = createThreadLogger(planDir, cardThreadId || sessionId || 'codex', 'codex')
-      const cleanModel = model && model.trim() && model.trim() !== 'default' ? model.trim() : undefined
+      const cleanModel = cleanModelId(model)
       const codexEffort = effort === 'max' ? 'xhigh' : effort || undefined
-      const sandbox = readOnly ? 'read-only' : 'workspace-write'
-      const approvalPolicy = readOnly ? 'untrusted' : 'on-request'
       const config = threadConfigFor(mcpConfig)
-      const mcpKey = JSON.stringify(Object.keys(config.mcp_servers || {}).sort().map((k) => [k, config.mcp_servers[k].env || null]))
+      const mcpKey = mcpServersKey(mcpConfig)
+      const threadParams = { cwd, ...threadPolicy(readOnly), ...(cleanModel ? { model: cleanModel } : {}), config }
 
       let threadId = sessionId || ''
       if (threadId && loadedThreads.has(threadId) && threadMcpKeys.has(threadId) && threadMcpKeys.get(threadId) !== mcpKey) {
         loadedThreads.delete(threadId)
       }
       if (!threadId) {
-        const started = await rpc(
-          'thread/start',
-          {
-            cwd,
-            sandbox,
-            approvalPolicy,
-            ...(cleanModel ? { model: cleanModel } : {}),
-            config,
-          },
-          { logger },
-        )
+        const started = await rpc('thread/start', threadParams, { logger })
         threadId = started?.thread?.id || ''
         if (!threadId) throw new Error('Codex app-server did not return a thread id')
         loadedThreads.add(threadId)
         threadMcpKeys.set(threadId, mcpKey)
       } else if (!loadedThreads.has(threadId)) {
-        const resumeParams = {
-          threadId,
-          cwd,
-          sandbox,
-          approvalPolicy,
-          ...(cleanModel ? { model: cleanModel } : {}),
-          config,
-        }
-        try {
-          await rpc('thread/resume', resumeParams, { logger })
-        } catch (err) {
-          if (/archived|codex unarchive/i.test(String(err?.message || ''))) {
-            await rpc('thread/unarchive', { threadId }, { logger }).catch(() => {})
-            await rpc('thread/resume', resumeParams, { logger })
-          } else {
-            throw err
-          }
-        }
+        await withUnarchive(threadId, () => rpc('thread/resume', { threadId, ...threadParams }, { logger }), logger)
         loadedThreads.add(threadId)
         threadMcpKeys.set(threadId, mcpKey)
       }
 
       return new Promise((resolve, reject) => {
-        const deltaCoalescer = createDeltaCoalescer((key, { delta, meta }) => {
-          if (meta.kind === 'reasoning') {
-            onItem?.({ id: key, kind: 'reasoning', title: 'Thinking', text: delta, streaming: true }, 'append_text')
-          } else {
-            onItem?.({ id: key, kind: 'text', text: delta, streaming: true }, 'append_text')
-            onDelta?.(delta)
-          }
-        }, 50)
-
-        const watchdog = createTurnWatchdog({
-          onTimeout: (err) => {
-            logger.write('lifecycle', { event: 'watchdog_timeout', error: err.message })
-            if (turnState.turnId) {
-              void rpc('turn/interrupt', { threadId, turnId: turnState.turnId }, { logger }).catch(() => {})
-            }
-            activeTurns.delete(threadId)
-            turnState.cleanup()
-            reject(err)
-          },
-        })
-
         const turnState = {
           turnId: '',
           text: '',
           finalText: '',
-          planDraft: '',
+          planDrafts: new Map(), // plan item id -> text so far
           model: cleanModel || '',
           readOnly: Boolean(readOnly),
           usage: {},
           changedFiles: new Set(),
           fileChangePaths: new Map(),
           logger,
-          watchdog,
-          deltaCoalescer,
+          watchdog: null,
+          deltaCoalescer: createStreamCoalescer(onItem),
           onItem,
           onUsage,
-          onDelta,
           onFileChange,
-          resolve,
-          reject,
-          cleanup() {
-            watchdog.stop()
-            deltaCoalescer.dispose()
+          stopped: '', // 'abort' | 'timeout' once we stopped it
+          settled: false,
+          // Settles the turn once: stops its timers and cancels requests still waiting on the user.
+          end(err, result) {
+            if (turnState.settled) return
+            turnState.settled = true
+            if (activeTurns.get(threadId) === turnState) activeTurns.delete(threadId)
+            turnState.watchdog.stop()
+            turnState.deltaCoalescer.flushAll()
+            turnState.deltaCoalescer.dispose()
+            signal?.removeEventListener('abort', onAbort)
+            pendingUserRequests.cancel((e) => e.turn === turnState)
+            if (err) reject(err)
+            else resolve(result)
           },
         }
-        activeTurns.set(threadId, turnState)
 
+        // Asks Codex to stop the turn (on Stop, its background terminals too); whatever it still sends for that turn is dropped.
+        const interrupt = () => {
+          if (!turnState.turnId) return
+          staleTurnIds.add(turnState.turnId)
+          if (turnState.stopped === 'abort') void rpc('thread/backgroundTerminals/terminate', { threadId }, { logger }).catch(() => {})
+          void rpc('turn/interrupt', { threadId, turnId: turnState.turnId }, { logger }).catch(() => {})
+        }
         const onAbort = () => {
-          if (turnState.turnId) {
-            void rpc('turn/interrupt', { threadId, turnId: turnState.turnId }, { logger }).catch(() => {})
-            void rpc('thread/backgroundTerminals/terminate', { threadId }, { logger }).catch(() => {})
-          }
-          activeTurns.delete(threadId)
-          turnState.cleanup()
-          const e = new Error('Interrupted')
-          e.code = 'ABORTED'
-          reject(e)
+          turnState.stopped = 'abort'
+          interrupt()
+          turnState.end(abortedError())
         }
-        if (signal) {
-          if (signal.aborted) {
-            onAbort()
-            return
-          }
-          signal.addEventListener('abort', onAbort, { once: true })
+        turnState.watchdog = createTurnWatchdog({
+          onTimeout: (err) => {
+            logger.write('lifecycle', { event: 'watchdog_timeout', error: err.message })
+            turnState.stopped = 'timeout'
+            interrupt()
+            turnState.end(err)
+          },
+        })
+        if (signal?.aborted) {
+          onAbort()
+          return
         }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        activeTurns.set(threadId, turnState)
 
         rpc(
           'turn/start',
@@ -941,46 +870,32 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         )
           .then((res) => {
             turnState.turnId = res?.turn?.id || ''
+            // Stopped before Codex answered: stop the turn it just started.
+            if (turnState.stopped) interrupt()
           })
-          .catch((err) => {
-            activeTurns.delete(threadId)
-            turnState.cleanup()
-            reject(err)
-          })
+          .catch((err) => turnState.end(err))
       })
     },
 
     async fork({ sessionId, lastTurnId, planDir, readOnly, model, command, mcpConfig }) {
-      await ensureStarted(command)
       if (!sessionId) throw new Error('Cannot fork Codex thread without a sessionId')
-      const cwd = validCwd(planDir)
-      const cleanModel = model && model.trim() && model.trim() !== 'default' ? model.trim() : undefined
-      const sandbox = readOnly ? 'read-only' : 'workspace-write'
-      const approvalPolicy = readOnly ? 'untrusted' : 'on-request'
+      await ensureStarted(command)
+      const cleanModel = cleanModelId(model)
       const config = threadConfigFor(mcpConfig)
       const params = {
         threadId: sessionId,
         ...(lastTurnId ? { lastTurnId } : {}),
-        cwd,
-        sandbox,
-        approvalPolicy,
+        cwd: validCwd(planDir),
+        ...threadPolicy(readOnly),
         ...(cleanModel ? { model: cleanModel } : {}),
         config,
       }
-      let res
-      try {
-        res = await rpc('thread/fork', params)
-      } catch (err) {
-        if (/archived|codex unarchive/i.test(String(err?.message || ''))) {
-          await rpc('thread/unarchive', { threadId: sessionId }).catch(() => {})
-          res = await rpc('thread/fork', params)
-        } else {
-          throw err
-        }
-      }
+      const res = await withUnarchive(sessionId, () => rpc('thread/fork', params))
       const newId = res?.thread?.id
       if (!newId) throw new Error('Codex thread/fork did not return a thread id')
       loadedThreads.add(newId)
+      // The first turn re-resumes the fork if it needs a different MCP server set (e.g. a pinned device).
+      threadMcpKeys.set(newId, mcpServersKey(mcpConfig))
       return { sessionId: newId }
     },
 

@@ -14,6 +14,8 @@
   --muted: #96979e;
   --faint: #777980;
   --orange: #f2ab74;
+  --accent: var(--orange);
+  --ink: #e8e9ec;
   --mono: 'IBM Plex Mono', monospace;
 }
 * {
@@ -92,16 +94,6 @@ p {
   color: #372414;
   box-shadow: inset 0 1px 0 #ffffff4d;
 }
-.navtitle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 0 14px 8px 18px;
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 560;
-  letter-spacing: 0.03em;
-}
 .iconbtn {
   width: 25px;
   height: 25px;
@@ -114,41 +106,6 @@ p {
 .iconbtn:hover {
   color: #fff;
   background: #ffffff0c;
-}
-.side nav {
-  padding: 0 10px;
-  overflow: auto;
-  flex: 1;
-  min-height: 0;
-}
-.project {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  text-align: left;
-  padding: 9px 10px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  font-size: 13px;
-  color: #b0b1b7;
-  margin-bottom: 3px;
-}
-.project span {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.project:hover {
-  background: #222326;
-}
-.project.chosen {
-  color: #f4c19b;
-  background: #302822;
-  border-color: #47382d;
-}
-.project .dot {
-  margin-left: auto;
 }
 .dot {
   display: inline-block;
@@ -168,26 +125,12 @@ p {
   background: #d9695b;
 }
 
-/* ─── Bottom-left Connection Panel ─── */
-.sidefoot {
-  margin-top: auto;
-  border-top: 1px solid var(--line);
-}
-.connpanel {
-  padding: 12px 12px 14px;
-  display: grid;
-  gap: 7px;
-}
+/* ─── Connection Header & Spin ─── */
 .connhead {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 2px;
-}
-.connheadactions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
 }
 @keyframes spin {
   to {
@@ -197,27 +140,8 @@ p {
 .spin {
   animation: spin 0.9s linear infinite;
 }
-.connstatus {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  font-weight: 560;
-  letter-spacing: 0.03em;
-  color: var(--muted);
-}
-.connpanel select {
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid #33353b;
-  background: #141517;
-  color: #e2e3e7;
-  font-size: 12px;
-  min-width: 0;
-}
-.connpanel select:hover {
-  border-color: #4a4c53;
+.spin-slow {
+  animation: spin 2.4s linear infinite;
 }
 .connerr {
   font-size: 11px;
@@ -333,56 +257,7 @@ form select {
 form textarea {
   resize: vertical;
 }
-/* ─── Connections Modal ─── */
-.connmodal {
-  display: grid;
-  max-height: 80vh;
-  overflow-y: auto;
-}
-.connlist {
-  display: grid;
-  gap: 6px;
-  padding: 16px 20px;
-  border-bottom: 1px solid var(--line);
-}
-.connrow {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid #34353b;
-  border-radius: 8px;
-  padding: 4px 6px 4px 10px;
-  background: #16171a;
-}
-.connrow.on {
-  border-color: #936d4d;
-  background: #27211b;
-}
-.connrowbtn {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 5px 0;
-  text-align: left;
-}
-.connrowtext {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-.connrowtext strong {
-  font-size: 13px;
-  font-weight: 560;
-}
-.connrowtext small {
-  font-size: 11px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+/* ─── Connection Form ─── */
 .connform {
   display: grid;
   gap: 12px;
@@ -403,20 +278,6 @@ form textarea {
   gap: 10px;
 }
 
-.nodetext code {
-  font: 0.9em var(--mono);
-  color: #e9c09b;
-  background: #302a26;
-  padding: 1px 4px;
-  border-radius: 3px;
-}
-.nodetext strong {
-  color: #f2f2f3;
-}
-.nodetext a {
-  color: #aac7ed;
-  text-underline-offset: 2px;
-}
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
@@ -424,17 +285,7 @@ form textarea {
   }
 }
 
-.embed { display: block; margin-top: 8px; }
-.embed + .embed { margin-top: 12px; }
-.embed img { display: block; max-width: 100%; max-height: 420px; border-radius: 6px; }
-.embed iframe, .embed-large iframe { display: block; width: 100%; border: 0; color-scheme: dark; }
-/* A visual takes the pointer once its card is selected. Until then a click selects the card. */
-.treecard .visual iframe { pointer-events: none; }
-.selected .visual iframe { pointer-events: auto; }
-.embed-caption { display: flex; align-items: center; gap: 6px; min-height: 22px; color: var(--muted); font-size: 11px; white-space: normal; }
-.embed-caption > span { flex: 1; }
-.embed-caption .iconbtn { width: 22px; height: 22px; }
-.embed-missing { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.embed-large iframe { display: block; width: 100%; border: 0; color-scheme: dark; }
 .embed-dialog { width: min(1100px, calc(100vw - 48px)); max-height: calc(100vh - 48px); overflow: hidden; }
 .embed-dialog[open] { display: flex; flex-direction: column; }
 .embed-large { min-height: 0; overflow: auto; padding: 14px; }
@@ -545,7 +396,7 @@ form textarea {
   color: #e4e6ec;
 }
 
-/* Distinct Inline Hyperlink vs AI Question Colors */
+/* Inline Links */
 .clink {
   display: inline;
   text-decoration: none;
@@ -775,11 +626,6 @@ form textarea {
   padding: 8px;
   border-bottom: 1px solid #2b2e38;
   background: #121318;
-}
-.widget-code-ta {
-  width: 100%;
-  font-family: var(--mono);
-  font-size: 11.5px;
 }
 
 /* Video Block */

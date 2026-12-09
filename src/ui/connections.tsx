@@ -115,12 +115,6 @@ function modelsFor(c: Connection, providers: ProviderStatus[]): ProviderModel[] 
   return base.some((m) => m.id === cur) ? base : [{ id: cur, name: cur }, ...base]
 }
 
-function modelLabel(c: Connection, providers: ProviderStatus[]): string {
-  const cur = c.model.trim()
-  if (!cur) return 'default'
-  return modelsFor(c, providers).find((m) => m.id === cur)?.name ?? cur
-}
-
 function isInstalled(c: Connection, providers: ProviderStatus[]): boolean | undefined {
   if (!providers.length) return undefined
   if (c.command?.trim()) return true
@@ -158,7 +152,14 @@ export function ComposerAgentControls({
   onEffortChange,
   onManage,
 }: AgentControlProps) {
-  const active = connections.find((c) => c.id === activeId) ?? connections[0]
+  const enabledConnections = useMemo(() => connections.filter((c) => c.enabled !== false), [connections])
+  const visibleConnections = enabledConnections.length ? enabledConnections : connections
+  const active =
+    visibleConnections.find((c) => c.id === activeId) ??
+    connections.find((c) => c.id === activeId) ??
+    visibleConnections[0]
+  const activeIdRef = useRef(active?.id)
+  activeIdRef.current = active?.id
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<string>(() => active?.id ?? 'favorites')
   const [query, setQuery] = useState('')
@@ -212,23 +213,23 @@ export function ComposerAgentControls({
 
   useEffect(() => {
     if (!open) return
-    setTab(active?.id ?? 'favorites')
+    setTab(activeIdRef.current ?? 'favorites')
     setQuery('')
+    setFavorites(loadFavorites())
     const focusTimer = requestAnimationFrame(() => searchRef.current?.focus())
     return () => cancelAnimationFrame(focusTimer)
   }, [open])
 
   // Keep tab valid if connections change while open.
   useEffect(() => {
-    if (tab !== 'favorites' && !connections.some((c) => c.id === tab)) {
+    if (tab !== 'favorites' && !visibleConnections.some((c) => c.id === tab)) {
       setTab(active?.id ?? 'favorites')
     }
-  }, [connections, tab, active?.id])
+  }, [visibleConnections, tab, active?.id])
 
-  const enabledConnections = useMemo(() => connections.filter((c) => c.enabled !== false), [connections])
   const allEntries = useMemo<ModelEntry[]>(() => {
     const out: ModelEntry[] = []
-    for (const c of enabledConnections) {
+    for (const c of visibleConnections) {
       const hidden = new Set(c.hiddenModels ?? [])
       const list = modelsFor(c, providers).filter((m) => !hidden.has(m.id))
       if (!list.length) {
@@ -240,28 +241,20 @@ export function ComposerAgentControls({
       }
     }
     return out
-  }, [connections, providers])
+  }, [visibleConnections, providers])
 
   const visibleEntries = useMemo<ModelEntry[]>(() => {
     const q = query.trim().toLowerCase()
-    let base: ModelEntry[]
     if (q) {
-      base = tab === 'favorites' ? allEntries : allEntries.filter((e) => e.conn.id === tab)
-      const inTab = base.filter(
-        (e) =>
-          e.model.name.toLowerCase().includes(q) ||
-          e.model.id.toLowerCase().includes(q) ||
-          e.conn.name.toLowerCase().includes(q) ||
-          PROVIDER_DEFAULTS[e.conn.provider].label.toLowerCase().includes(q),
-      )
+      const matches = (e: ModelEntry) =>
+        e.model.name.toLowerCase().includes(q) ||
+        e.model.id.toLowerCase().includes(q) ||
+        e.conn.name.toLowerCase().includes(q) ||
+        PROVIDER_DEFAULTS[e.conn.provider].label.toLowerCase().includes(q)
+      const base = tab === 'favorites' ? allEntries : allEntries.filter((e) => e.conn.id === tab)
+      const inTab = base.filter(matches)
       if (inTab.length > 0 || tab === 'favorites') return inTab
-      return allEntries.filter(
-        (e) =>
-          e.model.name.toLowerCase().includes(q) ||
-          e.model.id.toLowerCase().includes(q) ||
-          e.conn.name.toLowerCase().includes(q) ||
-          PROVIDER_DEFAULTS[e.conn.provider].label.toLowerCase().includes(q),
-      )
+      return allEntries.filter(matches)
     }
     if (tab === 'favorites') {
       const starred = allEntries.filter((e) => favorites.includes(e.key))
@@ -325,7 +318,7 @@ export function ComposerAgentControls({
   const triggerEffort = effortShortLabel(active.provider, active.effort)
   const installed = isInstalled(active, providers)
 
-  const inspectedConn = (tab !== 'favorites' ? connections.find((c) => c.id === tab) : undefined) ?? active
+  const inspectedConn = (tab !== 'favorites' ? visibleConnections.find((c) => c.id === tab) : undefined) ?? active
   const inspectedModels = modelsFor(inspectedConn, providers)
   const inspectedModelId = inspectedConn.model || inspectedModels.find((m) => m.isDefault)?.id || inspectedModels[0]?.id || ''
   const inspectedModelName = shortModelLabel(inspectedModels.find((m) => m.id === inspectedModelId)?.name || inspectedConn.name)
@@ -334,7 +327,7 @@ export function ComposerAgentControls({
   const inspectedInstalled = isInstalled(inspectedConn, providers)
 
   const providerCounts: Record<ProviderKind, number> = { codex: 0, claude: 0, antigravity: 0 }
-  for (const c of connections) providerCounts[c.provider]++
+  for (const c of visibleConnections) providerCounts[c.provider]++
 
   const modKeyLabel = IS_MAC ? '⌘' : '⌃'
 
@@ -360,7 +353,7 @@ export function ComposerAgentControls({
         createPortal(
           <div
             ref={panelRef}
-            className="model-panel"
+            className="model-panel nodrag nowheel"
             role="dialog"
             aria-label="Model selector"
             style={{
@@ -368,6 +361,11 @@ export function ComposerAgentControls({
               width: panelPos.width,
               ...(panelPos.bottom !== undefined ? { bottom: panelPos.bottom } : { top: panelPos.top }),
             }}
+            onKeyDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
           >
             <div className="model-panel-body">
               <div className="model-rail" role="tablist" aria-label="Providers" aria-orientation="vertical">
@@ -382,7 +380,7 @@ export function ComposerAgentControls({
                 >
                   <Star size={17} fill={tab === 'favorites' || favorites.length > 0 ? 'currentColor' : 'none'} />
                 </button>
-                {connections.map((c) => {
+                {visibleConnections.map((c) => {
                   const badge = connectionBadge(c, providerCounts[c.provider])
                   const on = tab === c.id
                   return (
@@ -426,7 +424,7 @@ export function ComposerAgentControls({
                   {visibleEntries.map((entry, i) => {
                     const isCurrent = entry.conn.id === active.id && (entry.model.id === selectedModelId || (!entry.model.id && !selectedModelId))
                     const isStarred = favorites.includes(entry.key)
-                    const showConnTag = tab === 'favorites' && connections.length > 1
+                    const showConnTag = (tab === 'favorites' || entry.conn.id !== tab) && visibleConnections.length > 1
                     return (
                       <div key={entry.key} className={`model-row${isCurrent ? ' on' : ''}`}>
                         <button
@@ -522,76 +520,6 @@ export function ComposerAgentControls({
   )
 }
 
-/** Bottom-left sidebar connection & model selector; kept for compatibility. */
-export function ConnectionPanel({
-  connections,
-  activeId,
-  providers,
-  error,
-  onSelect,
-  onModelChange,
-  onManage,
-}: {
-  connections: Connection[]
-  activeId: string
-  providers: ProviderStatus[]
-  error?: string
-  onSelect: (id: string) => void
-  onModelChange: (id: string, model: string) => void
-  onManage: () => void
-}) {
-  const active = connections.find((c) => c.id === activeId) ?? connections[0]
-  if (!active) return <div className="connpanel"><button className="action secondary" onClick={onManage}><Plus size={14} />Add connection</button></div>
-  const installed = isInstalled(active, providers)
-  const models = modelsFor(active, providers)
-  const dot = error ? 'red' : installed === false ? 'amber' : 'green'
-  const statusTitle =
-    error ||
-    (installed === false
-      ? `${PROVIDER_DEFAULTS[active.provider].label} CLI not found on PATH`
-      : `${active.name} · ${modelLabel(active, providers)}`)
-
-  const selectedModel = active.model || models.find((m) => m.isDefault)?.id || models[0]?.id || ''
-
-  return (
-    <div className="connpanel" aria-label="Agent connection">
-      <div className="connhead">
-        <span className="connstatus" title={statusTitle}>
-          <i className={'dot ' + dot} />
-          Agent
-        </span>
-        <span className="connheadactions">
-          <button className="iconbtn" title="Add or manage connections" aria-label="Manage connections" onClick={onManage}>
-            <Settings2 size={14} />
-          </button>
-        </span>
-      </div>
-      <select aria-label="Connection" value={active.id} onChange={(e) => onSelect(e.target.value)}>
-        {connections.map((c) => (
-          <option key={c.id} value={c.id}>
-            {c.name}
-          </option>
-        ))}
-      </select>
-      <select aria-label="Model" value={selectedModel} onChange={(e) => onModelChange(active.id, e.target.value)}>
-        {!models.length && (
-          <option value="">Default model</option>
-        )}
-        {models.map((m) => (
-          <option key={m.id} value={m.id}>
-            {m.name}
-          </option>
-        ))}
-      </select>
-      {error && (
-        <p className="connerr" role="alert" title={error}>
-          {error}
-        </p>
-      )}
-    </div>
-  )
-}
-
 /**
  * Provider Settings Page & Project Secrets manager (modeled on T3 Code's ProviderSettingsPanel / ProviderInstanceCard).
  * Master-detail split: left pane lists one card per provider (status, version, signed-in state, On/Off toggle);
@@ -651,7 +579,14 @@ export function ConnectionsModal({
 
   useEffect(() => {
     if (section !== 'secrets' || !projectId || !boardStore.available()) return
-    void boardStore.secretsList(projectId).then(setSecrets).catch(() => setSecrets([]))
+    let alive = true
+    void boardStore
+      .secretsList(projectId)
+      .then((list) => alive && setSecrets(list))
+      .catch(() => alive && setSecrets([]))
+    return () => {
+      alive = false
+    }
   }, [section, projectId])
 
   const triggerRefresh = async () => {
@@ -684,6 +619,11 @@ export function ConnectionsModal({
       ...(command.trim() ? { command: command.trim() } : {}),
     }
     onAdd(conn)
+    setName('')
+    setCommand('')
+    setModelDirty(false)
+    setCustomModel(false)
+    setModel(defaultModelFor(provider, providers))
     setSelectedKey(conn.id)
   }
 
@@ -996,7 +936,11 @@ export function ConnectionsModal({
                               className="prov-row-input mono"
                               value={c.command || ''}
                               placeholder={st?.command || PROVIDER_DEFAULTS[c.provider].binary}
-                              onChange={(e) => onUpdate?.(c.id, { command: e.target.value.trim() || undefined })}
+                              onChange={(e) => onUpdate?.(c.id, { command: e.target.value || undefined })}
+                              onBlur={(e) => {
+                                const trimmed = e.target.value.trim()
+                                if (trimmed !== (c.command || '')) onUpdate?.(c.id, { command: trimmed || undefined })
+                              }}
                             />
                           </div>
                           <div className="prov-row">

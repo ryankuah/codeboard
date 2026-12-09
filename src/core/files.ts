@@ -1,7 +1,7 @@
 // File-backed cards: a card is a view of a real file. board.json keeps the layout, the title and the path; the file
 // is the single source of truth. Pure helpers (no Node or DOM), shared by the renderer, the runner and unit tests.
 import type { Board, Card, CardKind } from './model.ts'
-import { cardOf, isRunning, isThreadCard, threadPropsOf } from './model.ts'
+import { isRunning, isThreadCard, threadPropsOf } from './model.ts'
 
 /** Where new files go, relative to the project folder. */
 export const FILES_DIR = '.codeboard/files'
@@ -20,7 +20,7 @@ export type CardFileSpec = {
   readOnly?: boolean
 }
 
-export type FileProps = { file?: string }
+type FileProps = { file?: string }
 
 /** Extension without the dot, lower-cased ('' when there is none). */
 export function extOf(filePath: string): string {
@@ -36,7 +36,8 @@ export function baseName(filePath: string): string {
 
 export function dirName(filePath: string): string {
   const i = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'))
-  return i >= 0 ? filePath.slice(0, i) : ''
+  if (i === 0) return '/'
+  return i > 0 ? filePath.slice(0, i) : ''
 }
 
 /** File name without its extension: the card title for an opened file. */
@@ -89,7 +90,7 @@ export function cardAbsPath(card: Card | undefined, codebasePath: string | undef
 export function slugForFile(title: string): string {
   const s = title
     .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
     .replace(/[\\/:*?"<>|#%{}^~[\]`]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -98,27 +99,12 @@ export function slugForFile(title: string): string {
   return s || 'Untitled'
 }
 
-/** First free path `<dir>/<stem>.<ext>`, then `<stem> 2.<ext>`, … against `taken` (lower-cased absolute or relative paths). */
-export function uniqueFilePath(dir: string, stem: string, ext: string, taken: Set<string>): string {
-  for (let n = 1; n < 1000; n++) {
-    const candidate = joinPath(dir, `${stem}${n === 1 ? '' : ` ${n}`}${ext ? `.${ext}` : ''}`)
-    if (!taken.has(candidate.toLowerCase())) return candidate
-  }
-  return joinPath(dir, `${stem} ${Date.now()}.${ext}`)
-}
-
-/** Stored path for a brand-new file: `.codeboard/files/<title>.<ext>`, unique among the board's cards. */
-export function newFilePath(board: Board, title: string, ext: string): string {
-  const taken = new Set(board.cards.map((c) => cardFileOf(c)?.toLowerCase()).filter(Boolean) as string[])
-  return uniqueFilePath(FILES_DIR, slugForFile(title), ext, taken)
-}
-
 /** Where a renamed card's file goes: same folder and extension, new stem. */
 export function renamedFilePath(file: string, title: string): string {
   const ext = extOf(file)
   const dir = dirName(file)
   const name = `${slugForFile(title)}${ext ? `.${ext}` : ''}`
-  return dir ? `${dir}/${name}` : name
+  return joinPath(dir, name)
 }
 
 /** The live (non-archived) card already showing this file, if any, so opening it twice focuses that card. */
@@ -171,16 +157,11 @@ export function fileLockOf(board: Board, cardId: string, exceptThreadId?: string
     if (t.archived || !isThreadCard(t) || t.id === exceptThreadId || !isRunning(t)) continue
     const msgs = threadPropsOf(t).messages
     const lastUser = [...msgs].reverse().find((m) => m.role === 'user')
-    if (!lastUser?.refs?.some((r) => r.id === cardId)) continue
+    if (!lastUser?.refs?.some((r) => r.kind !== 'drawing' && r.id === cardId)) continue
     const at = lastUser.at ?? 0
     if (!best || at < best.at) best = { threadId: t.id, title: t.title, at }
   }
   return best ? { threadId: best.threadId, title: best.title } : undefined
-}
-
-/** Thread title holding a lock on a file card, from the board (a running turn that referenced it). */
-export function lockHolderTitle(board: Board, threadId: string | undefined): string | undefined {
-  return threadId ? cardOf(board, threadId)?.title : undefined
 }
 
 // ─── Board → disk sync ───

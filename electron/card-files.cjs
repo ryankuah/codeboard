@@ -14,11 +14,11 @@ const WATCH_DEBOUNCE_MS = 80
 
 const hashOf = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
 
-function writeAtomic(abs, buf) {
+function writeAtomic(abs, buf, writeOpts) {
   fs.mkdirSync(path.dirname(abs), { recursive: true })
-  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${process.pid}.${Date.now()}.cbtmp`)
+  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.cbtmp`)
   try {
-    fs.writeFileSync(tmp, buf)
+    fs.writeFileSync(tmp, buf, writeOpts)
     fs.renameSync(tmp, abs)
   } catch (err) {
     try {
@@ -40,7 +40,17 @@ function moveFile(from, to) {
   }
 }
 
-const MIME = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', svg: 'image/svg+xml' }
+const MIME = {
+  pdf: 'application/pdf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  svg: 'image/svg+xml',
+}
 
 function findSoffice(env = process.env) {
   const candidates = [
@@ -81,7 +91,7 @@ async function ensureFilesTracked(codebasePath) {
   const idx = lines.findIndex((l) => rule.test(l.trim()))
   if (idx !== -1 && !lines.some((l) => /^!\/?\.codeboard\/files\/?$/.test(l.trim()))) {
     lines.splice(idx, 1, '/.codeboard/*', '!/.codeboard/files/')
-    fs.writeFileSync(gi, lines.join('\n'))
+    writeAtomic(gi, lines.join('\n'))
     note = 'Updated .gitignore so .codeboard/files/ (your documents) is tracked by git.'
   }
   if (await gitIgnores(codebasePath, '.codeboard/files/probe.md')) {
@@ -96,7 +106,7 @@ async function ensureFilesTracked(codebasePath) {
 /** Write `buf` to `abs` only if nothing is there yet, atomically (temp file + hard link). */
 function createExclusive(abs, buf) {
   fs.mkdirSync(path.dirname(abs), { recursive: true })
-  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${process.pid}.${Date.now()}.cbtmp`)
+  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.cbtmp`)
   fs.writeFileSync(tmp, buf)
   try {
     fs.linkSync(tmp, abs) // fails with EEXIST instead of replacing
@@ -120,8 +130,14 @@ function createCardFileService(opts = {}) {
   const known = new Map() // abs -> last content hash the app read or wrote
   const dirWatchers = new Map() // dir -> { watcher, files: Map<base, refs>, timers: Map<base, timeout> }
   const served = new Set() // absolute paths the codeboard-file:// protocol may serve
+  const activeProcs = new Set() // in-flight soffice conversions killed on closeAll
+  const pendingPreviews = new Map() // pdf path -> in-flight conversion promise
 
-  const norm = (p) => path.resolve(String(p || ''))
+  const norm = (p) => {
+    const s = String(p || '').trim()
+    if (!s) throw new Error('File path is required')
+    return path.resolve(s)
+  }
 
   function checkAndEmit(abs) {
     let buf
@@ -143,7 +159,6 @@ function createCardFileService(opts = {}) {
 
   function watch({ path: p }) {
     const abs = norm(p)
-    served.add(abs)
     const dir = path.dirname(abs)
     const base = path.basename(abs)
     let entry = dirWatchers.get(dir)
@@ -156,12 +171,18 @@ function createCardFileService(opts = {}) {
         const targets = name ? (entry.files.has(name) ? [name] : []) : [...entry.files.keys()]
         for (const t of targets) {
           clearTimeout(entry.timers.get(t))
-          entry.timers.set(t, setTimeout(() => checkAndEmit(path.join(dir, t)), WATCH_DEBOUNCE_MS))
+          const timer = setTimeout(() => {
+            entry.timers.delete(t)
+            checkAndEmit(path.join(dir, t))
+          }, WATCH_DEBOUNCE_MS)
+          timer.unref?.()
+          entry.timers.set(t, timer)
         }
       })
       entry.watcher.on('error', () => {})
       dirWatchers.set(dir, entry)
     }
+    served.add(abs)
     entry.files.set(base, (entry.files.get(base) || 0) + 1)
     if (!known.has(abs)) {
       try {
@@ -184,6 +205,7 @@ function createCardFileService(opts = {}) {
     else {
       entry.files.delete(base)
       clearTimeout(entry.timers.get(base))
+      entry.timers.delete(base)
     }
     if (!entry.files.size) {
       entry.watcher.close()
@@ -217,11 +239,27 @@ function createCardFileService(opts = {}) {
   }
 
   function writeBuf(abs, buf, { exclusive = false } = {}) {
-    if (exclusive && fs.existsSync(abs)) throw new Error(`${path.basename(abs)} already exists`)
     const hash = hashOf(buf)
+    const hadKnown = known.has(abs)
+    const prevKnown = known.get(abs)
     // Record first, so the watcher event for this rename is recognised as our own save.
     known.set(abs, hash)
-    writeAtomic(abs, buf)
+    try {
+      if (exclusive) {
+        try {
+          createExclusive(abs, buf)
+        } catch (err) {
+          if (err?.code === 'EEXIST') throw new Error(`${path.basename(abs)} already exists`)
+          throw err
+        }
+      } else {
+        writeAtomic(abs, buf)
+      }
+    } catch (err) {
+      if (hadKnown) known.set(abs, prevKnown)
+      else known.delete(abs)
+      throw err
+    }
     return { path: abs, hash }
   }
 
@@ -241,7 +279,17 @@ function createCardFileService(opts = {}) {
     const src = norm(from)
     const dst = norm(to)
     if (src === dst) return { path: dst }
-    if (fs.existsSync(dst)) throw new Error(`${path.basename(dst)} already exists there`)
+    // On a case-insensitive disk (macOS by default), "notes.md" → "Notes.md" finds the file itself at the new name.
+    const sameFile = (() => {
+      try {
+        const a = fs.statSync(src)
+        const b = fs.statSync(dst)
+        return a.ino === b.ino && a.dev === b.dev
+      } catch {
+        return false
+      }
+    })()
+    if (!sameFile && fs.existsSync(dst)) throw new Error(`${path.basename(dst)} already exists there`)
     fs.mkdirSync(path.dirname(dst), { recursive: true })
     moveFile(src, dst)
     if (known.has(src)) known.set(dst, known.get(src))
@@ -280,14 +328,22 @@ function createCardFileService(opts = {}) {
     const abs = norm(p)
     if (!abs.split(path.sep).join('/').includes('/.codeboard/files/')) throw new Error('Only files in .codeboard/files/ can be trashed')
     if (!fs.existsSync(abs)) return { ok: true }
+    const hadKnown = known.has(abs)
+    const prevKnown = known.get(abs)
     known.set(abs, null) // gone on purpose: don't report it as missing
-    const testTrash = (opts.env ?? process.env).CODEBOARD_TRASH_DIR
-    if (testTrash) {
-      fs.mkdirSync(testTrash, { recursive: true })
-      moveFile(abs, path.join(testTrash, `${Date.now()}-${path.basename(abs)}`))
-    } else {
-      if (!shell) throw new Error('Not available')
-      await shell.trashItem(abs)
+    try {
+      const testTrash = (opts.env ?? process.env).CODEBOARD_TRASH_DIR
+      if (testTrash) {
+        fs.mkdirSync(testTrash, { recursive: true })
+        moveFile(abs, path.join(testTrash, `${Date.now()}-${path.basename(abs)}`))
+      } else {
+        if (!shell) throw new Error('Not available')
+        await shell.trashItem(abs)
+      }
+    } catch (err) {
+      if (hadKnown) known.set(abs, prevKnown)
+      else known.delete(abs)
+      throw err
     }
     return { ok: true }
   }
@@ -318,7 +374,7 @@ function createCardFileService(opts = {}) {
    */
   async function createFile({ dir, stem, ext, text, base64, kind }) {
     const folder = norm(dir)
-    const cleanStem = String(stem || 'Untitled').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Untitled'
+    const cleanStem = String(stem || 'Untitled').replace(/[\\/:*?"<>|]+/g, ' ').replace(/^\.+/, '').trim() || 'Untitled'
     const cleanExt = String(ext || '').replace(/[^a-z0-9]/gi, '').toLowerCase()
     let buf
     if (typeof base64 === 'string') buf = Buffer.from(base64, 'base64')
@@ -326,6 +382,7 @@ function createCardFileService(opts = {}) {
     else buf = Buffer.from(String(text ?? ''), 'utf8')
     for (let n = 1; n < 1000; n++) {
       const abs = path.join(folder, `${cleanStem}${n === 1 ? '' : ` ${n}`}${cleanExt ? `.${cleanExt}` : ''}`)
+      if (path.dirname(abs) !== folder) throw new Error('Invalid file name')
       try {
         createExclusive(abs, buf)
       } catch (err) {
@@ -343,14 +400,24 @@ function createCardFileService(opts = {}) {
     const abs = norm(p)
     const soffice = findSoffice(opts.env)
     if (!soffice) return { ok: false, reason: 'needs-libreoffice' }
-    const h = hashOf(fs.readFileSync(abs)).slice(0, 16)
+    const h = hashOf(await fs.promises.readFile(abs)).slice(0, 16)
     const outDir = path.join(cacheDir, h)
     const pdf = path.join(outDir, `${path.basename(abs, path.extname(abs))}.pdf`)
     if (!fs.existsSync(pdf)) {
-      fs.mkdirSync(outDir, { recursive: true })
-      await new Promise((resolve, reject) => {
-        execFile(soffice, ['--headless', '--convert-to', 'pdf', '--outdir', outDir, abs], { timeout: 120_000 }, (err) => (err ? reject(err) : resolve()))
-      })
+      let job = pendingPreviews.get(pdf)
+      if (!job) {
+        fs.mkdirSync(outDir, { recursive: true })
+        job = new Promise((resolve, reject) => {
+          const child = execFile(soffice, ['--headless', '--convert-to', 'pdf', '--outdir', outDir, abs], { timeout: 120_000 }, (err) => {
+            activeProcs.delete(child)
+            if (err) reject(err)
+            else resolve()
+          })
+          activeProcs.add(child)
+        }).finally(() => pendingPreviews.delete(pdf))
+        pendingPreviews.set(pdf, job)
+      }
+      await job
       if (!fs.existsSync(pdf)) return { ok: false, reason: 'conversion-failed' }
     }
     served.add(pdf)
@@ -376,8 +443,20 @@ function createCardFileService(opts = {}) {
   }
 
   function closeAll() {
-    for (const e of dirWatchers.values()) e.watcher.close()
+    for (const e of dirWatchers.values()) {
+      for (const timer of e.timers.values()) clearTimeout(timer)
+      e.timers.clear()
+      e.watcher.close()
+    }
     dirWatchers.clear()
+    for (const child of activeProcs) {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        /* ignore */
+      }
+    }
+    activeProcs.clear()
   }
 
   return {
@@ -399,7 +478,6 @@ function createCardFileService(opts = {}) {
     fileText,
     protocolResponse,
     closeAll,
-    hasLibreOffice: () => Boolean(findSoffice(opts.env)),
   }
 }
 
@@ -416,7 +494,8 @@ function serveCardFiles(service) {
   ipcMain.handle('cardfiles', async (_event, op, args) => {
     try {
       if (!OPS.has(String(op))) throw new Error(`Unknown file op: ${op}`)
-      return { ok: true, value: await service[op](args ?? {}) }
+      const payload = args && typeof args === 'object' ? args : {}
+      return { ok: true, value: await service[op](payload) }
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) }
     }

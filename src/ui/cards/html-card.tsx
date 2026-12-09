@@ -1,6 +1,6 @@
 // Built-in HTML Element card: sandboxed live mini-app with window.codeboard API and inline code editor. Its source is
 // .codeboard/elements/<id>/index.html (the real copy; board.json keeps none of it).
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Code2, Eye, MessageSquarePlus, Save } from 'lucide-react'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
@@ -39,6 +39,7 @@ function HtmlHeaderActions({ card, showCode, onToggleCode, actions }: CardHeader
 function useElementPath(projectId: string, cardId: string): string | undefined {
   const [abs, setAbs] = useState<string | undefined>(undefined)
   useEffect(() => {
+    setAbs(undefined)
     if (!boardStore.available()) return
     let alive = true
     void boardStore
@@ -56,9 +57,25 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
   const abs = useElementPath(board.projectId, card.id)
   const doc = useFileDoc(abs, textIO)
   const [reload, setReload] = useState(0)
+  const prevShowCode = useRef(showCode)
+  const docRef = useRef(doc)
+  docRef.current = doc
   const scrollCls = `nodrag${active ? ' nowheel' : ''}`
   // The widget reruns when its file changes on disk (an agent edited it), but not on load.
   const reloadToken = reload + Math.max(0, doc.version - 1)
+
+  useEffect(() => {
+    const wasShowingCode = prevShowCode.current
+    prevShowCode.current = showCode
+    if (!wasShowingCode || showCode || !docRef.current.dirty) return
+    let alive = true
+    void docRef.current.flush().then(() => {
+      if (alive) setReload((n) => n + 1)
+    })
+    return () => {
+      alive = false
+    }
+  }, [showCode])
 
   return (
     <div className="element-stage" aria-label={card.title}>

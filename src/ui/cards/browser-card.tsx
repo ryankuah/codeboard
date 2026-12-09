@@ -34,7 +34,6 @@ type BrowserUiState = {
   canForward: boolean
   errorCount: number
   diagOpen: boolean
-  devToolsOpen: boolean
 }
 
 type BrowserControlFns = {
@@ -43,7 +42,6 @@ type BrowserControlFns = {
   reloadOrStop(): void
   navigate(raw: string): void
   toggleDiag(): void
-  toggleDevTools(): void
 }
 
 const DEFAULT_UI: BrowserUiState = {
@@ -53,7 +51,6 @@ const DEFAULT_UI: BrowserUiState = {
   canForward: false,
   errorCount: 0,
   diagOpen: false,
-  devToolsOpen: false,
 }
 
 const uiStates = new Map<string, BrowserUiState>()
@@ -191,6 +188,7 @@ function BrowserHeaderActions({ board, card, actions }: CardHeaderProps) {
   const isLocal = isLocalhostUrl(props.url)
   const agentAllowed = isLocal || Boolean(props.allowAgentControl)
   const useWebview = browserBridge.available()
+  const devToolsOpen = board.cards.some((c) => c.parentId === card.id && c.kind === 'devtools' && !c.archived && card.activeChildId === c.id)
 
   return (
     <>
@@ -241,8 +239,8 @@ function BrowserHeaderActions({ board, card, actions }: CardHeaderProps) {
       </button>
       <button
         type="button"
-        className={`iconbtn${board.cards.some((c) => c.parentId === card.id && c.kind === 'devtools' && !c.archived && card.activeChildId === c.id) ? ' on' : ''}`}
-        aria-pressed={board.cards.some((c) => c.parentId === card.id && c.kind === 'devtools' && !c.archived && card.activeChildId === c.id)}
+        className={`iconbtn${devToolsOpen ? ' on' : ''}`}
+        aria-pressed={devToolsOpen}
         aria-label="Inspect & Console"
         title="Open DevTools in attached side panel"
         disabled={!useWebview}
@@ -263,10 +261,18 @@ function BrowserCardBody({ board, card, active, isCanvasDragging, actions }: Car
   const initialUrlRef = useRef(props.url)
   const lastNavUrlRef = useRef(props.url)
   const registeredRef = useRef(false)
+  const mountedRef = useRef(true)
   const actionsRef = useRef(actions)
   actionsRef.current = actions
   const artifactRef = useRef(artifact)
   artifactRef.current = artifact
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const [loadError, setLoadError] = useState('')
   const [diag, setDiag] = useState<BrowserDiagnostics>({ consoleErrors: [], networkErrors: [] })
@@ -282,6 +288,7 @@ function BrowserCardBody({ board, card, active, isCanvasDragging, actions }: Car
     void browserBridge
       .getDiagnostics(artifact.id)
       .then((d) => {
+        if (!mountedRef.current) return
         setDiag(d)
         setBrowserUi(artifact.id, { errorCount: d.consoleErrors.length + d.networkErrors.length })
       })
@@ -297,35 +304,49 @@ function BrowserCardBody({ board, card, active, isCanvasDragging, actions }: Car
       actionsRef.current.updateCardProps(artifact.id, { url: next })
       const wv = webviewRef.current
       if (useWebview && wv) {
-        void wv.loadURL(next).catch(() => {})
+        try {
+          void wv.loadURL(next).catch(() => {})
+        } catch {
+          wv.src = next
+        }
       }
     },
     [artifact.id, useWebview],
   )
 
   useEffect(() => {
-    setBrowserUi(artifact.id, { url: props.url, diagOpen })
-  }, [artifact.id, props.url, diagOpen])
+    setBrowserUi(artifact.id, { diagOpen })
+  }, [artifact.id, diagOpen])
 
   useEffect(() => {
+    setBrowserUi(artifact.id, { url: lastNavUrlRef.current })
     controllers.set(artifact.id, {
-      goBack: () => webviewRef.current?.goBack(),
-      goForward: () => webviewRef.current?.goForward(),
+      goBack: () => {
+        try {
+          webviewRef.current?.goBack()
+        } catch {
+          /* webview not ready yet */
+        }
+      },
+      goForward: () => {
+        try {
+          webviewRef.current?.goForward()
+        } catch {
+          /* webview not ready yet */
+        }
+      },
       reloadOrStop: () => {
         if (!useWebview) return
         const cur = uiStates.get(artifact.id)
-        if (cur?.loading) webviewRef.current?.stop()
-        else webviewRef.current?.reload()
+        try {
+          if (cur?.loading) webviewRef.current?.stop()
+          else webviewRef.current?.reload()
+        } catch {
+          /* webview not ready yet */
+        }
       },
       navigate: navigateTo,
       toggleDiag: () => setDiagOpen((o) => !o),
-      toggleDevTools: () => {
-        if (!useWebview) return
-        void browserBridge
-          .toggleDevTools(artifact.id)
-          .then((res) => setBrowserUi(artifact.id, { devToolsOpen: Boolean(res?.open) }))
-          .catch(() => {})
-      },
     })
     return () => {
       controllers.delete(artifact.id)
@@ -338,8 +359,6 @@ function BrowserCardBody({ board, card, active, isCanvasDragging, actions }: Car
     return browserBridge.onEvent((ev) => {
       if (ev.type === 'activity' && ev.artifactId === artifact.id) {
         setAgentActivity({ active: ev.active, label: ev.label })
-      } else if (ev.type === 'devtools' && ev.artifactId === artifact.id) {
-        setBrowserUi(artifact.id, { devToolsOpen: ev.open })
       }
     })
   }, [artifact.id, useWebview])
@@ -432,7 +451,10 @@ function BrowserCardBody({ board, card, active, isCanvasDragging, actions }: Car
       }
     }
 
-    const onConsoleMessage = () => refreshDiagnostics()
+    const onConsoleMessage = (e: Event) => {
+      const level = (e as Event & { level?: number | string }).level
+      if (level === 2 || level === 3 || level === 'warning' || level === 'error' || level === undefined) refreshDiagnostics()
+    }
 
     wv.addEventListener('dom-ready', onDomReady)
     wv.addEventListener('did-start-loading', onStartLoading)

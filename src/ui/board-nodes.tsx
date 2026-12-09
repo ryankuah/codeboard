@@ -1,8 +1,8 @@
 // React Flow drawing node & resizer for freehand/shape/text annotations on the board.
 // Cards themselves render in CardStage so they never unmount/remount across canvas, sidebar, and viewport pickup.
-import React, { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { NodeResizeControl, ResizeControlVariant } from '@xyflow/react'
-import type { ControlLinePosition, ControlPosition, Node, NodeProps, OnResizeEnd, OnResizeStart } from '@xyflow/react'
+import type { ControlLinePosition, ControlPosition, Node, NodeProps, OnResizeEnd } from '@xyflow/react'
 import type { DrawingShape } from '../core/model'
 import { focusSoon } from './chat'
 import { arrowHead, drawingPad, smoothPath, TEXT_LINE, textBox } from './drawing-export'
@@ -28,23 +28,21 @@ export type CodeboardNode = CodeboardDrawingNode
 const RESIZE_SIDES: ControlLinePosition[] = ['top', 'right', 'bottom', 'left']
 const RESIZE_CORNERS: ControlPosition[] = ['top-left', 'top-right', 'bottom-left', 'bottom-right']
 
-export function BoardResizer({
+function BoardResizer({
   visible,
   minWidth,
   minHeight,
   keepAspectRatio = false,
-  onResizeStart,
   onResizeEnd,
 }: {
   visible: boolean
   minWidth: number
   minHeight: number
   keepAspectRatio?: boolean
-  onResizeStart?: OnResizeStart
   onResizeEnd: OnResizeEnd
 }) {
   if (!visible) return null
-  const common = { minWidth, minHeight, keepAspectRatio, color: '#f2ab74', onResizeStart, onResizeEnd }
+  const common = { minWidth, minHeight, keepAspectRatio, color: '#f2ab74', onResizeEnd }
   const handles: ControlPosition[] = keepAspectRatio ? RESIZE_CORNERS : [...RESIZE_CORNERS, ...RESIZE_SIDES]
   return (
     <>
@@ -123,7 +121,6 @@ export const DrawingNode = memo(function DrawingNode({ id, data, selected }: Nod
   const stroke = { stroke: drawing.color, strokeWidth: drawing.strokeWidth, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, fill: 'none' }
   const isText = drawing.kind === 'text'
   const head = drawing.kind === 'arrow' && drawing.points?.length === 2 ? arrowHead(drawing.points[0], drawing.points[1], drawing.strokeWidth) : ''
-  const cls = 'draw-stroke'
 
   const finishResize: OnResizeEnd = (_e, p) => {
     if (isText) {
@@ -152,9 +149,9 @@ export const DrawingNode = memo(function DrawingNode({ id, data, selected }: Nod
         <DrawingText drawing={drawing} editing={editing} scale={liveScale} onCommit={(t) => onCommitText(drawing.id, t)} />
       ) : (
         <svg className="draw-svg" viewBox={`${box.x} ${box.y} ${box.w} ${box.h}`} preserveAspectRatio="none" overflow="visible">
-          {drawing.kind === 'freehand' && drawing.points && <path d={smoothPath(drawing.points)} className={cls} {...stroke} />}
+          {drawing.kind === 'freehand' && drawing.points && <path d={smoothPath(drawing.points)} className="draw-stroke" {...stroke} />}
           {drawing.kind === 'rect' && (
-            <rect x={drawing.x} y={drawing.y} width={Math.abs(drawing.w ?? 0)} height={Math.abs(drawing.h ?? 0)} rx={8} className={cls} {...stroke} />
+            <rect x={drawing.x} y={drawing.y} width={Math.abs(drawing.w ?? 0)} height={Math.abs(drawing.h ?? 0)} rx={8} className="draw-stroke" {...stroke} />
           )}
           {drawing.kind === 'ellipse' && (
             <ellipse
@@ -162,12 +159,12 @@ export const DrawingNode = memo(function DrawingNode({ id, data, selected }: Nod
               cy={drawing.y + (drawing.h ?? 0) / 2}
               rx={Math.abs(drawing.w ?? 0) / 2}
               ry={Math.abs(drawing.h ?? 0) / 2}
-              className={cls}
+              className="draw-stroke"
               {...stroke}
             />
           )}
           {drawing.kind === 'arrow' && drawing.points?.length === 2 && (
-            <g className={cls} {...stroke}>
+            <g className="draw-stroke" {...stroke}>
               <line x1={drawing.points[0].x} y1={drawing.points[0].y} x2={drawing.points[1].x} y2={drawing.points[1].y} />
               {head && <path d={head} />}
             </g>

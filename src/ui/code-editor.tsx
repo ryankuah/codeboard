@@ -72,19 +72,23 @@ export function CodeEditor({
   ext: string
   editable: boolean
   label: string
-  onChange(value: string): void
+  /** Called on every edit with a function that reads the text, so a long file isn't copied out on every keystroke. */
+  onChange(read: () => string): void
 }) {
   const host = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
-  const editableConf = useRef(new Compartment())
+  // Settings that change while the editor is open. They're reconfigured in place: making a new editor would start
+  // again from `value`, the text as last loaded or saved, and drop what was typed since.
+  const conf = useRef({ editable: new Compartment(), language: new Compartment(), label: new Compartment() })
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
   const applying = useRef(false)
   const shownVersion = useRef(version)
-  const latest = useRef({ value, editable })
-  latest.current = { value, editable }
+  const latest = useRef({ value, editable, ext, label })
+  latest.current = { value, editable, ext, label }
 
   useEffect(() => {
+    const { editable: editableConf, language: languageConf, label: labelConf } = conf.current
     const view = new EditorView({
       parent: host.current!,
       state: EditorState.create({
@@ -101,12 +105,14 @@ export function CodeEditor({
           syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
           oneDark,
           theme,
-          languageFor(ext),
+          languageConf.of(languageFor(latest.current.ext)),
           keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-          EditorView.contentAttributes.of({ 'aria-label': label }),
-          editableConf.current.of([EditorView.editable.of(latest.current.editable), EditorState.readOnly.of(!latest.current.editable)]),
+          labelConf.of(EditorView.contentAttributes.of({ 'aria-label': latest.current.label })),
+          editableConf.of([EditorView.editable.of(latest.current.editable), EditorState.readOnly.of(!latest.current.editable)]),
           EditorView.updateListener.of((u) => {
-            if (u.docChanged && !applying.current) onChangeRef.current(u.state.doc.toString())
+            if (!u.docChanged || applying.current) return
+            const { doc } = u.state
+            onChangeRef.current(() => doc.toString())
           }),
         ],
       }),
@@ -116,13 +122,21 @@ export function CodeEditor({
       view.destroy()
       viewRef.current = null
     }
-  }, [ext, label])
+  }, [])
 
   useEffect(() => {
     viewRef.current?.dispatch({
-      effects: editableConf.current.reconfigure([EditorView.editable.of(editable), EditorState.readOnly.of(!editable)]),
+      effects: conf.current.editable.reconfigure([EditorView.editable.of(editable), EditorState.readOnly.of(!editable)]),
     })
   }, [editable])
+
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: conf.current.language.reconfigure(languageFor(ext)) })
+  }, [ext])
+
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: conf.current.label.reconfigure(EditorView.contentAttributes.of({ 'aria-label': label })) })
+  }, [label])
 
   // The file was reloaded from disk: replace the text (the file hook only reloads when there are no unsaved edits).
   useEffect(() => {
