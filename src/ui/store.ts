@@ -7,6 +7,8 @@ import { boardStore } from './bridge'
 export type Snapshot = {
   loading: boolean
   error: string
+  /** A one-off note for the user (e.g. "Updated .gitignore so …"), dismissable. */
+  notice: string
   projects: Project[]
   boards: Record<string, Board>
   activeId: string
@@ -22,7 +24,9 @@ function slug(name: string, taken: Set<string>): string {
 }
 
 export class AppStore {
-  private state: Snapshot = { loading: true, error: '', projects: [], boards: {}, activeId: '' }
+  private state: Snapshot = { loading: true, error: '', notice: '', projects: [], boards: {}, activeId: '' }
+  /** Called after a board changes (and after one loads), so file-backed cards' pending bodies reach their files. */
+  afterCommit?: (projectId: string) => void
   private listeners = new Set<() => void>()
   private timers = new Map<string, number>()
   private chains = new Map<string, Promise<unknown>>()
@@ -54,6 +58,11 @@ export class AppStore {
     if (next === cur) return
     this.set({ boards: { ...this.state.boards, [projectId]: next } })
     this.scheduleSave(projectId)
+    this.afterCommit?.(projectId)
+  }
+
+  setNotice(notice: string): void {
+    this.set({ notice })
   }
 
   private scheduleSave(id: string) {
@@ -110,15 +119,13 @@ export class AppStore {
     try {
       const raw = await boardStore.read(project.id, project.codebasePath)
       const board = normalizeBoard(raw, project.id)
-      // Ensure any inline HTML elements in board.json have their index.html on disk.
+      // HTML elements: .codeboard/elements/<id>/index.html is the real copy. Older boards mirrored it in board.json:
+      // write that copy out if the file is missing, then drop it from the board (the file wins when both exist).
       for (const a of board.cards) {
         if (a.kind === 'html' && a.body) {
           const existing = await boardStore.readElementHtml(project.id, a.id).catch(() => null)
-          if (existing === null) {
-            await boardStore.writeElementHtml(project.id, a.id, a.body).catch(() => {})
-          } else if (existing !== a.body) {
-            a.body = existing
-          }
+          const written = existing !== null || (await boardStore.writeElementHtml(project.id, a.id, a.body).then(() => true, () => false))
+          if (written) a.body = ''
         }
       }
       return board
@@ -138,6 +145,7 @@ export class AppStore {
         }),
       )
       this.set({ boards: loadedBoards })
+      for (const id of Object.keys(loadedBoards)) this.afterCommit?.(id)
       let wanted = ''
       try {
         wanted = localStorage.getItem(ACTIVE_KEY) || ''
@@ -159,6 +167,7 @@ export class AppStore {
     if (proj && !this.state.boards[projectId]) {
       const board = await this.loadBoardFor(proj)
       this.set({ boards: { ...this.state.boards, [projectId]: board } })
+      this.afterCommit?.(projectId)
     }
     this.set({ activeId: projectId })
     try {
@@ -200,6 +209,7 @@ export class AppStore {
     await this.saveProjects([...this.state.projects, project])
     const board = await this.loadBoardFor(project)
     this.set({ boards: { ...this.state.boards, [id]: board } })
+    this.afterCommit?.(id)
     if (boardStore.available()) {
       await boardStore.save(board, project.codebasePath).catch(() => {})
     }
@@ -217,6 +227,7 @@ export class AppStore {
     if (proj && codebasePath) {
       const board = await this.loadBoardFor(proj)
       this.set({ boards: { ...this.state.boards, [id]: board } })
+      this.afterCommit?.(id)
     }
   }
 

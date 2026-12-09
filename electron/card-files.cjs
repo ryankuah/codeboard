@@ -1,0 +1,426 @@
+// Files behind file-backed cards: atomic reads/writes, watching, dialogs, the read-only codeboard-file:// protocol
+// (PDF and slide previews), per-format helpers (sheets via ExcelJS, pptx → PDF via LibreOffice) and file_read text.
+//
+// Self-writes: every write records the content hash before the rename lands, and the watcher only reports a change
+// when the disk hash differs from the last hash the app saw or wrote, so a card never "reloads" its own save.
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { execFile } = require('node:child_process')
+
+const FILE_SCHEME = 'codeboard-file'
+const WATCH_DEBOUNCE_MS = 80
+
+const hashOf = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
+
+function writeAtomic(abs, buf) {
+  fs.mkdirSync(path.dirname(abs), { recursive: true })
+  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${process.pid}.${Date.now()}.cbtmp`)
+  try {
+    fs.writeFileSync(tmp, buf)
+    fs.renameSync(tmp, abs)
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {
+      /* ignore */
+    }
+    throw err
+  }
+}
+
+function moveFile(from, to) {
+  try {
+    fs.renameSync(from, to)
+  } catch (err) {
+    if (err?.code !== 'EXDEV') throw err
+    fs.copyFileSync(from, to)
+    fs.rmSync(from)
+  }
+}
+
+const MIME = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', svg: 'image/svg+xml' }
+
+function findSoffice(env = process.env) {
+  const candidates = [
+    env.CODEBOARD_SOFFICE,
+    '/Applications/LibreOffice.app/Contents/MacOS/soffice',
+    '/opt/homebrew/bin/soffice',
+    '/usr/local/bin/soffice',
+    '/usr/bin/soffice',
+    '/usr/bin/libreoffice',
+    'C:\\Program Files\\LibreOffice\\program\\soffice.exe',
+  ].filter(Boolean)
+  return candidates.find((p) => fs.existsSync(p)) || ''
+}
+
+/** Does git ignore `rel` (a path inside the repo)? false when git isn't available. */
+function gitIgnores(codebasePath, rel) {
+  return new Promise((resolve) => {
+    execFile('git', ['check-ignore', '-q', '--no-index', rel], { cwd: codebasePath, timeout: 10_000 }, (err) => {
+      resolve(!err) // exit 0: ignored; exit 1 (or no git): not ignored
+    })
+  })
+}
+
+/**
+ * Make sure `.codeboard/files/` is tracked by git. If the project's .gitignore ignores the whole `.codeboard` folder
+ * with a plain rule, rewrite that rule so everything else there stays ignored but files/ doesn't. If git still
+ * ignores it (a rule elsewhere), say so, so the user knows documents saved there won't be committed.
+ */
+async function ensureFilesTracked(codebasePath) {
+  const filesDir = path.join(codebasePath, '.codeboard', 'files')
+  fs.mkdirSync(filesDir, { recursive: true })
+  if (!fs.existsSync(path.join(codebasePath, '.git'))) return { ok: true, note: '' }
+  let note = ''
+  const gi = path.join(codebasePath, '.gitignore')
+  const text = fs.existsSync(gi) ? fs.readFileSync(gi, 'utf8') : ''
+  const lines = text.split(/\r?\n/)
+  const rule = /^\/?\.codeboard\/?\*?$/
+  const idx = lines.findIndex((l) => rule.test(l.trim()))
+  if (idx !== -1 && !lines.some((l) => /^!\/?\.codeboard\/files\/?$/.test(l.trim()))) {
+    lines.splice(idx, 1, '/.codeboard/*', '!/.codeboard/files/')
+    fs.writeFileSync(gi, lines.join('\n'))
+    note = 'Updated .gitignore so .codeboard/files/ (your documents) is tracked by git.'
+  }
+  if (await gitIgnores(codebasePath, '.codeboard/files/probe.md')) {
+    return {
+      ok: false,
+      note: "Git ignores .codeboard/files/, so documents saved there won't be committed. Remove the ignore rule, or use “Save to project folder…” on a document.",
+    }
+  }
+  return { ok: true, note }
+}
+
+/** Write `buf` to `abs` only if nothing is there yet, atomically (temp file + hard link). */
+function createExclusive(abs, buf) {
+  fs.mkdirSync(path.dirname(abs), { recursive: true })
+  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${process.pid}.${Date.now()}.cbtmp`)
+  fs.writeFileSync(tmp, buf)
+  try {
+    fs.linkSync(tmp, abs) // fails with EEXIST instead of replacing
+  } catch (err) {
+    if (err?.code === 'EEXIST') throw err
+    // Filesystems without hard links: fall back to an exclusive open.
+    fs.writeFileSync(abs, buf, { flag: 'wx' })
+  } finally {
+    fs.rmSync(tmp, { force: true })
+  }
+}
+
+/**
+ * @param {{ emit?: (ev: any) => void, dialog?: any, env?: NodeJS.ProcessEnv, cacheDir?: string }} opts
+ */
+function createCardFileService(opts = {}) {
+  const emit = opts.emit ?? (() => {})
+  const dialog = opts.dialog
+  const shell = opts.shell
+  const cacheDir = opts.cacheDir ?? path.join(os.tmpdir(), 'codeboard-previews')
+  const known = new Map() // abs -> last content hash the app read or wrote
+  const dirWatchers = new Map() // dir -> { watcher, files: Map<base, refs>, timers: Map<base, timeout> }
+  const served = new Set() // absolute paths the codeboard-file:// protocol may serve
+
+  const norm = (p) => path.resolve(String(p || ''))
+
+  function checkAndEmit(abs) {
+    let buf
+    try {
+      buf = fs.readFileSync(abs)
+    } catch {
+      if (known.get(abs) !== null) {
+        known.set(abs, null)
+        emit({ type: 'missing', path: abs })
+      }
+      return
+    }
+    const h = hashOf(buf)
+    if (known.get(abs) === h) return
+    const wasMissing = known.get(abs) === null
+    known.set(abs, h)
+    emit({ type: wasMissing ? 'restored' : 'changed', path: abs, hash: h })
+  }
+
+  function watch({ path: p }) {
+    const abs = norm(p)
+    served.add(abs)
+    const dir = path.dirname(abs)
+    const base = path.basename(abs)
+    let entry = dirWatchers.get(dir)
+    if (!entry) {
+      if (!fs.existsSync(dir)) return { ok: false, missing: true }
+      entry = { watcher: null, files: new Map(), timers: new Map() }
+      // Watch the folder, not the file: atomic saves (by us or by editors and agents) replace the file's inode.
+      entry.watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
+        const name = filename ? String(filename) : ''
+        const targets = name ? (entry.files.has(name) ? [name] : []) : [...entry.files.keys()]
+        for (const t of targets) {
+          clearTimeout(entry.timers.get(t))
+          entry.timers.set(t, setTimeout(() => checkAndEmit(path.join(dir, t)), WATCH_DEBOUNCE_MS))
+        }
+      })
+      entry.watcher.on('error', () => {})
+      dirWatchers.set(dir, entry)
+    }
+    entry.files.set(base, (entry.files.get(base) || 0) + 1)
+    if (!known.has(abs)) {
+      try {
+        known.set(abs, hashOf(fs.readFileSync(abs)))
+      } catch {
+        known.set(abs, null)
+      }
+    }
+    return { ok: true }
+  }
+
+  function unwatch({ path: p }) {
+    const abs = norm(p)
+    const dir = path.dirname(abs)
+    const base = path.basename(abs)
+    const entry = dirWatchers.get(dir)
+    if (!entry) return { ok: true }
+    const n = (entry.files.get(base) || 0) - 1
+    if (n > 0) entry.files.set(base, n)
+    else {
+      entry.files.delete(base)
+      clearTimeout(entry.timers.get(base))
+    }
+    if (!entry.files.size) {
+      entry.watcher.close()
+      dirWatchers.delete(dir)
+    }
+    return { ok: true }
+  }
+
+  function stat({ path: p }) {
+    const abs = norm(p)
+    try {
+      const s = fs.statSync(abs)
+      return { exists: true, isFile: s.isFile(), size: s.size, mtimeMs: s.mtimeMs, path: abs }
+    } catch {
+      return { exists: false, path: abs }
+    }
+  }
+
+  function read({ path: p, binary = false }) {
+    const abs = norm(p)
+    let buf
+    try {
+      buf = fs.readFileSync(abs)
+    } catch (err) {
+      if (err?.code === 'ENOENT') return { exists: false, path: abs }
+      throw err
+    }
+    const hash = hashOf(buf)
+    known.set(abs, hash)
+    return binary ? { exists: true, path: abs, hash, base64: buf.toString('base64') } : { exists: true, path: abs, hash, text: buf.toString('utf8') }
+  }
+
+  function writeBuf(abs, buf, { exclusive = false } = {}) {
+    if (exclusive && fs.existsSync(abs)) throw new Error(`${path.basename(abs)} already exists`)
+    const hash = hashOf(buf)
+    // Record first, so the watcher event for this rename is recognised as our own save.
+    known.set(abs, hash)
+    writeAtomic(abs, buf)
+    return { path: abs, hash }
+  }
+
+  /**
+   * Write a file atomically. A card saving its own edits doesn't need to hear about it; any other writer (board sync,
+   * an agent's card_update) passes `notify` so the cards showing the file reload, or ask Reload / Keep mine.
+   */
+  function write({ path: p, text, base64, exclusive, notify }) {
+    const abs = norm(p)
+    const buf = typeof base64 === 'string' ? Buffer.from(base64, 'base64') : Buffer.from(String(text ?? ''), 'utf8')
+    const res = writeBuf(abs, buf, { exclusive })
+    if (notify) emit({ type: 'changed', path: abs, hash: res.hash })
+    return res
+  }
+
+  function rename({ from, to }) {
+    const src = norm(from)
+    const dst = norm(to)
+    if (src === dst) return { path: dst }
+    if (fs.existsSync(dst)) throw new Error(`${path.basename(dst)} already exists there`)
+    fs.mkdirSync(path.dirname(dst), { recursive: true })
+    moveFile(src, dst)
+    if (known.has(src)) known.set(dst, known.get(src))
+    // The old name is gone on purpose: don't report it as missing.
+    known.set(src, null)
+    return { path: dst }
+  }
+
+  async function openDialog({ title = 'Open file', extensions, defaultPath, multi = true } = {}) {
+    if (!dialog) throw new Error('No dialog available')
+    const res = await dialog.showOpenDialog({
+      title,
+      ...(defaultPath ? { defaultPath } : {}),
+      properties: ['openFile', ...(multi ? ['multiSelections'] : [])],
+      ...(Array.isArray(extensions) && extensions.length ? { filters: [{ name: 'Files Codeboard can open', extensions }, { name: 'All files', extensions: ['*'] }] } : {}),
+    })
+    return res.canceled ? [] : res.filePaths
+  }
+
+  async function saveDialog({ title = 'Save to project folder', defaultPath } = {}) {
+    if (!dialog) throw new Error('No dialog available')
+    const res = await dialog.showSaveDialog({ title, ...(defaultPath ? { defaultPath } : {}) })
+    return res.canceled || !res.filePath ? null : res.filePath
+  }
+
+  function ensureFilesDir({ codebasePath }) {
+    if (!codebasePath) throw new Error('Project has no folder')
+    return ensureFilesTracked(norm(codebasePath))
+  }
+
+  /**
+   * Move a file Codeboard created (inside a project's .codeboard/files/) to the Trash when its card is deleted.
+   * Files anywhere else belong to the user and are never removed. CODEBOARD_TRASH_DIR redirects this in tests.
+   */
+  async function trash({ path: p }) {
+    const abs = norm(p)
+    if (!abs.split(path.sep).join('/').includes('/.codeboard/files/')) throw new Error('Only files in .codeboard/files/ can be trashed')
+    if (!fs.existsSync(abs)) return { ok: true }
+    known.set(abs, null) // gone on purpose: don't report it as missing
+    const testTrash = (opts.env ?? process.env).CODEBOARD_TRASH_DIR
+    if (testTrash) {
+      fs.mkdirSync(testTrash, { recursive: true })
+      moveFile(abs, path.join(testTrash, `${Date.now()}-${path.basename(abs)}`))
+    } else {
+      if (!shell) throw new Error('Not available')
+      await shell.trashItem(abs)
+    }
+    return { ok: true }
+  }
+
+  function reveal({ path: p }) {
+    if (!shell) throw new Error('Not available')
+    shell.showItemInFolder(norm(p))
+    return { ok: true }
+  }
+
+  async function sheetRead({ path: p }) {
+    const abs = norm(p)
+    const { readSheet } = require('./sheet-io.cjs')
+    const data = await readSheet(abs)
+    known.set(abs, hashOf(fs.readFileSync(abs)))
+    return { ...data, hash: known.get(abs) }
+  }
+
+  async function sheetWrite({ path: p, data }) {
+    const abs = norm(p)
+    const { sheetBytes } = require('./sheet-io.cjs')
+    return writeBuf(abs, await sheetBytes(abs, data))
+  }
+
+  /**
+   * Create a new file `<dir>/<stem>.<ext>`, or `<stem> 2.<ext>`, … if that name is taken (never overwrites).
+   * Content: `text`, `base64`, or for kind "sheet" an empty .xlsx workbook.
+   */
+  async function createFile({ dir, stem, ext, text, base64, kind }) {
+    const folder = norm(dir)
+    const cleanStem = String(stem || 'Untitled').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Untitled'
+    const cleanExt = String(ext || '').replace(/[^a-z0-9]/gi, '').toLowerCase()
+    let buf
+    if (typeof base64 === 'string') buf = Buffer.from(base64, 'base64')
+    else if (kind === 'sheet' && cleanExt === 'xlsx') buf = await require('./sheet-io.cjs').emptyWorkbookBytes()
+    else buf = Buffer.from(String(text ?? ''), 'utf8')
+    for (let n = 1; n < 1000; n++) {
+      const abs = path.join(folder, `${cleanStem}${n === 1 ? '' : ` ${n}`}${cleanExt ? `.${cleanExt}` : ''}`)
+      try {
+        createExclusive(abs, buf)
+      } catch (err) {
+        if (err?.code === 'EEXIST') continue
+        throw err
+      }
+      known.set(abs, hashOf(buf))
+      return { path: abs, hash: known.get(abs) }
+    }
+    throw new Error('Too many files with that name')
+  }
+
+  /** PDF preview of a .pptx, converted by LibreOffice and cached by content hash. */
+  async function slidesPreview({ path: p }) {
+    const abs = norm(p)
+    const soffice = findSoffice(opts.env)
+    if (!soffice) return { ok: false, reason: 'needs-libreoffice' }
+    const h = hashOf(fs.readFileSync(abs)).slice(0, 16)
+    const outDir = path.join(cacheDir, h)
+    const pdf = path.join(outDir, `${path.basename(abs, path.extname(abs))}.pdf`)
+    if (!fs.existsSync(pdf)) {
+      fs.mkdirSync(outDir, { recursive: true })
+      await new Promise((resolve, reject) => {
+        execFile(soffice, ['--headless', '--convert-to', 'pdf', '--outdir', outDir, abs], { timeout: 120_000 }, (err) => (err ? reject(err) : resolve()))
+      })
+      if (!fs.existsSync(pdf)) return { ok: false, reason: 'conversion-failed' }
+    }
+    served.add(pdf)
+    return { ok: true, pdfPath: pdf }
+  }
+
+  async function fileText({ path: p, offset, limit }) {
+    return require('./file-text.cjs').readFileText(norm(p), { offset, limit })
+  }
+
+  /** codeboard-file://local/<encoded absolute path> → the file, for opened cards only. */
+  function protocolResponse(url) {
+    try {
+      const u = new URL(url)
+      const abs = norm(decodeURIComponent(u.pathname.replace(/^\/+/, '/')))
+      if (u.hostname !== 'local' || !served.has(abs)) return new Response('Not found', { status: 404 })
+      const buf = fs.readFileSync(abs)
+      const type = MIME[path.extname(abs).slice(1).toLowerCase()] || 'application/octet-stream'
+      return new Response(buf, { headers: { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } })
+    } catch {
+      return new Response('Not found', { status: 404 })
+    }
+  }
+
+  function closeAll() {
+    for (const e of dirWatchers.values()) e.watcher.close()
+    dirWatchers.clear()
+  }
+
+  return {
+    stat,
+    read,
+    write,
+    rename,
+    watch,
+    unwatch,
+    openDialog,
+    saveDialog,
+    ensureFilesDir,
+    reveal,
+    trash,
+    sheetRead,
+    sheetWrite,
+    createFile,
+    slidesPreview,
+    fileText,
+    protocolResponse,
+    closeAll,
+    hasLibreOffice: () => Boolean(findSoffice(opts.env)),
+  }
+}
+
+/** Call before the app is ready. */
+function registerFileScheme() {
+  const { protocol } = require('electron')
+  protocol.registerSchemesAsPrivileged([{ scheme: FILE_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }])
+}
+
+function serveCardFiles(service) {
+  const { ipcMain, protocol } = require('electron')
+  protocol.handle(FILE_SCHEME, (request) => service.protocolResponse(request.url))
+  const OPS = new Set(['stat', 'read', 'write', 'rename', 'watch', 'unwatch', 'openDialog', 'saveDialog', 'ensureFilesDir', 'reveal', 'trash', 'sheetRead', 'sheetWrite', 'createFile', 'slidesPreview', 'fileText'])
+  ipcMain.handle('cardfiles', async (_event, op, args) => {
+    try {
+      if (!OPS.has(String(op))) throw new Error(`Unknown file op: ${op}`)
+      return { ok: true, value: await service[op](args ?? {}) }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+}
+
+module.exports = { createCardFileService, registerFileScheme, serveCardFiles, ensureFilesTracked, writeAtomic, FILE_SCHEME }

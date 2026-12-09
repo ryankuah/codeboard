@@ -14,7 +14,7 @@ type RawBridge = {
   onMcpRequest?: (cb: (payload: unknown) => void) => () => void
 }
 
-type BridgeName = 'board' | 'agent' | 'files' | 'browser' | 'terminal' | 'devices'
+type BridgeName = 'board' | 'agent' | 'files' | 'browser' | 'terminal' | 'devices' | 'cardfiles'
 const raw = (name: BridgeName) =>
   (globalThis as Record<string, unknown>)[name] as RawBridge | undefined
 
@@ -195,6 +195,58 @@ export const terminalBridge = {
     if (!b?.onEvent) return () => {}
     return b.onEvent((payload) => {
       if (payload && typeof payload === 'object' && 'type' in payload) cb(payload as TerminalEvent)
+    })
+  },
+}
+
+// ─── Files behind file-backed cards (main process: atomic writes, watching, dialogs, previews) ───
+
+export type FileReadResult = { exists: false; path: string } | { exists: true; path: string; hash: string; text?: string; base64?: string }
+export type FileEvent = { type: 'changed' | 'restored'; path: string; hash: string } | { type: 'missing'; path: string }
+export type SheetData = {
+  sheets: Array<{
+    name: string
+    rows: Array<Array<{ v?: string | number | boolean; f?: string; b?: true; i?: true } | null>>
+    colWidths?: number[]
+    merges?: string[]
+  }>
+}
+
+/** URL for an opened file through the read-only codeboard-file:// protocol (PDF and slide previews). */
+export function cardFileUrl(absPath: string): string {
+  return `codeboard-file://local${absPath.split('/').map(encodeURIComponent).join('/')}`
+}
+
+export const cardFiles = {
+  available: () => Boolean(raw('cardfiles')),
+  stat: (path: string) => call<{ exists: boolean; isFile?: boolean; size?: number; mtimeMs?: number; path: string }>('cardfiles', 'stat', { path }),
+  read: (path: string, binary = false) => call<FileReadResult>('cardfiles', 'read', { path, binary }),
+  /** `notify`: tell the cards showing this file (for writes that don't come from the card itself). */
+  writeText: (path: string, text: string, opts: { exclusive?: boolean; notify?: boolean } = {}) =>
+    call<{ path: string; hash: string }>('cardfiles', 'write', { path, text, ...opts }),
+  writeBase64: (path: string, base64: string) => call<{ path: string; hash: string }>('cardfiles', 'write', { path, base64 }),
+  rename: (from: string, to: string) => call<{ path: string }>('cardfiles', 'rename', { from, to }),
+  watch: (path: string) => call<{ ok: boolean }>('cardfiles', 'watch', { path }),
+  unwatch: (path: string) => call<{ ok: boolean }>('cardfiles', 'unwatch', { path }),
+  openDialog: (opts: { title?: string; extensions?: string[]; defaultPath?: string; multi?: boolean } = {}) => call<string[]>('cardfiles', 'openDialog', opts),
+  saveDialog: (opts: { title?: string; defaultPath?: string } = {}) => call<string | null>('cardfiles', 'saveDialog', opts),
+  ensureFilesDir: (codebasePath: string) => call<{ ok: boolean; note: string }>('cardfiles', 'ensureFilesDir', { codebasePath }),
+  /** New file `<dir>/<stem>.<ext>` (or `<stem> 2.<ext>`, … when taken); never overwrites. */
+  createFile: (opts: { dir: string; stem: string; ext: string; text?: string; base64?: string; kind?: string }) =>
+    call<{ path: string; hash: string }>('cardfiles', 'createFile', opts),
+  reveal: (path: string) => call<{ ok: boolean }>('cardfiles', 'reveal', { path }),
+  /** Move a file in .codeboard/files/ to the Trash (main refuses files anywhere else). */
+  trash: (path: string) => call<{ ok: boolean }>('cardfiles', 'trash', { path }),
+  sheetRead: (path: string) => call<SheetData & { hash: string }>('cardfiles', 'sheetRead', { path }),
+  sheetWrite: (path: string, data: SheetData) => call<{ path: string; hash: string }>('cardfiles', 'sheetWrite', { path, data }),
+  slidesPreview: (path: string) => call<{ ok: true; pdfPath: string } | { ok: false; reason: string }>('cardfiles', 'slidesPreview', { path }),
+  fileText: (path: string, offset = 0, limit = 20000) =>
+    call<{ path: string; text: string; offset: number; total: number; hasMore: boolean }>('cardfiles', 'fileText', { path, offset, limit }),
+  onEvent: (cb: (event: FileEvent) => void): (() => void) => {
+    const b = raw('cardfiles')
+    if (!b?.onEvent) return () => {}
+    return b.onEvent((payload) => {
+      if (payload && typeof payload === 'object' && 'type' in payload) cb(payload as FileEvent)
     })
   },
 }

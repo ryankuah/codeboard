@@ -61,7 +61,10 @@ export type FrameActions = {
   updateLiveContext(cardId: string, context: string): void
   updateCardStatus?(cardId: string, status: { label: string; tone?: 'neutral' | 'ok' | 'warn' | 'error' } | null): void
   updateCardProps(cardId: string, patch: Record<string, unknown>, opts?: { resetWidth?: boolean }): void
+  /** Rename a card; a file-backed card's file is renamed with it. */
   renameCard(cardId: string, title: string): void
+  /** Point a file card whose file went missing at another file. */
+  relinkFile?(cardId: string): void
   menu(state: MenuState): void
   close(): void
 }

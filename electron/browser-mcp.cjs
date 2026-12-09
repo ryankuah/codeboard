@@ -7,7 +7,7 @@ const http = require('node:http')
 const MAX_BODY_BYTES = 1024 * 1024
 
 const MCP_INSTRUCTIONS =
-  'You are working inside Codeboard. Use board_list, card_read, thread_read, card_create, card_update, and browser_* tools when the user refers to board cards or asks to create or update documents or interactive HTML panels. When the user asks for an app, tool or dashboard, create it with card_create placement "main".'
+  'You are working inside Codeboard. Use board_list, card_read, thread_read, card_create, card_update, file_read, and browser_* tools when the user refers to board cards or asks to create or update documents or interactive HTML panels. When the user asks for an app, tool or dashboard, create it with card_create placement "main".'
 
 const HTML_PANEL_API_DOC =
   'For kind="html", write a self-contained HTML snippet (HTML + <style> + <script>). It is saved to .codeboard/elements/<id>/index.html and runs in a sandboxed frame. ' +
@@ -36,7 +36,7 @@ const TOOLS = [
   {
     name: 'card_read',
     description:
-      'Read a card on the board by id (doc HTML/text, HTML element source + state + liveContext, browser snapshot + errors, terminal cwd/status/output, or media file path). Supports pagination via offset and limit for long content.',
+      'Read a card on the board by id. File cards (docs, code, sheets, Word, PDF, slides) return the file\'s absolute path and its text; HTML elements return source + state + liveContext; browsers a snapshot + errors; terminals cwd/status/output; media the file path. Supports pagination via offset and limit for long content.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -66,6 +66,7 @@ const TOOLS = [
     name: 'card_create',
     description:
       'Create a new document ("doc") or interactive HTML panel ("html") for the current thread. ' +
+      'In a project with a folder, a doc is saved as a Markdown file in .codeboard/files/<title>.md and the result gives its path; later edits can go straight to that file with your own tools. ' +
       'placement "subcard" (default) attaches it to the thread and opens it in the thread\'s side panel. ' +
       'Use placement "main" when the user asked for an app, tool or dashboard: the new card takes the thread\'s place on the board and the thread becomes its subcard. ' +
       HTML_PANEL_API_DOC,
@@ -74,7 +75,7 @@ const TOOLS = [
       properties: {
         kind: { type: 'string', enum: ['doc', 'html'], description: 'Card kind to create.' },
         title: { type: 'string', description: 'Concise card title.' },
-        content: { type: 'string', description: 'Markdown or HTML for doc; complete HTML/CSS/JS snippet for html.' },
+        content: { type: 'string', description: 'Markdown for doc (HTML is converted to Markdown); complete HTML/CSS/JS snippet for html.' },
         placement: {
           type: 'string',
           enum: ['subcard', 'main'],
@@ -86,14 +87,32 @@ const TOOLS = [
     },
   },
   {
+    name: 'file_read',
+    description:
+      'Read any file as plain text: text and code as-is, .docx (via mammoth), .xlsx (one "## Sheet" section per sheet, tab-separated rows), .pdf (text per page) and .pptx (text per slide). ' +
+      'Use it for file cards the user references instead of unzipping Office XML. Edit files with your own tools; the card on the board reloads when the file changes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Absolute path, or a path relative to the project folder.' },
+        offset: { type: 'number', description: 'Character offset into the extracted text (default 0).' },
+        limit: { type: 'number', description: 'Max characters to return (default 20000, max 100000).' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'card_update',
-    description: 'Update an existing doc or html card on the board in place (and sync .codeboard/elements/<id>/index.html for html cards).',
+    description:
+      'Update an existing doc or html card on the board in place. For a doc backed by a file this rewrites the file (Markdown) and a new title renames it; you can also edit that file directly. ' +
+      'For html cards this writes .codeboard/elements/<id>/index.html.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Card id to update.' },
         title: { type: 'string', description: 'Optional updated title.' },
-        content: { type: 'string', description: 'Complete updated content (Markdown/HTML for doc, full HTML for html).' },
+        content: { type: 'string', description: 'Complete updated content (Markdown for doc, HTML is converted; full HTML for html).' },
       },
       required: ['id'],
       additionalProperties: false,
@@ -204,7 +223,7 @@ function readJsonBody(req) {
 }
 
 function createBrowserMcpServer(browserOps, extra = {}) {
-  const { boardBridge } = extra
+  const { boardBridge, fileText } = extra
   const defaultToken = crypto.randomBytes(24).toString('hex')
   /** Per-thread Bearer tokens: token -> { projectId, threadId, codebasePath } */
   const tokenContexts = new Map()
@@ -234,6 +253,16 @@ function createBrowserMcpServer(browserOps, extra = {}) {
       return {
         content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       }
+    }
+
+    if (name === 'file_read') {
+      if (!fileText) throw new Error('File reading is not available.')
+      const raw = String(args.path || '').trim()
+      if (!raw) throw new Error('path is required')
+      const abs = require('node:path').isAbsolute(raw) || !ctx.codebasePath ? raw : require('node:path').join(ctx.codebasePath, raw)
+      const value = await fileText({ path: abs, offset: args.offset, limit: args.limit })
+      const header = `${value.path} · characters ${value.offset}-${value.offset + value.text.length} of ${value.total}${value.hasMore ? ' (more: call again with a higher offset)' : ''}`
+      return { content: [{ type: 'text', text: `${header}\n\n${value.text}` }] }
     }
 
     // ─── Live Browser MCP Tools ──────────────────────────────────────────────

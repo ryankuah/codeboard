@@ -521,6 +521,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               <HeaderLeft
                 board={board}
                 card={card}
+                codebasePath={codebasePath}
                 active={active}
                 showCode={showCode}
                 onToggleCode={onToggleCode}
@@ -557,6 +558,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                 <HeaderActions
                   board={board}
                   card={card}
+                  codebasePath={codebasePath}
                   active={active}
                   showCode={showCode}
                   onToggleCode={onToggleCode}

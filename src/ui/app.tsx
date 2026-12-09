@@ -41,7 +41,22 @@ import {
   updateCardContent,
   updateDrawing,
 } from '../core/board'
-import { browserTitleFromUrl, getCardCore, normalizeBrowserUrl } from '../core/cards'
+import { browserTitleFromUrl, cardKindForFile, getCardCore, normalizeBrowserUrl, openableExtensions } from '../core/cards'
+import {
+  baseName,
+  cardAbsPath,
+  cardFileOf,
+  dirName,
+  docFileFormat,
+  FILES_DIR,
+  findCardForFile,
+  renamedFilePath,
+  resolveFilePath,
+  slugForFile,
+  titleFromPath,
+  toStoredPath,
+} from '../core/files'
+import { isHtmlBody } from '../core/html'
 import { activeConnectionOf, reconcileConnections, savedConnections } from '../core/connections'
 import type { Connection, ProviderStatus, ThinkingLevel } from '../core/connections'
 import type { Board, Card, CardKind, MessageRef, Project } from '../core/model'
@@ -66,7 +81,7 @@ import {
   threadPropsOf,
 } from '../core/model'
 import { Runner } from '../core/runner'
-import { agentBridge, boardStore, browserBridge, terminalBridge } from './bridge'
+import { agentBridge, boardStore, browserBridge, cardFiles, terminalBridge } from './bridge'
 import { Canvas } from './canvas'
 import type { FocusState } from './canvas'
 import { renderCardIcon } from './card-registry'
@@ -74,10 +89,47 @@ import { ConnectionsModal } from './connections'
 import type { AgentControlProps } from './connections'
 import { Dialog, Menu } from './dialogs'
 import type { DialogState, MenuState } from './dialogs'
+import { htmlToFileText } from './doc-editor'
+import { pickRelinkPath } from './file-doc'
+import { createFileSyncer } from './file-sync'
 import type { FrameActions } from './frames'
 import { AppStore } from './store'
 
 const store = new AppStore()
+// Doc and HTML card content lives in files: whenever a board changes, write pending bodies out to them.
+const fileSync = createFileSyncer(store, (note) => store.setNotice(note))
+store.afterCommit = (projectId) => fileSync.run(projectId)
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+/** Rename a card; a file-backed card's file is renamed with it (same folder and extension). */
+async function renameCardAndFile(projectId: string, cardId: string, title: string): Promise<void> {
+  const b = store.board(projectId)
+  const c = b && cardOf(b, cardId)
+  if (!c) return
+  const codebasePath = store.project(projectId)?.codebasePath
+  const file = cardFileOf(c)
+  const next = file ? renamedFilePath(file, title) : undefined
+  if (!file || !next || next === file || !cardFiles.available()) {
+    store.commit(projectId, (cur) => renameCard(cur, cardId, title))
+    return
+  }
+  try {
+    await cardFiles.rename(resolveFilePath(codebasePath, file), resolveFilePath(codebasePath, next))
+    store.commit(projectId, (cur) => patchCard(renameCard(cur, cardId, title), cardId, (x) => ({ ...x, props: { ...(x.props ?? {}), file: next } })))
+  } catch (e) {
+    store.commit(projectId, (cur) => renameCard(cur, cardId, title))
+    store.setNotice(`Renamed the card, but not its file: ${errorText(e)}`)
+  }
+}
+
+/** A doc's file text from an agent's content: Markdown is written as is, HTML is converted. */
+function docTextFor(content: string, format: 'markdown' | 'text'): string {
+  const trimmed = content.trim()
+  if (!trimmed) return ''
+  if (isHtmlBody(trimmed)) return htmlToFileText(trimmed, format)
+  return trimmed + '\n'
+}
 const agent = agentBridge()
 let currentConnection: Connection | undefined
 
@@ -388,10 +440,15 @@ export function App() {
         if (!pid || !curBoard) throw new Error('No active Codeboard project is open.')
         const args = req.args ?? {}
 
+        const codebasePath = store.project(pid)?.codebasePath
+
         if (req.op === 'board_list') {
           const cards = curBoard.cards
             .filter((c) => !c.archived)
-            .map((c) => ({ id: c.id, kind: cardKind(c), title: c.title, ...(c.parentId ? { parentId: c.parentId } : {}) }))
+            .map((c) => {
+              const file = cardAbsPath(c, codebasePath)
+              return { id: c.id, kind: cardKind(c), title: c.title, ...(file ? { file } : {}), ...(c.parentId ? { parentId: c.parentId } : {}) }
+            })
           return reply(true, { projectId: pid, cards })
         }
 
@@ -411,6 +468,23 @@ export function App() {
               hasMore: offset + slice.length < text.length,
               ...(offset + slice.length < text.length ? { nextOffset: offset + slice.length } : {}),
             }
+          }
+          const file = cardAbsPath(c, codebasePath)
+          if (file && cardFiles.available()) {
+            // A file card: its content is the file's readable text (Markdown, code, sheet rows, document text…).
+            const t = await cardFiles.fileText(file, offset, limit)
+            return reply(true, {
+              id: c.id,
+              kind: ck,
+              title: c.title,
+              path: file,
+              content: t.text,
+              totalLength: t.total,
+              offset: t.offset,
+              hasMore: t.hasMore,
+              ...(t.hasMore ? { nextOffset: t.offset + t.text.length } : {}),
+              editWith: 'Edit the file at `path` with your own tools; the card reloads when it changes.',
+            })
           }
           if (ck === 'doc') {
             return reply(true, { id: c.id, kind: 'doc', title: c.title, ...paginate(c.body || '') })
@@ -495,12 +569,25 @@ export function App() {
           const title = String(args.title || '').trim() || (kind === 'html' ? 'HTML Element' : 'Document')
           const content = String(args.content ?? '')
           const placement = args.placement === 'main' ? 'main' : 'subcard'
+          // A doc is a Markdown file under .codeboard/files/ (projects with a folder); board.json keeps only its path.
+          let docPath: string | undefined
+          if (kind === 'doc' && codebasePath && cardFiles.available()) {
+            await fileSync.filesDirReady(codebasePath)
+            const created = await cardFiles.createFile({
+              dir: resolveFilePath(codebasePath, FILES_DIR),
+              stem: slugForFile(title),
+              ext: 'md',
+              text: docTextFor(content, 'markdown'),
+            })
+            docPath = created.path
+          }
+          const file = docPath ? toStoredPath(codebasePath, docPath) : undefined
           let createdId = ''
           let writtenHtml: string | undefined
           store.commit(pid, (b) => {
             const res = req.threadId
-              ? createThreadSubcard(b, req.threadId, { kind, title, content, placement })
-              : addCard(b, { kind, title, body: content, x: 120, y: 120 })
+              ? createThreadSubcard(b, req.threadId, { kind, title, content, placement, file })
+              : addCard(b, { kind, title, body: file ? '' : content, ...(file ? { props: { file } } : {}), x: 120, y: 120 })
             createdId = res.id
             if (kind === 'html') writtenHtml = content
             return res.board
@@ -512,6 +599,7 @@ export function App() {
             id: createdId,
             kind,
             title,
+            ...(docPath ? { path: docPath } : {}),
             placement: req.threadId ? placement : 'main',
             ...(req.threadId ? (placement === 'main' ? { threadIsNowSubcardOf: createdId } : { attachedToThread: req.threadId }) : {}),
           })
@@ -525,6 +613,13 @@ export function App() {
           }
           const title = typeof args.title === 'string' ? args.title : undefined
           const content = typeof args.content === 'string' ? args.content : undefined
+          const docFile = existing.kind === 'doc' ? cardAbsPath(existing, codebasePath) : undefined
+          if (docFile && cardFiles.available()) {
+            // A file-backed doc: write the file (the card reloads), and rename it with the card.
+            if (content !== undefined) await cardFiles.writeText(docFile, docTextFor(content, docFileFormat(docFile)), { notify: true })
+            if (title?.trim() && title.trim() !== existing.title) await renameCardAndFile(pid, id, title.trim())
+            return reply(true, { id, kind: existing.kind, title: title?.trim() || existing.title, path: cardAbsPath(cardOf(store.board(pid)!, id), codebasePath), updated: true })
+          }
           let writtenHtml: string | undefined
           store.commit(pid, (b) => {
             const res = updateCardContent(b, id, { title, content })
@@ -715,8 +810,15 @@ export function App() {
       const b = store.board(projectId)
       const item = b && cardOf(b, cardId)
       if (!item) return
+      const codebasePath = store.project(projectId)?.codebasePath
+      const fileAbs = item.kind === 'html' ? undefined : cardAbsPath(item, codebasePath)
+      // Files Codeboard made in .codeboard/files/ go to the Trash with their card; the user's own files stay put.
+      const ownedFile = fileAbs && cardFileOf(item)?.startsWith(`${FILES_DIR}/`) ? fileAbs : undefined
       const perform = () => {
         commit((cur) => removeCard(cur, cardId))
+        if (ownedFile && cardFiles.available()) {
+          void cardFiles.trash(ownedFile).catch((e) => store.setNotice(`Couldn't move ${baseName(ownedFile)} to the Trash: ${errorText(e)}`))
+        }
         if (focus?.id === cardId) setFocus(null)
         if (item.kind === 'html' && boardStore.available()) {
           void boardStore.deleteElementFiles(projectId, cardId).catch(() => {})
@@ -730,12 +832,17 @@ export function App() {
         return
       }
       const kidCount = childrenOf(b, cardId).length
+      const kidsNote = kidCount
+        ? `Its ${kidCount} subcard${kidCount === 1 ? '' : 's'} move${kidCount === 1 ? 's' : ''} up to ${item.parentId ? 'its parent card' : 'the board'}.`
+        : ''
       setDialog({
         kind: 'confirm',
         title: `Delete “${item.title}”?`,
-        body: kidCount
-          ? `Its ${kidCount} subcard${kidCount === 1 ? '' : 's'} move${kidCount === 1 ? 's' : ''} up to ${item.parentId ? 'its parent card' : 'the board'}.`
-          : "It's deleted for good.",
+        body: ownedFile
+          ? `Its file ${baseName(ownedFile)} moves to the Trash.${kidsNote ? ` ${kidsNote}` : ''}`
+          : fileAbs
+            ? `The card is removed; the file stays on disk at ${fileAbs}.${kidsNote ? ` ${kidsNote}` : ''}`
+            : kidsNote || "It's deleted for good.",
         submit: 'Delete',
         danger: true,
         onSubmit: perform,
@@ -872,9 +979,7 @@ export function App() {
     focusFrame,
     openRef,
     saveHtmlSource: async (cardId, html) => {
-      if (boardStore.available()) {
-        await boardStore.writeElementHtml(projectId, cardId, html)
-      }
+      // The body is written to the element's index.html by the file sync, then cleared from the board.
       commit((b) => patchCard(b, cardId, (a) => ({ ...a, body: html, updatedAt: Date.now() })))
     },
     saveDocBody: (cardId, body) => {
@@ -906,7 +1011,10 @@ export function App() {
       )
     },
     renameCard: (cardId, title) => {
-      commit((b) => renameCard(b, cardId, title))
+      void renameCardAndFile(projectId, cardId, title)
+    },
+    relinkFile: (cardId) => {
+      void relinkFile(cardId)
     },
     addImageCard: (parentId, dataUrl, title) => {
       if (!projectId || !boardStore.available()) return
@@ -960,9 +1068,130 @@ export function App() {
     }
   }
 
+  // ─── File-backed cards ─────────────────────────────────────────────────────
+
+  /** Open files as cards (the extension picks the card type). A file that already has a card focuses that card. */
+  const openFilesAt = (paths: string[], at: { x: number; y: number }) => {
+    const codebasePath = project?.codebasePath
+    let lastId = ''
+    let shift = 0
+    const skipped: string[] = []
+    for (const p of paths) {
+      const cur = store.board(projectId)
+      if (!cur) return
+      const existing = findCardForFile(cur, codebasePath, p)
+      if (existing) {
+        lastId = existing.id
+        continue
+      }
+      const kind = cardKindForFile(p)
+      if (!kind) {
+        skipped.push(baseName(p))
+        continue
+      }
+      const w = getCardCore(kind).defaultWidth
+      commit((b) => {
+        const spot = freeSpotNear(b, Math.round(at.x - w / 2 + shift), Math.round(at.y - 40 + shift), w)
+        const r = addCard(b, { kind, title: titleFromPath(p), props: { file: toStoredPath(codebasePath, p) }, x: spot.x, y: spot.y })
+        lastId = r.id
+        return r.board
+      })
+      shift += 36
+    }
+    if (skipped.length) store.setNotice(`Codeboard can't open ${skipped.join(', ')} yet.`)
+    if (lastId) focusFrame(lastId)
+  }
+
+  const openFileDialog = (at: { x: number; y: number }) => {
+    if (!cardFiles.available()) return
+    void cardFiles
+      .openDialog({ extensions: openableExtensions(), defaultPath: project?.codebasePath })
+      .then((paths) => paths.length && openFilesAt(paths, at))
+      .catch((e) => store.setNotice(`Couldn't open the file: ${errorText(e)}`))
+  }
+
+  /** New ▸ Doc / Sheet: a new file in .codeboard/files/ (docs stay in board.json in projects without a folder). */
+  const newFileAt = async (kind: 'doc' | 'sheet', at: { x: number; y: number }) => {
+    const codebasePath = project?.codebasePath
+    const core = getCardCore(kind)
+    if (!codebasePath || !cardFiles.available()) {
+      if (kind === 'sheet') {
+        store.setNotice('Link a project folder to this board to create spreadsheets.')
+        return
+      }
+      let id = ''
+      commit((b) => {
+        const r = addCard(b, { kind, title: 'Untitled doc', x: Math.round(at.x - core.defaultWidth / 2), y: Math.round(at.y - 40) })
+        id = r.id
+        return r.board
+      })
+      if (id) showNew(id)
+      return
+    }
+    try {
+      await fileSync.filesDirReady(codebasePath)
+      const created = await cardFiles.createFile({
+        dir: resolveFilePath(codebasePath, FILES_DIR),
+        stem: kind === 'doc' ? 'Untitled doc' : 'Untitled sheet',
+        ext: core.files?.newExtension ?? 'md',
+        kind,
+      })
+      let id = ''
+      commit((b) => {
+        const r = addCard(b, {
+          kind,
+          title: titleFromPath(created.path),
+          props: { file: toStoredPath(codebasePath, created.path) },
+          x: Math.round(at.x - core.defaultWidth / 2),
+          y: Math.round(at.y - 40),
+        })
+        id = r.id
+        return r.board
+      })
+      if (id) showNew(id)
+    } catch (e) {
+      store.setNotice(`Couldn't create the file: ${errorText(e)}`)
+    }
+  }
+
+  /** A file card's file went missing: point the card at another file. */
+  const relinkFile = async (cardId: string) => {
+    const codebasePath = project?.codebasePath
+    const c = cardOf(store.board(projectId)!, cardId)
+    if (!c || !cardFiles.available()) return
+    const picked = await pickRelinkPath(cardAbsPath(c, codebasePath)).catch(() => undefined)
+    if (!picked) return
+    commit((b) => patchCard(b, cardId, (x) => ({ ...x, props: { ...(x.props ?? {}), file: toStoredPath(codebasePath, picked) } })))
+  }
+
+  /** "Save to project folder…" (files in .codeboard/files/) or "Move file…": move the file and keep the card on it. */
+  const moveCardFile = async (cardId: string) => {
+    const codebasePath = project?.codebasePath
+    const c = cardOf(store.board(projectId)!, cardId)
+    const abs = cardAbsPath(c, codebasePath)
+    if (!c || !abs || !cardFiles.available()) return
+    const inFilesDir = cardFileOf(c)?.startsWith(`${FILES_DIR}/`)
+    const target = await cardFiles
+      .saveDialog({
+        title: inFilesDir ? 'Save to project folder' : 'Move file',
+        defaultPath: inFilesDir && codebasePath ? resolveFilePath(codebasePath, baseName(abs)) : abs,
+      })
+      .catch(() => null)
+    if (!target || target === abs) return
+    try {
+      await cardFiles.rename(abs, target)
+      commit((b) =>
+        patchCard(b, cardId, (x) => ({ ...x, title: titleFromPath(target), props: { ...(x.props ?? {}), file: toStoredPath(codebasePath, target) } })),
+      )
+    } catch (e) {
+      store.setNotice(`Couldn't move the file: ${errorText(e)}`)
+    }
+  }
+
   /** Right-click add menu: create a card of `kind` at the clicked board point. Unknown kinds use the generic creator. */
   const addCardAt = (kind: CardKind, at: { x: number; y: number }) => {
     if (kind === 'thread') return newThreadAt(at.x - NODE_THREAD_W / 2, at.y - 60)
+    if (kind === 'doc' || kind === 'sheet') return void newFileAt(kind as 'doc' | 'sheet', at)
     if (kind === 'browser') return addBrowserAt(at)
     if (kind === 'terminal') return addTerminalAt(at)
     if (kind === 'image' || kind === 'video') {
@@ -1032,6 +1261,7 @@ export function App() {
     if (!item) return
     const kind = cardKind(item)
     const ref: MessageRef = { kind: 'card', id: item.id, title: item.title, cardKind: kind, artifactKind: kind, asset: item.asset }
+    const fileOfItem = kind === 'html' || !cardFiles.available() ? undefined : cardAbsPath(item, project?.codebasePath)
 
     setMenu({
       x,
@@ -1059,9 +1289,18 @@ export function App() {
               label: 'Name',
               value: item.title,
               submit: 'Rename',
-              onSubmit: (v) => v.trim() && commit((cur) => renameCard(cur, id, v.trim())),
+              onSubmit: (v) => v.trim() && void renameCardAndFile(projectId, id, v.trim()),
             }),
         },
+        ...(fileOfItem
+          ? [
+              { label: 'Show in Finder', onClick: () => void cardFiles.reveal(fileOfItem).catch(() => {}) },
+              {
+                label: cardFileOf(item)?.startsWith(`${FILES_DIR}/`) ? 'Save to project folder…' : 'Move file…',
+                onClick: () => void moveCardFile(id),
+              },
+            ]
+          : []),
         {
           label: getCardCore(kind).deleteLabel,
           danger: true,
@@ -1263,6 +1502,14 @@ export function App() {
               {snap.error}
             </span>
           )}
+          {snap.notice && (
+            <span className="receipt notice" role="status">
+              {snap.notice}
+              <button type="button" className="iconbtn" aria-label="Dismiss notice" onClick={() => store.setNotice('')}>
+                <X size={12} />
+              </button>
+            </span>
+          )}
         </header>
         <div className="stage">
           {snap.loading && (
@@ -1307,6 +1554,8 @@ export function App() {
               addTerminalAt={addTerminalAt}
               addCardAt={addCardAt}
               createCardFromChatDrop={dropChatToCard}
+              openFilesAt={openFilesAt}
+              openFileDialog={openFileDialog}
               startThreadWithRefs={startThreadWithRefs}
               addRefsToThread={addRefsToThread}
               saveDrawingSnapshot={async (dataUrl) => {

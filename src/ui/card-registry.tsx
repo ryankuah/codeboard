@@ -8,6 +8,7 @@ import type { FrameActions } from './frames'
 export type CardHeaderProps = {
   board: Board
   card: Card
+  codebasePath?: string
   active: boolean
   showCode: boolean
   onToggleCode(id: string, show: boolean): void
@@ -42,8 +43,11 @@ export type CardUISpec = {
   HeaderActions?: React.ComponentType<CardHeaderProps>
   /** Main body rendered inside the unified card shell. */
   Body: React.ComponentType<CardBodyProps>
-  /** Show this card type in the board's right-click "add card" menu. Omit for cards that can't be created directly. */
-  addMenu?: { label: string; hint?: string; order?: number; keywords?: string }
+  /**
+   * Show this card type in the board's right-click "add card" menu. Omit for cards that can't be created directly.
+   * `section: 'new'` lists it under "New" (kinds that create a file, e.g. Doc and Sheet).
+   */
+  addMenu?: { label: string; hint?: string; order?: number; keywords?: string; section?: 'new' | 'add' }
 }
 
 const uiRegistry = new Map<string, CardUISpec>()

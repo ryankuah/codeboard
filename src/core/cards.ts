@@ -3,6 +3,8 @@
 import { toDocHtml } from './html.ts'
 import type { BrowserProps, Card, CardKind, Message, ThreadProps } from './model.ts'
 import { devicePropsOf, terminalPropsOf, threadPropsOf } from './model.ts'
+import { cardFileOf, fileKindFor } from './files.ts'
+import type { CardFileSpec } from './files.ts'
 import { transcript } from './prompts.ts'
 import type { PromptArtifact, PromptRef } from './prompts.ts'
 
@@ -62,6 +64,8 @@ export type CardCoreSpec = {
   defaultWidth: number
   defaultChildWidth?: number
   deleteLabel: string
+  /** File-backed kinds: which files this card type opens and creates (one registry entry per format). */
+  files?: CardFileSpec
   /** Normalize a card loaded from disk. */
   normalize?(card: Card): Card
   /** Populate card-specific fields when creating a new card. */
@@ -88,6 +92,16 @@ export function getCardCore(kind: string | undefined): CardCoreSpec {
 
 export function listCardCores(): CardCoreSpec[] {
   return [...registry.values()]
+}
+
+/** The card kind that opens a file, chosen by its extension through the registry. */
+export function cardKindForFile(filePath: string): CardKind | undefined {
+  return fileKindFor(listCardCores(), filePath)
+}
+
+/** Every extension some card kind can open (for the Open file… dialog filter). */
+export function openableExtensions(): string[] {
+  return [...new Set(listCardCores().flatMap((s) => s.files?.extensions ?? []))]
 }
 
 /** Normalize a user-typed browser URL (localhost defaults to http://, public hosts to https://). */
@@ -205,13 +219,17 @@ registerCardCore({
   defaultWidth: DEFAULT_DOC_W,
   defaultChildWidth: 520,
   deleteLabel: 'Delete document…',
+  files: { extensions: ['md', 'markdown', 'txt'], newExtension: 'md' },
   normalize(c) {
+    // A file-backed doc's text is its file; a body here is pending content (HTML) on its way to that file.
+    if (cardFileOf(c)) return c.body ? { ...c, body: toDocHtml(c.body, c.title), format: 'html' } : c
     if (c.format !== 'html') {
       return { ...c, body: toDocHtml(c.body ?? '', c.title), format: 'html' }
     }
     return c
   },
   prepareCreate(spec, _id, title) {
+    if (cardFileOf({ props: spec.props } as Card)) return { body: '' }
     return { body: toDocHtml(spec.body ?? '', title), format: 'html' }
   },
   async resolveAttachedContext(_host, _projectId, c) {
@@ -520,3 +538,41 @@ registerCardCore({
     return []
   },
 })
+
+// ─── File-backed viewers and editors (the file is the content; board.json keeps only the path) ───
+
+function fileCardCore(spec: { kind: CardKind; label: string; idPrefix: string; width: number; files: CardFileSpec; cardH?: number }): CardCoreSpec {
+  return {
+    kind: spec.kind,
+    label: spec.label,
+    idPrefix: spec.idPrefix,
+    defaultWidth: spec.width,
+    defaultChildWidth: Math.min(spec.width, 620),
+    deleteLabel: `Remove ${spec.label.toLowerCase()} card…`,
+    files: spec.files,
+    prepareCreate(create) {
+      return { body: '', props: create.props ?? {}, ...(spec.cardH ? { cardH: spec.cardH } : {}) }
+    },
+    async resolveAttachedContext(_host, _projectId, c) {
+      return { kind: spec.kind, title: c.title }
+    },
+    async resolveRefContext(_host, _projectId, c) {
+      return { kind: 'card', cardKind: spec.kind, artifactKind: spec.kind, title: c.title }
+    },
+    formatAttachedPrompt() {
+      return []
+    },
+  }
+}
+
+const CODE_EXTENSIONS = [
+  'js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'json', 'jsonc', 'css', 'scss', 'less', 'html', 'htm', 'xml', 'svg',
+  'py', 'rb', 'go', 'rs', 'java', 'kt', 'swift', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'php', 'lua', 'sh', 'bash', 'zsh',
+  'yml', 'yaml', 'toml', 'ini', 'env', 'sql', 'graphql', 'vue', 'svelte', 'dart', 'r', 'log', 'gitignore', 'dockerfile',
+]
+
+registerCardCore(fileCardCore({ kind: 'code', label: 'Code', idPrefix: 'cd', width: 720, cardH: 560, files: { extensions: CODE_EXTENSIONS } }))
+registerCardCore(fileCardCore({ kind: 'pdf', label: 'PDF', idPrefix: 'pd', width: 720, cardH: 860, files: { extensions: ['pdf'], binary: true, readOnly: true } }))
+registerCardCore(fileCardCore({ kind: 'sheet', label: 'Sheet', idPrefix: 'sh', width: 900, cardH: 560, files: { extensions: ['xlsx', 'csv'], binary: true, newExtension: 'xlsx', lockable: true } }))
+registerCardCore(fileCardCore({ kind: 'docx', label: 'Word document', idPrefix: 'dx', width: 860, cardH: 900, files: { extensions: ['docx'], binary: true, lockable: true } }))
+registerCardCore(fileCardCore({ kind: 'slides', label: 'Slides', idPrefix: 'sl', width: 860, cardH: 560, files: { extensions: ['pptx'], binary: true, readOnly: true, lockable: true } }))

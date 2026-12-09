@@ -29,6 +29,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react'
+import { cardKindForFile } from '../core/cards'
 import type { Board, CardKind, DrawingShape, MessageRef } from '../core/model'
 import { AddCardMenu } from './add-card-menu'
 import type { AddCardMenuState } from './add-card-menu'
@@ -133,6 +134,10 @@ export type CanvasProps = {
   /** Create a card of any registered kind at a board point (from the right-click add menu). */
   addCardAt(kind: CardKind, at: { x: number; y: number }): void
   createCardFromChatDrop(content: string, at: { x: number; y: number }): string | undefined
+  /** Open files (absolute paths) as file-backed cards at a board point. */
+  openFilesAt(paths: string[], at: { x: number; y: number }): void
+  /** Right-click menu "Open file…": native dialog, then open what was picked at `at`. */
+  openFileDialog(at: { x: number; y: number }): void
   startThreadWithRefs(refs: MessageRef[], at: { x: number; y: number }): void
   addRefsToThread(threadId: string, refs: MessageRef[]): void
   saveDrawingSnapshot(dataUrl: string): Promise<string | undefined>
@@ -799,11 +804,21 @@ function BoardFlow(props: CanvasProps) {
       }
       return
     }
-    const files = Array.from(e.dataTransfer.files || []).filter((f) => f.type.startsWith('image/') || f.type.startsWith('video/'))
-    if (!files.length) return
+    const dropped = Array.from(e.dataTransfer.files || [])
+    if (!dropped.length) return
     e.preventDefault()
     const at = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY })
-    void readFiles(files).then((list) => props.importMediaData(list, at))
+    // Files a card type opens (documents, sheets, PDFs, code…) open in place as file cards; images and videos are
+    // imported into the board's assets as before.
+    const openPaths: string[] = []
+    const media: File[] = []
+    for (const f of dropped) {
+      const p = boardStore.pathForFile(f)
+      if (p && cardKindForFile(p)) openPaths.push(p)
+      else if (f.type.startsWith('image/') || f.type.startsWith('video/')) media.push(f)
+    }
+    if (openPaths.length) props.openFilesAt(openPaths, at)
+    if (media.length) void readFiles(media).then((list) => props.importMediaData(list, at))
   }
 
   // ─── Drawing Tools ───────────────────────────────────────────────────────
@@ -1164,7 +1179,14 @@ function BoardFlow(props: CanvasProps) {
         </div>
       )}
 
-      {addMenu && <AddCardMenu state={addMenu} onPick={(kind, at) => props.addCardAt(kind, at)} onClose={closeAddMenu} />}
+      {addMenu && (
+        <AddCardMenu
+          state={addMenu}
+          onPick={(kind, at) => props.addCardAt(kind, at)}
+          onOpenFile={(at) => props.openFileDialog(at)}
+          onClose={closeAddMenu}
+        />
+      )}
 
       {isEmpty && (
         <p className="hint">Right-click to add a card · drag any card into a thread to reference it · pin any card to the viewport</p>

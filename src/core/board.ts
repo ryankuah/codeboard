@@ -586,20 +586,22 @@ export function convertForkToDoc(b: Board, forkId: string, now = Date.now()): { 
 export function createThreadSubcard(
   b: Board,
   threadId: string,
-  spec: { kind: 'doc' | 'html'; title: string; content: string; placement?: 'subcard' | 'main' },
+  spec: { kind: 'doc' | 'html'; title: string; content: string; placement?: 'subcard' | 'main'; file?: string },
   now = Date.now(),
 ): { board: Board; id: string; html?: string } {
   const t = cardOf(b, threadId)
   // Agent-created cards attach to the calling thread itself, wherever it sits in the tree.
   const hostParentId = t?.id
   const isDoc = spec.kind === 'doc'
-  const body = isDoc ? toDocHtml(spec.content, spec.title) : spec.content
+  // A doc whose content is already in its file (`file`) keeps no body; otherwise the body is written to a file later.
+  const body = isDoc ? (spec.file ? '' : toDocHtml(spec.content, spec.title)) : spec.content
   const res = addCard(
     b,
     {
       kind: spec.kind,
       title: spec.title,
       body,
+      ...(isDoc && spec.file ? { props: { file: spec.file } } : {}),
       ...(hostParentId ? { parentId: hostParentId } : {}),
       x: hostParentId ? 0 : 120,
       y: hostParentId ? 0 : 120,

@@ -30,7 +30,21 @@ export type Project = {
   updatedAt: number
 }
 
-export type BuiltinCardKind = 'thread' | 'doc' | 'html' | 'image' | 'video' | 'browser' | 'terminal' | 'devtools' | 'device'
+export type BuiltinCardKind =
+  | 'thread'
+  | 'doc'
+  | 'html'
+  | 'image'
+  | 'video'
+  | 'browser'
+  | 'terminal'
+  | 'devtools'
+  | 'device'
+  | 'code'
+  | 'pdf'
+  | 'sheet'
+  | 'docx'
+  | 'slides'
 export type CardKind = BuiltinCardKind | (string & {})
 /** Legacy alias kept for compatibility. */
 export type ArtifactKind = CardKind

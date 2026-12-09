@@ -2,14 +2,14 @@
 // read-only until its card is selected; then it takes typing, with a formatting toolbar on top. Changes
 // save on their own shortly after you stop typing, and when you click away.
 import React, { useEffect, useRef, useState } from 'react'
-import { EditorContent, useEditor, useEditorState } from '@tiptap/react'
-import type { Editor } from '@tiptap/react'
+import { Editor, EditorContent, useEditor, useEditorState } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Highlight from '@tiptap/extension-highlight'
 import Image from '@tiptap/extension-image'
 import { TaskItem, TaskList } from '@tiptap/extension-list'
 import { TableKit } from '@tiptap/extension-table'
 import { Placeholder } from '@tiptap/extensions'
+import { Markdown } from '@tiptap/markdown'
 import {
   Bold,
   Highlighter,
@@ -42,7 +42,39 @@ const EXTENSIONS = [
   TaskItem.configure({ nested: true }),
   TableKit.configure({ table: { resizable: false } }),
   Placeholder.configure({ placeholder: 'Start typing…' }),
+  Markdown,
 ]
+
+export type DocFormat = 'html' | 'markdown' | 'text'
+
+/** Plain text → editor JSON: one paragraph per line, so a .txt file round-trips line for line. */
+function textDoc(text: string) {
+  const lines = text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
+  return { type: 'doc', content: lines.map((l) => ({ type: 'paragraph', content: l ? [{ type: 'text', text: l }] : [] })) }
+}
+
+function setDocContent(ed: Editor, value: string, format: DocFormat) {
+  if (format === 'markdown') ed.commands.setContent(value, { emitUpdate: false, contentType: 'markdown' })
+  else if (format === 'text') ed.commands.setContent(textDoc(value), { emitUpdate: false })
+  else ed.commands.setContent(value, { emitUpdate: false })
+}
+
+function docValue(ed: Editor, format: DocFormat): string {
+  if (format === 'markdown') return ed.isEmpty ? '' : ed.getMarkdown().replace(/\s+$/, '') + '\n'
+  if (format === 'text') return ed.isEmpty ? '' : ed.getText({ blockSeparator: '\n' }).replace(/\s+$/, '') + '\n'
+  // Empty paragraphs left at the very end aren't part of the document.
+  return ed.isEmpty ? '' : ed.getHTML().replace(/(?:<p><\/p>)+$/, '')
+}
+
+/** A doc's HTML (an agent's content, an old board.json body) as file text: Markdown, or plain lines for .txt. */
+export function htmlToFileText(html: string, format: Exclude<DocFormat, 'html'>): string {
+  const ed = new Editor({ extensions: EXTENSIONS, content: html })
+  try {
+    return docValue(ed, format)
+  } finally {
+    ed.destroy()
+  }
+}
 
 type BlockStyle = 'p' | 'h1' | 'h2' | 'h3'
 
@@ -55,23 +87,39 @@ const STYLES: { value: BlockStyle; label: string }[] = [
 
 export function DocEditor({
   html,
+  value,
+  format = 'html',
+  version,
   editable,
   label,
   header,
   onSave,
+  onChange,
 }: {
-  /** The document as stored. A change from outside (the agent rewrote it) replaces what's shown. */
-  html: string
+  /** Legacy (board-stored) documents: the HTML as stored. A change from outside replaces what's shown. */
+  html?: string
+  /** File-backed documents: the file's text, in `format`. */
+  value?: string
+  format?: DocFormat
+  /** File-backed: bumps when the file was (re)loaded from disk; the editor then shows `value`. */
+  version?: number
   /** The card is selected: the text takes typing and the toolbar shows. */
   editable: boolean
   label: string
   /** Shown at the top of the page, under the toolbar (the document's title). */
   header?: React.ReactNode
-  onSave(html: string): void
+  /** Legacy mode: called with the HTML shortly after typing stops, and on blur. */
+  onSave?(html: string): void
+  /** File mode: called on every edit with the serialized file text (the file hook debounces the save). */
+  onChange?(value: string): void
 }) {
+  const fileMode = value !== undefined
+  const initial = fileMode ? value : html ?? ''
   const onSaveRef = useRef(onSave)
   onSaveRef.current = onSave
-  const lastSaved = useRef(html)
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
+  const lastSaved = useRef(initial)
   const dirty = useRef(false)
   const timer = useRef<number | undefined>(undefined)
   const editorRef = useRef<Editor | null>(null)
@@ -79,27 +127,31 @@ export function DocEditor({
   const flush = () => {
     window.clearTimeout(timer.current)
     const ed = editorRef.current
-    if (!dirty.current || !ed || ed.isDestroyed) return
+    if (fileMode || !dirty.current || !ed || ed.isDestroyed) return
     dirty.current = false
-    // Empty paragraphs left at the very end aren't part of the document.
-    const next = ed.isEmpty ? '' : ed.getHTML().replace(/(?:<p><\/p>)+$/, '')
+    const next = docValue(ed, 'html')
     if (next === lastSaved.current) return
     lastSaved.current = next
-    onSaveRef.current(next)
+    onSaveRef.current?.(next)
   }
   const flushRef = useRef(flush)
   flushRef.current = flush
 
   const editor = useEditor({
     extensions: EXTENSIONS,
-    content: html,
+    content: format === 'text' ? textDoc(initial) : initial,
+    ...(format === 'markdown' ? { contentType: 'markdown' as const } : {}),
     editable,
     immediatelyRender: true,
     shouldRerenderOnTransaction: false,
     editorProps: {
       attributes: { class: 'rich-body doc-editor-body nokey', 'aria-label': label, spellcheck: 'true' },
     },
-    onUpdate: () => {
+    onUpdate: ({ editor: ed }) => {
+      if (fileMode) {
+        onChangeRef.current?.(docValue(ed as Editor, format))
+        return
+      }
       dirty.current = true
       window.clearTimeout(timer.current)
       timer.current = window.setTimeout(() => flushRef.current(), SAVE_AFTER_MS)
@@ -115,12 +167,20 @@ export function DocEditor({
     if (!editable) flushRef.current()
   }, [editor, editable])
 
-  // The document changed elsewhere (an agent rewrote it): show the new text unless you're mid-edit.
+  // Legacy: the document changed elsewhere (an agent rewrote it): show the new text unless you're mid-edit.
   useEffect(() => {
-    if (!editor || editor.isDestroyed || html === lastSaved.current || dirty.current) return
+    if (fileMode || !editor || editor.isDestroyed || html === undefined || html === lastSaved.current || dirty.current) return
     lastSaved.current = html
     editor.commands.setContent(html, { emitUpdate: false })
-  }, [editor, html])
+  }, [editor, html, fileMode])
+
+  // File mode: the file was (re)loaded from disk, so show it. The file hook only reloads when there are no unsaved edits.
+  const shownVersion = useRef(version)
+  useEffect(() => {
+    if (!fileMode || !editor || editor.isDestroyed || version === shownVersion.current) return
+    shownVersion.current = version
+    setDocContent(editor, value ?? '', format)
+  }, [editor, version, value, format, fileMode])
 
   useEffect(() => () => flushRef.current(), [])
 
@@ -136,7 +196,7 @@ export function DocEditor({
       }}
     >
       {/* The toolbar's slot keeps its height when the toolbar is hidden, so selecting the card doesn't move the text. */}
-      <div className="doc-toolbar-slot">{editable && editor && <DocToolbar editor={editor} />}</div>
+      <div className="doc-toolbar-slot">{editable && editor && format !== 'text' && <DocToolbar editor={editor} />}</div>
       {header}
       <EditorContent editor={editor} />
     </div>

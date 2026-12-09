@@ -7,6 +7,11 @@ files:
   - electron/*.cjs
   - electron/agents/*.cjs
   - '!electron/start.cjs'
+# License notices sit in Codeboard.app/Contents/Resources/. THIRD_PARTY_LICENSES.md covers the code bundled into dist/
+# (npm run licenses); main-process packages under node_modules keep their own license files.
+extraResources:
+  - LICENSE
+  - THIRD_PARTY_LICENSES.md
 # The device hub and agent-device run as separate Node processes (Electron in Node mode) and load native
 # modules, so they must live outside the asar archive.
 asarUnpack:

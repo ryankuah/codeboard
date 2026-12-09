@@ -4484,3 +4484,170 @@ button.ref-pill:hover {
   color: var(--muted, #8b8d96);
   font-size: 12.5px;
 }
+
+/* ─── File-backed cards (a card is a view of a real file) ─── */
+.item-icon.code {
+  color: #8fc7a7;
+}
+.item-icon.pdf {
+  color: #e78a7e;
+}
+.item-icon.sheet {
+  color: #79c78a;
+}
+.item-icon.docx {
+  color: #7fa6e6;
+}
+.item-icon.slides {
+  color: #e0a35f;
+}
+.file-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 360px;
+  height: 560px;
+  background: var(--bg);
+  overflow: hidden;
+}
+.rf-card.sized .file-card {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
+.file-card.passive :is(.sheet-grid, .docx-editor) {
+  pointer-events: none;
+}
+.file-card-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 18px 20px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.file-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin: 0;
+  padding: 7px 12px;
+  font-size: 12px;
+  line-height: 1.35;
+  border-bottom: 1px solid var(--line);
+  color: #e9d6b8;
+  background: #2a2318;
+}
+.file-banner.info {
+  color: #c9d4e6;
+  background: #1b2230;
+}
+.file-banner.error {
+  color: #f0b4aa;
+  background: #2c1a18;
+}
+.file-banner > span {
+  flex: 1;
+  min-width: 0;
+}
+.file-banner code {
+  margin-left: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+.file-banner .action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+.rf-doc-preview > .file-banner {
+  margin: 0 -34px 8px;
+}
+.file-chip {
+  max-width: 220px;
+}
+.file-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-file-editor {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.code-file-editor .cm-editor {
+  height: 100%;
+}
+.file-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  background: #2b2c30;
+}
+.file-frame.passive {
+  pointer-events: none;
+}
+.sheet-grid {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+.docx-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #2b2c30;
+}
+.docx-toolbar {
+  flex: none;
+  background: #f4f4f5;
+  border-bottom: 1px solid #d4d4d8;
+}
+.docx-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 0;
+}
+.slides-fallback {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.slides-outline {
+  margin: 0;
+  padding: 14px 18px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: #d7d8dd;
+  white-space: pre-wrap;
+}
+.element-card .code-editor-wrap > .code-file-editor {
+  background: #111215;
+}
+
+/* Add-card menu sections ("New", "Add"). */
+.add-card-section {
+  padding: 8px 10px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim, #8b8d96);
+}
+
+/* A dismissable note in the board header (e.g. git and .codeboard/files/). */
+.receipt.notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #c9d4e6;
+}

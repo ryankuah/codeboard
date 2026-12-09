@@ -15,6 +15,8 @@ import {
   upsertReplyItem,
 } from './board.ts'
 import type { BrowserContextSnapshot, TerminalContextSnapshot } from './cards.ts'
+import { getCardCore } from './cards.ts'
+import { cardAbsPath, isFileBacked, lockableFileOf } from './files.ts'
 import type { Connection, ProviderKind, Show, Started } from './connections.ts'
 import type { Board, MessageRef, TraceItem, TurnUsage } from './model.ts'
 import { cardOf, deviceRefOf, isThreadCard, refCardKind, threadPropsOf } from './model.ts'
@@ -127,10 +129,19 @@ type PendingWriter = {
   run: () => void
 }
 
+type FileWaiter = {
+  replyId: string
+  paths: string[]
+  run: () => void
+}
+
 export class Runner {
   private active = new Map<string, Active>()
   private activeWriters = new Map<string, string>()
   private writeQueue = new Map<string, PendingWriter[]>()
+  /** Binary Office files a running turn references: path (lower-cased) → reply holding it. Other turns wait. */
+  private fileLocks = new Map<string, string>()
+  private fileWaiters: FileWaiter[] = []
   private timer?: ReturnType<typeof setInterval>
   private polling = false
   private unsubEvents?: () => void
@@ -175,9 +186,11 @@ export class Runner {
       if (nextQ.length) this.writeQueue.set(projectId, nextQ)
       else this.writeQueue.delete(projectId)
     }
+    this.fileWaiters = this.fileWaiters.filter((w) => w.replyId !== replyId)
     const a = this.active.get(replyId)
     this.active.delete(replyId)
     if (a?.isWriter) this.releaseWriter(a.projectId, a.replyId)
+    this.releaseFiles(replyId)
     if (a?.agentThread) void this.host.agent()?.cancel(a.agentThread).catch(() => {})
     this.host.commit(projectId, (b) => cancelReply(b, threadId, replyId))
   }
@@ -276,6 +289,7 @@ export class Runner {
     if (ev.type === 'cancelled') {
       this.active.delete(a.replyId)
       if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
+      this.releaseFiles(a.replyId)
       this.host.commit(a.projectId, (b) => cancelReply(b, a.threadId, a.replyId))
     }
   }
@@ -289,7 +303,50 @@ export class Runner {
     next?.run()
   }
 
+  /** Lockable (binary Office) files the user's message for this reply references. */
+  private lockPathsFor(projectId: string, threadId: string, replyId: string): string[] {
+    const board = this.host.board(projectId)
+    const t = board && cardOf(board, threadId)
+    if (!board || !t || !isThreadCard(t)) return []
+    const msgs = threadPropsOf(t).messages
+    const ask = msgs[msgs.findIndex((m) => m.id === replyId) - 1]
+    const codebasePath = this.host.codebasePath(projectId)
+    const paths = (ask?.refs ?? []).flatMap((r) => {
+      if (r.kind === 'drawing') return []
+      const p = lockableFileOf(cardOf(board, r.id), codebasePath, (k) => getCardCore(k))
+      return p ? [p.toLowerCase()] : []
+    })
+    return [...new Set(paths)]
+  }
+
+  /** Free the files a turn held and start any turns that were waiting on them. */
+  private releaseFiles(replyId: string): void {
+    let freed = false
+    for (const [p, holder] of this.fileLocks) {
+      if (holder === replyId) {
+        this.fileLocks.delete(p)
+        freed = true
+      }
+    }
+    if (!freed || !this.fileWaiters.length) return
+    const waiting = this.fileWaiters
+    this.fileWaiters = []
+    for (const w of waiting) w.run()
+  }
+
+  /** Reply waiting for another turn to finish with a file it references (for tests and UI). */
+  isWaitingForFile(replyId: string): boolean {
+    return this.fileWaiters.some((w) => w.replyId === replyId)
+  }
+
   private async enqueueStart(projectId: string, threadId: string, replyId: string): Promise<void> {
+    // Office files can't be merged: a turn that references one that another running turn is editing waits for it.
+    const paths = this.lockPathsFor(projectId, threadId, replyId)
+    if (paths.some((p) => (this.fileLocks.get(p) ?? replyId) !== replyId)) {
+      this.fileWaiters.push({ replyId, paths, run: () => void this.enqueueStart(projectId, threadId, replyId) })
+      return
+    }
+    for (const p of paths) this.fileLocks.set(p, replyId)
     const planDir = this.host.codebasePath(projectId) ?? ''
     const isWriter = Boolean(planDir)
     if (isWriter && this.activeWriters.has(projectId)) {
@@ -305,9 +362,9 @@ export class Runner {
     projectId: string,
     board: Board,
     refs: MessageRef[] | undefined,
-  ): Promise<Array<MessageRef & { absPath?: string }> | undefined> {
+  ): Promise<Array<MessageRef & { absPath?: string; file?: boolean }> | undefined> {
     if (!refs?.length) return undefined
-    const out: Array<MessageRef & { absPath?: string }> = []
+    const out: Array<MessageRef & { absPath?: string; file?: boolean }> = []
     for (const ref of refs) {
       if (ref.kind === 'drawing') {
         const absPath = ref.asset ? await this.host.assetAbsPath?.(projectId, ref.asset).catch(() => undefined) : undefined
@@ -316,6 +373,13 @@ export class Runner {
         const card = cardOf(board, ref.id)
         const ck = card ? card.kind : refCardKind(ref)
         let absPath: string | undefined
+        if (card && isFileBacked(card)) {
+          absPath = cardAbsPath(card, this.host.codebasePath(projectId))
+          if (absPath) {
+            out.push({ ...ref, absPath, file: true })
+            continue
+          }
+        }
         if (card?.asset) {
           absPath = await this.host.assetAbsPath?.(projectId, card.asset).catch(() => undefined)
         } else if (card && ck === 'html') {
@@ -333,12 +397,13 @@ export class Runner {
     const connection = this.host.connection()
     const board = this.host.board(projectId)
     const t = board && cardOf(board, threadId)
-    if (!board || !t || !isThreadCard(t)) return
+    if (!board || !t || !isThreadCard(t)) return this.releaseFiles(replyId)
     const tp = threadPropsOf(t)
     const idx = tp.messages.findIndex((m) => m.id === replyId)
     const ask = tp.messages[idx - 1]
-    if (idx < 0 || !ask || ask.role !== 'user') return
+    if (idx < 0 || !ask || ask.role !== 'user') return this.releaseFiles(replyId)
     if (!agent || !connection) {
+      this.releaseFiles(replyId)
       this.host.commit(projectId, (b) => failReply(b, threadId, replyId, 'Add an agent connection first, then retry.'))
       return
     }
@@ -452,6 +517,7 @@ export class Runner {
       if (!this.active.has(replyId)) {
         void agent.cancel(started.threadId).catch(() => {})
         if (isWriter) this.releaseWriter(projectId, replyId)
+        this.releaseFiles(replyId)
         return
       }
       entry.agentThread = started.threadId
@@ -469,6 +535,7 @@ export class Runner {
     } catch (e) {
       this.active.delete(replyId)
       if (isWriter) this.releaseWriter(projectId, replyId)
+      this.releaseFiles(replyId)
       this.host.commit(projectId, (b) => failReply(b, threadId, replyId, e instanceof Error ? e.message : String(e)))
     }
   }
@@ -507,6 +574,7 @@ export class Runner {
         } else if ((th.status === 'interrupted' || th.status === 'cancelled') && mine) {
           this.active.delete(a.replyId)
           if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
+          this.releaseFiles(a.replyId)
           this.host.commit(a.projectId, (b) => cancelReply(b, a.threadId, a.replyId))
         }
       }
@@ -537,6 +605,7 @@ export class Runner {
     if (!this.active.has(a.replyId)) return
     this.active.delete(a.replyId)
     if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
+    this.releaseFiles(a.replyId)
     let writtenHtml: { id: string; html: string } | undefined
     this.host.commit(a.projectId, (b) => {
       let next: Board

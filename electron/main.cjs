@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell } = require('electron')
 const path = require('node:path')
 const { createAgentBridge } = require('./agent.cjs')
 const { serveBoard } = require('./board.cjs')
@@ -8,9 +8,11 @@ const { serveFiles } = require('./files.cjs')
 const { registerAssets, serveAssets, BOARD_SCHEME } = require('./assets.cjs')
 const { serveTerminal, terminalOps } = require('./terminal.cjs')
 const { createDeviceManager, registerDeviceScheme, serveDevices } = require('./devices.cjs')
+const { createCardFileService, registerFileScheme, serveCardFiles, FILE_SCHEME } = require('./card-files.cjs')
 
 registerAssets()
 registerDeviceScheme()
+registerFileScheme()
 
 app.setName('Codeboard')
 if (process.env.CODEBOARD_DATA_DIR) {
@@ -36,6 +38,8 @@ function openWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: true,
+      // Chromium's built-in PDF viewer, for PDF cards and slide previews.
+      plugins: true,
       preload: path.join(__dirname, 'preload.cjs'),
     },
   })
@@ -45,6 +49,8 @@ function openWindow() {
   // Subframes can show board files, sandboxed srcdoc widgets, or trusted video embeds.
   const ALLOWED_EMBED_PREFIXES = [
     BOARD_SCHEME + ':',
+    FILE_SCHEME + ':',
+    'chrome-extension://',
     'about:srcdoc',
     'https://www.youtube.com/embed/',
     'https://www.youtube-nocookie.com/embed/',
@@ -86,7 +92,17 @@ const mcpBoardBridge = {
   },
 }
 
-const browserMcp = createBrowserMcpServer(browserOps, { boardBridge: mcpBoardBridge })
+const browserMcp = createBrowserMcpServer(browserOps, { boardBridge: mcpBoardBridge, fileText: (args) => cardFiles.fileText(args) })
+const cardFiles = createCardFileService({
+  dialog,
+  shell,
+  cacheDir: path.join(app.getPath('userData'), 'previews'),
+  emit: (payload) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('cardfiles:event', payload)
+    }
+  },
+})
 const devices = createDeviceManager({
   stateDir: path.join(app.getPath('userData'), 'devices'),
   emit: (payload) => {
@@ -142,6 +158,7 @@ app.on('before-quit', (event) => {
     return
   }
   devices.stopHubNow()
+  cardFiles.closeAll()
   agent.close()
   terminalOps.disposeAll()
   void browserMcp.stop()
@@ -154,6 +171,7 @@ app.whenReady().then(() => {
   serveTerminal()
   serveAssets()
   serveDevices(devices)
+  serveCardFiles(cardFiles)
   // Stop a hub left behind by a crashed previous run (checked by PID, start time and command line).
   void devices.reapStaleHub().catch(() => {})
   void browserMcp.start().catch(() => {})

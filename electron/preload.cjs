@@ -62,3 +62,13 @@ contextBridge.exposeInMainWorld('devices', {
     return () => ipcRenderer.removeListener('devices:event', listener)
   },
 })
+
+contextBridge.exposeInMainWorld('cardfiles', {
+  call: (op, args) => ipcRenderer.invoke('cardfiles', String(op), args ?? {}),
+  onEvent: (cb) => {
+    if (typeof cb !== 'function') return () => {}
+    const listener = (_event, payload) => cb(payload)
+    ipcRenderer.on('cardfiles:event', listener)
+    return () => ipcRenderer.removeListener('cardfiles:event', listener)
+  },
+})

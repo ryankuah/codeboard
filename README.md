@@ -76,3 +76,5 @@ npm start
 ## License
 
 Codeboard is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
+Third-party components and their licenses, including SuperDoc (AGPL-3.0) for Word documents, are listed in
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

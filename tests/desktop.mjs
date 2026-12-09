@@ -7,11 +7,12 @@
 // - Browser card with an attached Terminal child running real shell commands
 // - Persistence across app restart
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import JSZip from 'jszip'
 import { _electron } from 'playwright-core'
 
 const data = await mkdtemp(join(tmpdir(), 'codeboard-desktop-'))
@@ -20,8 +21,32 @@ const repoPath = join(workspaceParent, 'life-repo')
 const shots = process.env.CODEBOARD_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 
-const env = { ...process.env, CODEBOARD_DATA_DIR: data, CODEBOARD_AGENT: 'fake', CODEBOARD_AGENT_RUN_MS: '180' }
+const trashDir = join(data, 'trash')
+const env = { ...process.env, CODEBOARD_DATA_DIR: data, CODEBOARD_AGENT: 'fake', CODEBOARD_AGENT_RUN_MS: '180', CODEBOARD_TRASH_DIR: trashDir }
 delete env.ELECTRON_RUN_AS_NODE
+
+// A one-page PDF that says "Hello PDF" (xref offsets computed below).
+const TINY_PDF = (() => {
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    null,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+  const stream = 'BT /F1 24 Tf 40 70 Td (Hello PDF) Tj ET'
+  objs[3] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`
+  let out = '%PDF-1.4\n'
+  const offsets = []
+  objs.forEach((o, i) => {
+    offsets.push(out.length)
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`
+  })
+  const xref = out.length
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return out
+})()
 
 const errors = []
 let app
@@ -148,6 +173,11 @@ try {
   await addMenu.waitFor({ state: 'hidden' })
   let menuDoc = await boardWhere((x) => x.cards.some((c) => c.kind === 'doc'), 'doc created from add menu')
   const menuDocId = menuDoc.cards.find((c) => c.kind === 'doc').id
+  // A new doc is a Markdown file under .codeboard/files/; board.json keeps only its path.
+  const menuDocCard = menuDoc.cards.find((c) => c.id === menuDocId)
+  assert.equal(menuDocCard.props?.file, '.codeboard/files/Untitled doc.md')
+  assert.equal(menuDocCard.body, '')
+  assert.ok(existsSync(join(repoPath, '.codeboard', 'files', 'Untitled doc.md')), 'new doc file exists')
   // Right-clicking a card still opens that card's own menu, not the add menu.
   await cardById(menuDocId).locator('.rf-card-head').click({ button: 'right' })
   await settle(150)
@@ -157,6 +187,10 @@ try {
   await cardById(menuDocId).getByRole('button', { name: /^Delete / }).click()
   await page.getByRole('dialog').getByRole('button', { name: /Delete/ }).click().catch(() => {})
   await boardWhere((x) => !x.cards.some((c) => c.id === menuDocId), 'menu doc removed')
+  // Its file was one Codeboard made, so it went to the Trash with the card.
+  for (let i = 0; i < 40 && existsSync(join(repoPath, '.codeboard', 'files', 'Untitled doc.md')); i++) await settle(100)
+  assert.equal(existsSync(join(repoPath, '.codeboard', 'files', 'Untitled doc.md')), false, 'deleted doc file moved out')
+  assert.ok((await readdir(trashDir)).some((f) => f.endsWith('Untitled doc.md')), 'deleted doc file is in the Trash')
 
   // 3. Create a thread card, send a message, and fork via right-click into its attached sidebar pane.
   const mainThread = await rightClickNewThread(360, 220, 'How does the toss work?')
@@ -229,6 +263,9 @@ try {
   const docData = b.cards.find((c) => c.kind === 'doc')
   assert.ok(docData, 'doc card created')
   assert.equal(docData.parentId, docThreadId, 'agent-created doc is attached to the thread that made it')
+  assert.match(docData.props?.file ?? '', /^\.codeboard\/files\/.+\.md$/, 'agent-created doc is a Markdown file')
+  assert.equal(docData.body, '')
+  assert.match(await readFile(join(repoPath, docData.props.file), 'utf8'), /## Goals/, 'the agent’s Markdown is in the file')
 
   // 5. Pick up the main thread to the viewport (zero unmount), then drag the Doc panel onto it:
   //    the Doc becomes a reference chip in the main thread's composer and snaps back to where it was.
@@ -529,12 +566,167 @@ try {
   await page.keyboard.press('Escape')
   await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'hidden' })
 
+  // 7d. File-backed cards: open a .md file from the right-click menu, edit it, an outside write reloads it, and an
+  //     outside write while there are unsaved edits asks Reload / Keep mine. Renaming the card renames the file.
+  const notesPath = join(repoPath, 'notes.md')
+  await writeFile(notesPath, '# Notes\n\nFirst line from disk.\n')
+  const stubOpenDialog = (paths) =>
+    app.evaluate(({ dialog }, ps) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: ps })
+    }, paths)
+  await stubOpenDialog([notesPath])
+  await addFromMenu(320, 320, 'Open file')
+  b = await boardWhere((x) => x.cards.some((c) => c.props?.file === 'notes.md'), 'notes.md opened as a card')
+  const notes = b.cards.find((c) => c.props?.file === 'notes.md')
+  assert.equal(notes.kind, 'doc', '.md opens as a doc')
+  assert.equal(notes.title, 'notes')
+  assert.equal(notes.body, '', 'board.json keeps the path, not the text')
+  const notesEl = cardById(notes.id)
+  await notesEl.getByText('First line from disk.').waitFor()
+  // Opening the same file again focuses its card instead of making a second one.
+  await addFromMenu(760, 520, 'Open file')
+  await settle(400)
+  assert.equal((await readBoard()).cards.filter((c) => c.props?.file === 'notes.md').length, 1, 'opening a file twice reuses its card')
+
+  const notesDisk = () => readFile(notesPath, 'utf8')
+  async function diskWhere(pred, what) {
+    const until = Date.now() + 8000
+    for (;;) {
+      const text = await notesDisk().catch(() => '')
+      if (pred(text)) return text
+      if (Date.now() > until) throw new Error(`notes.md never showed: ${what} (has ${JSON.stringify(text)})`)
+      await settle(100)
+    }
+  }
+  await notesEl.locator('.rf-card-title').first().click()
+  await notesEl.getByText('First line from disk.').click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' Edited in Codeboard.')
+  await diskWhere((t) => t.includes('First line from disk. Edited in Codeboard.'), 'edit saved to the file')
+  assert.match(await notesDisk(), /^# Notes\n/, 'saved as Markdown')
+
+  // An outside write (an agent's Edit tool, another editor) reloads a card with no unsaved edits.
+  await settle(300)
+  await writeFile(notesPath, '# Notes\n\nChanged outside.\n')
+  await notesEl.getByText('Changed outside.').waitFor({ timeout: 5000 })
+  assert.equal(await notesEl.getByText('Edited in Codeboard').count(), 0)
+
+  // Unsaved edits + an outside write → Reload / Keep mine.
+  await notesEl.getByText('Changed outside.').click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' Mine')
+  await writeFile(notesPath, '# Notes\n\nTheirs.\n')
+  await notesEl.getByText('Changed on disk while you were editing.').waitFor({ timeout: 5000 })
+  await shot('file-conflict')
+  assert.match(await notesDisk(), /Theirs/, 'a conflicted card does not overwrite the file on its own')
+  await notesEl.getByRole('button', { name: 'Keep mine' }).click()
+  await diskWhere((t) => t.includes('Changed outside. Mine'), 'Keep mine wrote the card’s text')
+  await settle(300)
+  await writeFile(notesPath, '# Notes\n\nTheirs again.\n')
+  await notesEl.getByText('Theirs again.').waitFor({ timeout: 5000 })
+
+  // Renaming the card renames its file.
+  await notesEl.locator('.rf-card-head').click({ button: 'right' })
+  await page.getByRole('menuitem', { name: 'Rename…' }).or(page.getByRole('button', { name: 'Rename…' })).first().click()
+  await page.getByRole('dialog').getByLabel('Name').fill('meeting notes')
+  await page.getByRole('dialog').getByRole('button', { name: 'Rename' }).click()
+  b = await boardWhere((x) => cardOfBoard(x, notes.id)?.props?.file === 'meeting notes.md', 'card points at the renamed file')
+  assert.equal(cardOfBoard(b, notes.id).title, 'meeting notes')
+  assert.ok(existsSync(join(repoPath, 'meeting notes.md')) && !existsSync(notesPath), 'file renamed on disk')
+  await notesEl.getByText('Theirs again.').waitFor()
+
+  // A missing file shows "File missing" with Relink instead of the card disappearing.
+  await rm(join(repoPath, 'meeting notes.md'))
+  await notesEl.getByText('File missing').waitFor({ timeout: 5000 })
+  await notesEl.getByRole('button', { name: /Relink/ }).waitFor()
+  await writeFile(join(repoPath, 'meeting notes.md'), 'Back again.\n')
+  await notesEl.getByText('Back again.').waitFor({ timeout: 5000 })
+
+  // New ▸ Sheet makes an .xlsx in .codeboard/files/ and shows the grid; a PDF opens in the built-in viewer.
+  await addFromMenu(320, 320, 'Sheet')
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'sheet'), 'sheet created from add menu')
+  const sheetCard = b.cards.find((c) => c.kind === 'sheet')
+  assert.equal(sheetCard.props?.file, '.codeboard/files/Untitled sheet.xlsx')
+  assert.ok(existsSync(join(repoPath, '.codeboard', 'files', 'Untitled sheet.xlsx')))
+  await cardById(sheetCard.id).locator('.sheet-grid canvas').first().waitFor({ timeout: 30_000 })
+  await shot('sheet-card')
+
+  const pdfPath = join(repoPath, 'paper.pdf')
+  await writeFile(pdfPath, TINY_PDF)
+  await stubOpenDialog([pdfPath])
+  await addFromMenu(320, 320, 'Open file')
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'pdf'), 'pdf opened as a card')
+  const pdfCard = b.cards.find((c) => c.kind === 'pdf')
+  const pdfFrame = cardById(pdfCard.id).locator('iframe.file-frame')
+  await pdfFrame.waitFor({ timeout: 10_000 })
+  assert.match(await pdfFrame.getAttribute('src'), /^codeboard-file:\/\/local\//)
+  await settle(1200)
+  await shot('pdf-card')
+
+  // A Word file opens in the docx editor, opening it doesn't rewrite it, and an edit is saved back as DOCX.
+  async function makeDocx(path, { styles = true } = {}) {
+    const z = new JSZip()
+    z.file('[Content_Types].xml', '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+    z.file('_rels/.rels', '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+    z.file('word/_rels/document.xml.rels', '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>')
+    // Word always writes styles.xml; without it SuperDoc can't export the document.
+    if (styles) z.file('word/styles.xml', '<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>')
+    z.file('word/document.xml', '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Contract terms</w:t></w:r></w:p><w:p><w:r><w:t>Paid monthly.</w:t></w:r></w:p></w:body></w:document>')
+    await writeFile(path, await z.generateAsync({ type: 'nodebuffer' }))
+    return readFile(path)
+  }
+  async function openDocx(path, file, before) {
+    await stubOpenDialog([path])
+    await addFromMenu(320, 320, 'Open file')
+    const board = await boardWhere((x) => x.cards.some((c) => c.props?.file === file), `${file} opened as a card`)
+    const card = board.cards.find((c) => c.props?.file === file)
+    assert.equal(card.kind, 'docx')
+    const el = cardById(card.id)
+    await el.locator('.docx-page').getByText('Paid monthly.').first().waitFor({ timeout: 30_000 })
+    await settle(2000)
+    assert.ok((await readFile(path)).equals(before), `opening ${file} does not rewrite it`)
+    await el.locator('.rf-card-title').first().click()
+    await el.locator('.docx-page').getByText('Paid monthly.').first().click()
+    await page.keyboard.press('End')
+    await page.keyboard.type(' Net 30.')
+    return el
+  }
+  const docxXml = (path) => readFile(path).then((buf) => JSZip.loadAsync(buf)).then((z) => z.file('word/document.xml')?.async('string')).catch(() => '')
+  const docxPath = join(repoPath, 'terms.docx')
+  const docxBefore = await makeDocx(docxPath)
+  await openDocx(docxPath, 'terms.docx', docxBefore)
+  {
+    const until = Date.now() + 10_000
+    for (;;) {
+      const xml = await docxXml(docxPath)
+      if (xml && xml.includes('Net 30.') && xml.includes('Contract terms')) break
+      if (Date.now() > until) throw new Error('docx edit never reached the file')
+      await settle(200)
+    }
+  }
+  assert.ok(!(await readFile(docxPath)).equals(docxBefore))
+  await shot('docx-card')
+
+  // If the editor can't export a file it must say so, not write the old bytes back over the edit.
+  const brokenPath = join(repoPath, 'broken.docx')
+  const brokenBefore = await makeDocx(brokenPath, { styles: false })
+  const errorsBefore = errors.length
+  const brokenEl = await openDocx(brokenPath, 'broken.docx', brokenBefore)
+  await brokenEl.getByRole('alert').getByText(/Couldn't save: the Word editor couldn't write this file/).waitFor({ timeout: 10_000 })
+  assert.ok((await readFile(brokenPath)).equals(brokenBefore), 'a failed export leaves the file as it was')
+  // SuperDoc logs the export failure to the console; that one is expected.
+  const exportErrors = errors.splice(errorsBefore)
+  assert.ok(exportErrors.every((e) => /reading 'elements'/.test(e)), `unexpected errors: ${exportErrors.join('; ')}`)
+
   // 8. Restart Electron and verify board persistence.
   await app.close()
   // Quitting stops the device hub and removes its record.
   assert.equal(existsSync(join(data, 'devices', 'hub.json')), false, 'device hub stopped on quit')
   await launch()
   await cardById(mainId).waitFor({ timeout: 10_000 })
+  // File cards come back pointing at their files, with the text read from disk.
+  await cardById(notes.id).getByText('Back again.').waitFor({ timeout: 10_000 })
+  assert.equal(cardOfBoard(await readBoard(), notes.id).body, '')
   assert.equal(await page.locator('.react-flow__edge').count(), 0, 'zero edges after restart')
   assert.deepEqual(errors, [], `unexpected console/page errors: ${errors.join('; ')}`)
   console.log('ALL DESKTOP CHECKS PASSED')

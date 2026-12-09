@@ -1,9 +1,13 @@
-// Built-in HTML Element card: sandboxed live mini-app with window.codeboard API and inline code editor.
+// Built-in HTML Element card: sandboxed live mini-app with window.codeboard API and inline code editor. Its source is
+// .codeboard/elements/<id>/index.html (the real copy; board.json keeps none of it).
 import React, { useEffect, useState } from 'react'
 import { Code2, Eye, MessageSquarePlus, Save } from 'lucide-react'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
+import { boardStore } from '../bridge'
+import { CodeEditor } from '../code-editor'
 import { ElementFrame } from '../element-frame'
+import { FileDocBanner, textIO, useFileDoc } from '../file-doc'
 
 function HtmlHeaderActions({ card, showCode, onToggleCode, actions }: CardHeaderProps) {
   return (
@@ -31,26 +35,42 @@ function HtmlHeaderActions({ card, showCode, onToggleCode, actions }: CardHeader
   )
 }
 
+/** Absolute path of the element's index.html (the real copy of its source). */
+function useElementPath(projectId: string, cardId: string): string | undefined {
+  const [abs, setAbs] = useState<string | undefined>(undefined)
+  useEffect(() => {
+    if (!boardStore.available()) return
+    let alive = true
+    void boardStore
+      .elementAbsPath(projectId, cardId)
+      .then((p) => alive && setAbs(p))
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [projectId, cardId])
+  return abs
+}
+
 function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeSaved, actions }: CardBodyProps) {
-  const [codeDraft, setCodeDraft] = useState(card.body)
+  const abs = useElementPath(board.projectId, card.id)
+  const doc = useFileDoc(abs, textIO)
   const [reload, setReload] = useState(0)
   const scrollCls = `nodrag${active ? ' nowheel' : ''}`
-
-  useEffect(() => {
-    setCodeDraft(card.body)
-  }, [card.body, card.updatedAt])
+  // The widget reruns when its file changes on disk (an agent edited it), but not on load.
+  const reloadToken = reload + Math.max(0, doc.version - 1)
 
   return (
     <div className="element-stage" aria-label={card.title}>
       {showCode ? (
         <div className={`code-editor-wrap ${scrollCls}`}>
           <div className="code-editor-bar">
-            <span>{card.htmlFile || `.codeboard/elements/${card.id}/index.html`}</span>
+            <span title={abs}>{card.htmlFile || `.codeboard/elements/${card.id}/index.html`}</span>
             <button
               type="button"
               className="action"
               onClick={() => {
-                void actions.saveHtmlSource(card.id, codeDraft).then(() => {
+                void doc.flush().then(() => {
                   setReload((n) => n + 1)
                   onCodeSaved()
                 })
@@ -59,13 +79,10 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
               <Save size={13} /> Save & run
             </button>
           </div>
-          <textarea
-            className="code-editor"
-            aria-label="HTML element source"
-            spellCheck={false}
-            value={codeDraft}
-            onChange={(e) => setCodeDraft(e.target.value)}
-          />
+          <FileDocBanner doc={doc} absPath={abs} />
+          {doc.status === 'ready' && doc.content !== undefined && (
+            <CodeEditor value={doc.content} version={doc.version} ext="html" editable={active} label="HTML element source" onChange={doc.change} />
+          )}
         </div>
       ) : (
         <div className={`rf-html-preview${isCanvasDragging ? ' no-pointer' : ''}`}>
@@ -73,7 +90,7 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
             projectId={board.projectId}
             artifact={card}
             interactive={active && !isCanvasDragging}
-            reloadToken={reload}
+            reloadToken={reloadToken}
             className="el-iframe-full"
             onContextUpdate={(ctx) => actions.updateLiveContext(card.id, ctx)}
             onStatusUpdate={(st) => actions.updateCardStatus?.(card.id, st)}
