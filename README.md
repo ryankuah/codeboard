@@ -72,3 +72,7 @@ npm start
 `npm test` runs the unit tests, and `npm run demo` re-records the demo above from the real app (needs ffmpeg).
 
 </details>
+
+## License
+
+Codeboard is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
