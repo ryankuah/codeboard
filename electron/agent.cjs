@@ -799,6 +799,11 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
     }
   }
 
+  const normalizeDevice = (d) =>
+    d && typeof d.id === 'string' && (d.platform === 'ios' || d.platform === 'android')
+      ? { id: d.id, platform: d.platform, name: typeof d.name === 'string' ? d.name : '' }
+      : null
+
   const startTurn = (th, message, connection, planDir, opts = {}) => {
     if (!PROVIDERS.some(p => p.id === connection?.provider)) throw new Error('Add an agent connection first.')
     const conn = connection
@@ -810,6 +815,8 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
     if (opts.readOnly !== undefined) th.readOnly = Boolean(opts.readOnly)
     if (opts.projectId) th.projectId = opts.projectId
     if (opts.cardThreadId) th.cardThreadId = opts.cardThreadId
+    // The device the thread drives through agent-device (latest device card referenced in the thread).
+    if (opts.device !== undefined) th.device = normalizeDevice(opts.device)
 
     const ordinal = ++th.runs
     const runId = `run:thread:${th.id}:ordinal:${ordinal}`
@@ -825,6 +832,7 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
       projectId: th.projectId || '',
       threadId: th.cardThreadId || '',
       codebasePath: th.planDir || '',
+      device: th.device || null,
     }) ?? null
 
     runtimeFor(conn.provider)
@@ -999,6 +1007,7 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
               readOnly: th.readOnly,
               projectId: th.projectId,
               cardThreadId: th.cardThreadId,
+              device: args.device,
             }),
           }
         }
@@ -1031,6 +1040,7 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
               readOnly: args.readOnly,
               projectId: args.projectId ? String(args.projectId) : th.projectId,
               cardThreadId: args.cardThreadId ? String(args.cardThreadId) : th.cardThreadId,
+              device: args.device,
             }),
           }
         }

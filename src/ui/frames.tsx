@@ -46,6 +46,10 @@ export type FrameActions = {
   pickupCard?(cardId: string): void
   /** Open a localhost or web URL in a new browser card on the board. */
   openBrowserUrl?(url: string, nearCardId?: string): void
+  /** Save a PNG data URL as a board asset and attach it as an image subcard of `parentId`. */
+  addImageCard?(parentId: string, dataUrl: string, title: string): void
+  /** Open Settings at a section (e.g. 'devices'). */
+  openSettings?(section?: 'providers' | 'secrets' | 'devices'): void
   /** Open a thread referencing this HTML panel (from "Ask agent about this"). */
   askAboutCard?(cardId: string): void
   focusFrame(frameId: string, refs?: MessageRef[]): void

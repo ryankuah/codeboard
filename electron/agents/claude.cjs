@@ -385,7 +385,13 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
         }
       }
 
-      const mcpServers = mcpConfig?.mcpServerEntry ? { codeboard: mcpConfig.mcpServerEntry } : undefined
+      const mcpServerMap = {}
+      if (mcpConfig?.mcpServerEntry) mcpServerMap.codeboard = mcpConfig.mcpServerEntry
+      // Extra stdio servers, e.g. agent-device pinned to the simulator the thread references.
+      for (const extra of mcpConfig?.extraServers || []) {
+        mcpServerMap[extra.name] = { type: 'stdio', command: extra.command, args: extra.args || [], env: extra.env || {} }
+      }
+      const mcpServers = Object.keys(mcpServerMap).length ? mcpServerMap : undefined
       const options = {
         cwd,
         env: envForCli(),

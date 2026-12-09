@@ -8,6 +8,7 @@
 // - Persistence across app restart
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -355,8 +356,88 @@ try {
     srv.close()
   }
 
+  // 7b. Device card from the add menu: tooling-missing state links to Settings → Devices; otherwise pick a booted
+  //     simulator, stream it, press Home, screenshot it, and drag the card into a thread so its agent drives that device.
+  await addFromMenu(300, 300, 'Device')
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'device'), 'device card created')
+  const devCard = b.cards.find((c) => c.kind === 'device')
+  const devEl = cardById(devCard.id)
+  await devEl.getByText(/Choose a device|Device tooling is missing/).first().waitFor({ timeout: 60_000 })
+  if (await devEl.getByText('Device tooling is missing').count()) {
+    await devEl.getByRole('button', { name: /Settings → Devices/ }).click()
+    await page.getByRole('tab', { name: 'Devices', selected: true }).waitFor()
+    await page.keyboard.press('Escape')
+    console.log('device tooling missing on this machine: checked the missing state only')
+  } else {
+    await devEl.getByRole('option').first().waitFor({ timeout: 30_000 })
+    const booted = devEl.locator('.device-row:has(.device-row-booted)').first()
+    if (!(await booted.count())) {
+      console.log('no booted simulator: checked the device picker only')
+    } else {
+      const deviceName = (await booted.locator('.device-row-name').innerText()).trim()
+      await booted.click()
+      await devEl.locator('.device-stream[data-streaming="true"]').waitFor({ timeout: 60_000 })
+      await shot('device-live')
+      b = await readBoard()
+      const devProps = cardOfBoard(b, devCard.id).props
+      assert.equal(devProps.deviceName, deviceName, 'card remembers the chosen device')
+      assert.equal(devProps.platform, 'ios')
+      // Stays mounted: hiding the subcard bar or moving the card keeps the same <img> stream element.
+      await page.evaluate((id) => { window.__devImg = document.querySelector(`.rf-card[data-frame-id="${id}"] .device-frame`) }, devCard.id)
+      await devEl.getByRole('button', { name: 'Home' }).click()
+      await devEl.getByRole('button', { name: 'Screenshot' }).click()
+      await boardWhere((x) => x.cards.some((c) => c.kind === 'image' && c.parentId === devCard.id), 'screenshot attached as image subcard')
+      assert.equal(await page.evaluate((id) => document.querySelector(`.rf-card[data-frame-id="${id}"] .device-frame`) === window.__devImg, devCard.id), true, 'stream element survives subcard changes')
+
+      // Drag the device card into a fresh thread → composer chip naming the device → agent gets agent-device for it.
+      await addFromMenu(260, 200, 'Thread')
+      await settle(250)
+      const devThreadId = await page.locator('.rf-thread-card[data-active="true"]').getAttribute('data-frame-id')
+      const head = await devEl.locator('.rf-card-head').boundingBox()
+      const target = await cardById(devThreadId).locator('.card-main-col').boundingBox()
+      const grabX = await page.evaluate(({ id, y, x0, x1 }) => {
+        for (let x = x0 + 40; x < x1; x += 12) {
+          const el = document.elementFromPoint(x, y)
+          if (el?.closest('.rf-card-head') && el.closest('.rf-card')?.getAttribute('data-frame-id') === id && !el.closest('button')) return x
+        }
+        return null
+      }, { id: devCard.id, y: head.y + 14, x0: head.x, x1: head.x + head.width - 8 })
+      assert.ok(grabX && target, 'device header and thread visible')
+      await page.mouse.move(grabX, head.y + 14)
+      await page.mouse.down()
+      await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 12 })
+      await settle(150)
+      await page.mouse.up()
+      await cardById(devThreadId).locator('.composer-refs').getByText(devProps.deviceName).waitFor({ timeout: 5000 })
+      await send(cardById(devThreadId), 'Open Settings on the simulator')
+      await idle()
+      b = await boardWhere((x) => {
+        const t = cardOfBoard(x, devThreadId)
+        return (t?.props?.messages ?? []).some((m) => m.refs?.some((r) => r.device?.id === devProps.deviceId))
+      }, 'device ref saved on the message')
+      const reply = (cardOfBoard(b, devThreadId).props.messages ?? []).find((m) => m.role === 'agent')
+      const notice = (reply?.items ?? []).find((it) => it.id === 'mcp-server:agent_device')
+      assert.ok(notice, 'agent got the agent_device MCP server')
+      assert.equal(notice.detail, `ios ${devProps.deviceId}`, 'agent-device is pinned to the watched simulator')
+      await shot('device-thread')
+    }
+  }
+
+  // Settings → Devices shows tool versions and hub status.
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('tab', { name: 'Devices' }).click()
+  await page.getByText('Device hub', { exact: true }).waitFor({ timeout: 15_000 })
+  await page.getByText('expo-device-hub', { exact: true }).waitFor()
+  await page.getByText('v0.26.1').waitFor()
+  await page.getByRole('switch', { name: 'Let agents drive devices' }).waitFor()
+  await shot('settings-devices')
+  await page.keyboard.press('Escape')
+  await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'hidden' })
+
   // 8. Restart Electron and verify board persistence.
   await app.close()
+  // Quitting stops the device hub and removes its record.
+  assert.equal(existsSync(join(data, 'devices', 'hub.json')), false, 'device hub stopped on quit')
   await launch()
   await cardById(mainId).waitFor({ timeout: 10_000 })
   assert.equal(await page.locator('.react-flow__edge').count(), 0, 'zero edges after restart')

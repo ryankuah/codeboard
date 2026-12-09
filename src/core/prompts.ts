@@ -55,6 +55,16 @@ function pointerForRef(ref: MessageRef & { absPath?: string }): string {
     return lines.join('\n')
   }
   const ck = refCardKind(ref) ?? 'doc'
+  if (ck === 'device' && ref.device) {
+    const platform = ref.device.platform === 'ios' ? 'iOS simulator' : 'Android emulator'
+    return [
+      `<context kind="device" id="${ref.id}">`,
+      `title: ${ref.title}`,
+      `device: ${ref.device.name ? `${ref.device.name} ` : ''}(${platform}, id ${ref.device.id})`,
+      'The user is watching this device live on the board. The agent_device MCP tools are bound to it, so drive it with them when the task needs the device.',
+      '</context>',
+    ].join('\n')
+  }
   const toolCall =
     ck === 'thread'
       ? `thread_read({"id":${JSON.stringify(ref.id)}})`

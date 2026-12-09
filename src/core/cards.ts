@@ -2,7 +2,7 @@
 // Kept React-free so core model, runner, prompts, and Node unit tests can share one source of truth.
 import { toDocHtml } from './html.ts'
 import type { BrowserProps, Card, CardKind, Message, ThreadProps } from './model.ts'
-import { terminalPropsOf, threadPropsOf } from './model.ts'
+import { devicePropsOf, terminalPropsOf, threadPropsOf } from './model.ts'
 import { transcript } from './prompts.ts'
 import type { PromptArtifact, PromptRef } from './prompts.ts'
 
@@ -14,6 +14,7 @@ export const DEFAULT_BROWSER_W = 960
 export const DEFAULT_BROWSER_MOBILE_W = 410
 export const DEFAULT_TERMINAL_W = 640
 export const DEFAULT_DEVTOOLS_W = 540
+export const DEFAULT_DEVICE_W = 420
 
 export type BrowserContextSnapshot = {
   url: string
@@ -490,6 +491,30 @@ registerCardCore({
   },
   async resolveRefContext(_host, _projectId, c) {
     return { kind: 'card', cardKind: 'devtools', artifactKind: 'devtools', title: c.title }
+  },
+  formatAttachedPrompt() {
+    return []
+  },
+})
+
+registerCardCore({
+  kind: 'device',
+  label: 'Device',
+  idPrefix: 'dv',
+  defaultWidth: DEFAULT_DEVICE_W,
+  defaultChildWidth: DEFAULT_DEVICE_W,
+  deleteLabel: 'Delete device card…',
+  prepareCreate(spec) {
+    // Phones are tall: start the card at a phone-ish height.
+    return { body: '', props: spec.props ?? {}, cardH: 780 }
+  },
+  async resolveAttachedContext(_host, _projectId, c) {
+    return { kind: 'device', title: c.title }
+  },
+  async resolveRefContext(_host, _projectId, c) {
+    const p = devicePropsOf(c)
+    const content = p.deviceId ? `${p.deviceName ?? 'Device'} (${p.platform}, id ${p.deviceId})` : 'No device chosen yet.'
+    return { kind: 'card', cardKind: 'device', artifactKind: 'device', title: c.title, content }
   },
   formatAttachedPrompt() {
     return []

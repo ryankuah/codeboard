@@ -52,3 +52,13 @@ contextBridge.exposeInMainWorld('terminal', {
     return () => ipcRenderer.removeListener('terminal:event', listener)
   },
 })
+
+contextBridge.exposeInMainWorld('devices', {
+  call: (op, args) => ipcRenderer.invoke('devices', String(op), args ?? {}),
+  onEvent: (cb) => {
+    if (typeof cb !== 'function') return () => {}
+    const listener = (_event, payload) => cb(payload)
+    ipcRenderer.on('devices:event', listener)
+    return () => ipcRenderer.removeListener('devices:event', listener)
+  },
+})

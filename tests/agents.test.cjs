@@ -137,3 +137,21 @@ test('fake-agent emits full trace items, handles approval respondRequest, native
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('Codex MCP elicitation answers: accept with empty form, persistence choices, decline, url and required fields', () => {
+  const { mcpElicitationResponse } = require('../electron/agents/codex.cjs')
+  // The shape Codex sends before an MCP tool call (codex_approval_kind "mcp_tool_call").
+  const toolCall = { mode: 'form', message: 'Allow the agent_device MCP server to run tool "open"?', requestedSchema: { type: 'object', properties: {} }, _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] } }
+  assert.deepEqual(mcpElicitationResponse(toolCall, 'accept'), { action: 'accept', content: {} })
+  assert.deepEqual(mcpElicitationResponse(toolCall, 'acceptForSession'), { action: 'accept', _meta: { persist: 'session' }, content: {} })
+  assert.deepEqual(mcpElicitationResponse(toolCall, 'decline'), { action: 'decline' })
+  // URL elicitations are never accepted here: cancel leaves no saved decision.
+  assert.deepEqual(mcpElicitationResponse({ mode: 'url' }, 'accept'), { action: 'cancel' })
+  // Enum choices pick the once / session option; an unanswerable required field cancels.
+  const form = { mode: 'form', requestedSchema: { properties: { choice: { enum: ['allow_once', 'allow_for_session', 'deny'] } }, required: ['choice'] } }
+  assert.deepEqual(mcpElicitationResponse(form, 'accept'), { action: 'accept', content: { choice: 'allow_once' } })
+  assert.deepEqual(mcpElicitationResponse(form, 'acceptForSession'), { action: 'accept', _meta: { persist: 'session' }, content: { choice: 'allow_for_session' } })
+  const required = { mode: 'form', requestedSchema: { properties: { reason: { type: 'string' } }, required: ['reason'] } }
+  assert.deepEqual(mcpElicitationResponse(required, 'accept'), { action: 'cancel' })
+})
+

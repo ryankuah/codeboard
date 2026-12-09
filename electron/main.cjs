@@ -7,8 +7,10 @@ const { createBrowserMcpServer } = require('./browser-mcp.cjs')
 const { serveFiles } = require('./files.cjs')
 const { registerAssets, serveAssets, BOARD_SCHEME } = require('./assets.cjs')
 const { serveTerminal, terminalOps } = require('./terminal.cjs')
+const { createDeviceManager, registerDeviceScheme, serveDevices } = require('./devices.cjs')
 
 registerAssets()
+registerDeviceScheme()
 
 app.setName('Codeboard')
 if (process.env.CODEBOARD_DATA_DIR) {
@@ -85,8 +87,22 @@ const mcpBoardBridge = {
 }
 
 const browserMcp = createBrowserMcpServer(browserOps, { boardBridge: mcpBoardBridge })
+const devices = createDeviceManager({
+  stateDir: path.join(app.getPath('userData'), 'devices'),
+  emit: (payload) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('devices:event', payload)
+    }
+  },
+})
 const mcpDeps = {
-  getMcpConfig: (ctx) => browserMcp.getConfig(ctx),
+  getMcpConfig: (ctx) => {
+    const base = browserMcp.getConfig(ctx)
+    // A thread that references a device card gets agent-device's MCP server, pinned to that device.
+    const agentDevice = ctx?.device ? devices.agentMcpServer({ threadId: ctx.threadId, device: ctx.device }) : null
+    if (!agentDevice) return base
+    return { ...(base || {}), extraServers: [agentDevice] }
+  },
   emitAgentEvent: (payload) => {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send('agent:event', payload)
@@ -116,7 +132,16 @@ ipcMain.handle('agent', async (_event, op, args) => {
   }
 })
 
-app.on('before-quit', () => {
+// Quit waits for the device hub to stop (SIGTERM, then SIGKILL after a grace period) so it never outlives the app.
+let hubStoppedForQuit = false
+app.on('before-quit', (event) => {
+  if (!hubStoppedForQuit && devices._hubState()) {
+    event.preventDefault()
+    hubStoppedForQuit = true
+    void devices.stopHub().catch(() => devices.stopHubNow()).finally(() => app.quit())
+    return
+  }
+  devices.stopHubNow()
   agent.close()
   terminalOps.disposeAll()
   void browserMcp.stop()
@@ -128,6 +153,9 @@ app.whenReady().then(() => {
   serveBrowser()
   serveTerminal()
   serveAssets()
+  serveDevices(devices)
+  // Stop a hub left behind by a crashed previous run (checked by PID, start time and command line).
+  void devices.reapStaleHub().catch(() => {})
   void browserMcp.start().catch(() => {})
   const canUpdate = app.isPackaged && process.platform === 'darwin'
   const check = canUpdate && require('./updates.cjs').createUpdates(

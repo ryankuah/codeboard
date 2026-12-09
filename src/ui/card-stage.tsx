@@ -34,6 +34,7 @@ import {
   cardNodeWidth,
   cardOf,
   childrenOf,
+  deviceRefOf,
   hasRunningDescendant,
   isRunning,
   isThreadCard,
@@ -112,6 +113,7 @@ const PANEL_DIRS: ResizeDir[] = ['e', 's', 'se']
 
 function makeCardRef(c: Card): MessageRef {
   const ck = cardKind(c)
+  const device = ck === 'device' ? deviceRefOf(c) : undefined
   return {
     kind: 'card',
     id: c.id,
@@ -119,6 +121,7 @@ function makeCardRef(c: Card): MessageRef {
     cardKind: ck,
     artifactKind: ck,
     ...(c.asset ? { asset: c.asset } : {}),
+    ...(device ? { device } : {}),
   }
 }
 

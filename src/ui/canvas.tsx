@@ -40,6 +40,7 @@ import {
   rootCards,
   rootOfCard,
   threadCards,
+  deviceRefOf,
 } from '../core/model'
 import { DrawingNode } from './board-nodes'
 import type { CardRect, CodeboardNode } from './board-nodes'
@@ -898,7 +899,8 @@ function BoardFlow(props: CanvasProps) {
       const c = cardOf(board, id)
       if (c && !c.archived) {
         const ck = cardKind(c)
-        refs.push({ kind: 'card', id: c.id, title: c.title, cardKind: ck, artifactKind: ck, asset: c.asset })
+        const device = ck === 'device' ? deviceRefOf(c) : undefined
+        refs.push({ kind: 'card', id: c.id, title: c.title, cardKind: ck, artifactKind: ck, asset: c.asset, ...(device ? { device } : {}) })
         const root = rootOfCard(board, c)
         anchor = { x: root.x + cardNodeWidth(root) + GAP_X, y: root.y }
       }

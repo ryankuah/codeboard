@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronUp, KeyRound, Plus, RefreshCw, Search, Settings2, Star, Trash2 } from 'lucide-react'
+import { Check, ChevronUp, KeyRound, Plus, RefreshCw, Search, Settings2, Smartphone, Star, Trash2 } from 'lucide-react'
 import { PROVIDER_DEFAULTS, THINKING_OPTIONS } from '../core/connections'
 import type { Connection, ProviderKind, ProviderModel, ProviderStatus, ThinkingLevel } from '../core/connections'
 import { boardStore } from './bridge'
+import { DeviceSettingsPanel } from './device-settings'
 
 const PROVIDERS: ProviderKind[] = ['codex', 'claude', 'antigravity']
 const CUSTOM_MODEL = '__custom__'
@@ -597,6 +598,7 @@ export function ConnectionPanel({
  * right pane edits binary path, default model, default effort, sign-in/reconnect, and model visibility/favorites.
  */
 export function ConnectionsModal({
+  initialSection,
   connections,
   activeId,
   providers,
@@ -609,6 +611,7 @@ export function ConnectionsModal({
   onRemove,
   onRefresh,
 }: {
+  initialSection?: 'providers' | 'secrets' | 'devices'
   connections: Connection[]
   activeId: string
   providers: ProviderStatus[]
@@ -621,7 +624,7 @@ export function ConnectionsModal({
   onRemove: (id: string) => void
   onRefresh?: () => Promise<void>
 }) {
-  const [section, setSection] = useState<'providers' | 'secrets'>('providers')
+  const [section, setSection] = useState<'providers' | 'secrets' | 'devices'>(initialSection ?? 'providers')
   const [selectedKey, setSelectedKey] = useState<string>(() => activeId || connections[0]?.id || 'slot:codex')
   const [refreshing, setRefreshing] = useState(false)
   const [modelFilter, setModelFilter] = useState('')
@@ -772,6 +775,9 @@ export function ConnectionsModal({
         </button>
         <button type="button" role="tab" aria-selected={section === 'secrets'} className={section === 'secrets' ? 'on' : ''} onClick={() => setSection('secrets')}>
           <KeyRound size={13} /> Secrets
+        </button>
+        <button type="button" role="tab" aria-selected={section === 'devices'} className={section === 'devices' ? 'on' : ''} onClick={() => setSection('devices')}>
+          <Smartphone size={13} /> Devices
         </button>
         {section === 'providers' && onRefresh && (
           <button type="button" className="settings-refresh-btn" onClick={() => void triggerRefresh()} disabled={refreshing} title="Check installed CLIs, versions, and sign-in status">
@@ -1089,6 +1095,8 @@ export function ConnectionsModal({
             )}
           </div>
         </div>
+      ) : section === 'devices' ? (
+        <DeviceSettingsPanel />
       ) : (
         <div className="secrets-panel">
           <p className="connection-hint">

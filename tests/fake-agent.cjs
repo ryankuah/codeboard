@@ -233,6 +233,12 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
         return
       }
 
+      // Report extra MCP servers (agent-device pinned to a referenced simulator) so tests can see the wiring.
+      for (const extra of getMcpConfig?.(ctx)?.extraServers || []) {
+        const pin = extra.env?.AGENT_DEVICE_CONFIG ? (() => { try { return JSON.parse(fs.readFileSync(extra.env.AGENT_DEVICE_CONFIG, 'utf8')).devicePin } catch { return null } })() : null
+        emitItem({ id: `mcp-server:${extra.name}`, kind: 'notice', noticeKind: 'info', title: `MCP server ${extra.name}`, detail: pin ? `${pin.platform} ${pin.udid || pin.serial}` : '' })
+      }
+
       const refNote = parsed.refs.length
         ? `Using ${parsed.refs.length} referenced item(s) (${parsed.refs.map((r) => r.title || r.id).join(', ')}). `
         : ''
@@ -472,10 +478,13 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
           forkedFrom: typeof args.sessionId === 'string' && args.sessionId.startsWith('fake-fork-') ? args.sessionId : '',
         }
         threads.set(id, th)
+        // The device the thread drives sticks to the thread, like the real bridge.
+        if (args.device !== undefined) th.device = args.device || null
         const ctx = {
           projectId: String(args.projectId || ''),
           threadId: String(args.cardThreadId || ''),
           codebasePath: String(args.planDir || ''),
+          device: th.device || null,
         }
         return { ok: true, value: queueRun(th, String(args.message || ''), args.connection, ctx) }
       }

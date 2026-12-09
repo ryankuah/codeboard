@@ -40,6 +40,7 @@ import {
   cardNodeWidth,
   cardOf,
   childrenOf,
+  deviceRefOf,
   emptyBoard,
   forksOfThread,
   htmlCards,
@@ -405,4 +406,20 @@ test('structured trace items upsert, append deltas, resolve requests, track usag
   assert.equal((msg.items![1] as { output?: string }).output, 'line1\nline2')
   assert.equal((msg.items![1] as { status: string }).status, 'failed', 'unfinished tool settles as failed')
   assert.equal((msg.items![2] as { status: string }).status, 'resolved')
+})
+
+test('device cards: phone-height card, device ref from props, and a pointer that names the watched device', () => {
+  let b: Board = emptyBoard('p1')
+  const r = addCard(b, { kind: 'device', title: 'Device', x: 0, y: 0 })
+  b = r.board
+  const card = cardOf(b, r.id)!
+  assert.equal(card.cardH, 780)
+  assert.equal(deviceRefOf(card), undefined, 'no device chosen yet')
+  const chosen = { ...card, props: { deviceId: '8451610C-0802-40CA-B468-006C96FD2EEB', platform: 'ios', deviceName: 'iPhone 17' } }
+  const ref = deviceRefOf(chosen)
+  assert.deepEqual(ref, { id: '8451610C-0802-40CA-B468-006C96FD2EEB', platform: 'ios', name: 'iPhone 17' })
+  const msg = formatUserTurnMessage({ message: 'Open Settings', refs: [{ kind: 'card', id: r.id, title: 'iPhone 17', cardKind: 'device', device: ref }] })
+  assert.match(msg, /<context kind="device" id="dv-/)
+  assert.match(msg, /device: iPhone 17 \(iOS simulator, id 8451610C-0802-40CA-B468-006C96FD2EEB\)/)
+  assert.match(msg, /agent_device MCP tools are bound to it/)
 })

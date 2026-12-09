@@ -750,15 +750,25 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
   }
 
   function mcpServersForAcp(mcpConfig) {
-    if (!mcpConfig?.url || !mcpConfig?.token) return []
-    return [
-      {
+    const out = []
+    if (mcpConfig?.url && mcpConfig?.token) {
+      out.push({
         type: 'http',
         name: 'codeboard',
         url: mcpConfig.url,
         headers: [{ name: 'Authorization', value: `Bearer ${mcpConfig.token}` }],
-      },
-    ]
+      })
+    }
+    // ACP stdio servers carry no `type` and take env as name/value pairs.
+    for (const extra of mcpConfig?.extraServers || []) {
+      out.push({
+        name: extra.name,
+        command: extra.command,
+        args: extra.args || [],
+        env: Object.entries(extra.env || {}).map(([name, value]) => ({ name, value: String(value) })),
+      })
+    }
+    return out
   }
 
   async function ensureAcpSession(state, { sessionId, cwd, mcpConfig }) {

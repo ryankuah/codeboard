@@ -17,7 +17,7 @@ import {
 import type { BrowserContextSnapshot, TerminalContextSnapshot } from './cards.ts'
 import type { Connection, ProviderKind, Show, Started } from './connections.ts'
 import type { Board, MessageRef, TraceItem, TurnUsage } from './model.ts'
-import { cardOf, isThreadCard, refCardKind, threadPropsOf } from './model.ts'
+import { cardOf, deviceRefOf, isThreadCard, refCardKind, threadPropsOf } from './model.ts'
 import { formatUserTurnMessage, transcript } from './prompts.ts'
 
 export type AgentEvent =
@@ -54,6 +54,7 @@ export type AgentApi = {
     cardThreadId?: string
     sessionId?: string
     provider?: ProviderKind
+    device?: MessageRef['device'] | null
   }): Promise<Started>
   send(a: {
     thread: string
@@ -65,6 +66,7 @@ export type AgentApi = {
     projectId?: string
     cardThreadId?: string
     provider?: ProviderKind
+    device?: MessageRef['device'] | null
   }): Promise<Started>
   fork?(a: {
     provider: ProviderKind
@@ -417,6 +419,9 @@ export class Runner {
       changedFiles: new Set(),
     }
     this.active.set(replyId, entry)
+    // The device this thread drives: the latest device card referenced in it, as that card shows it now.
+    const lastDeviceRef = [...tp.messages.slice(0, idx)].reverse().flatMap((m) => [...(m.refs ?? [])].reverse()).find((r) => r.device)
+    const device = lastDeviceRef ? (deviceRefOf(cardOf(board, lastDeviceRef.id)) ?? lastDeviceRef.device ?? null) : null
     try {
       const started = tp.agentThread
         ? await agent.send({
@@ -429,6 +434,7 @@ export class Runner {
             connection,
             projectId,
             cardThreadId: threadId,
+            device,
           })
         : await agent.start({
             requestId: replyId,
@@ -441,6 +447,7 @@ export class Runner {
             cardThreadId: threadId,
             sessionId: forkedSessionId,
             provider: connection.provider,
+            device,
           })
       if (!this.active.has(replyId)) {
         void agent.cancel(started.threadId).catch(() => {})

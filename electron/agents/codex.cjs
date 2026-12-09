@@ -54,6 +54,42 @@ function formatCodexFileChangePatch(ch) {
   return ''
 }
 
+// ─── MCP elicitation answers (ported from T3 Code's CodexMcpElicitation.ts) ───
+function persistenceDecision(value) {
+  const v = String(value || '').toLowerCase()
+  if (v.includes('session')) return 'acceptForSession'
+  if (/always|permanent|forever|persistent/.test(v)) return 'acceptAlways'
+  return null
+}
+function elicitationFieldOptions(field) {
+  if (Array.isArray(field?.oneOf)) return field.oneOf.map((o) => ({ value: String(o.const), label: o.title }))
+  return (Array.isArray(field?.enum) ? field.enum : []).map((value, i) => ({ value: String(value), label: field.enumNames?.[i] }))
+}
+function isPersistenceField(key, field) {
+  return persistenceDecision(key) !== null || key.toLowerCase() === 'persist' || persistenceDecision(field?.title) !== null || persistenceDecision(field?.description) !== null
+}
+/** Codex's response to an MCP elicitation for a decision: accept | acceptForSession | acceptAlways | decline | cancel. */
+function mcpElicitationResponse(params, decision) {
+  if (decision === 'decline' || decision === 'cancel') return { action: decision }
+  if (params?.mode === 'url') return { action: 'cancel' }
+  const persist = decision === 'acceptForSession' ? 'session' : decision === 'acceptAlways' ? 'always' : undefined
+  const form = params?.requestedSchema && typeof params.requestedSchema === 'object' ? params.requestedSchema : undefined
+  const content = {}
+  for (const [key, field] of Object.entries(form?.properties || {})) {
+    const options = elicitationFieldOptions(field)
+    const chosen = options.find((o) =>
+      persist
+        ? persistenceDecision(o.value) === decision
+        : /^(?:once|accept|approve|allow)(?:[_\s-]*(?:once(?:[_\s-]*only)?|this[_\s-]*time))?$/i.test(o.value.trim()) && persistenceDecision(o.value) === null,
+    )
+    if (chosen) content[key] = chosen.value
+    else if (field?.type === 'boolean' && isPersistenceField(key, field)) content[key] = decision === 'acceptAlways'
+    else if (field?.default !== undefined && field?.default !== null) content[key] = field.default
+  }
+  if (Array.isArray(form?.required) && form.required.some((k) => !Object.hasOwn(content, k))) return { action: 'cancel' }
+  return { action: 'accept', ...(persist ? { _meta: { persist } } : {}), ...(form ? { content } : {}) }
+}
+
 function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
   let proc = null
   let rl = null
@@ -63,6 +99,8 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
   const pendingRpc = new Map() // rpcId -> { resolve, reject, timer }
   const activeTurns = new Map() // codexThreadId -> turn state
   const loadedThreads = new Set()
+  // MCP server set each loaded thread was started or resumed with; a change (e.g. a device referenced mid-thread) re-resumes it.
+  const threadMcpKeys = new Map()
   const usageBaselines = new Map() // codexThreadId -> cumulative totals
   const pendingUserRequests = new Map() // requestId -> { resolve, rpcId, method, codexThreadId }
 
@@ -80,6 +118,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
     proc = null
     initialized = null
     loadedThreads.clear()
+    threadMcpKeys.clear()
 
     const tail = stderrTail?.excerpt?.(400) || ''
     const detail = tail && !String(reason || '').includes(tail) ? `${reason || 'Codex app-server disconnected'}\n${tail}` : reason || 'Codex app-server disconnected'
@@ -278,9 +317,48 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
       return
     }
 
-    // Handle MCP elicitation requests (avoid saving "decline" permanently per CodexMcpElicitation quirk)
+    // MCP elicitations: Codex asks before MCP tool calls (codex_approval_kind "mcp_tool_call") this way.
     if (method === 'mcpServer/elicitation/request') {
-      respondServerRequest(rpcId, { action: 'cancel' }, turn?.logger)
+      if (!turn || params.mode === 'url') {
+        // Codeboard can't answer URL elicitations; `cancel` leaves no saved decision (a `decline` would persist).
+        respondServerRequest(rpcId, { action: 'cancel' }, turn?.logger)
+        return
+      }
+      const meta = params._meta && typeof params._meta === 'object' ? params._meta : {}
+      // Writable threads auto-approve like command and file approvals above (T3 does the same in full access).
+      if (!turn.readOnly && meta.codex_approval_kind === 'mcp_tool_call') {
+        respondServerRequest(rpcId, mcpElicitationResponse(params, 'accept'), turn.logger)
+        return
+      }
+      const requestId = `req-${crypto.randomUUID().slice(0, 8)}`
+      const toolName = meta.tool_title || meta.tool_name
+      turn.watchdog.pause()
+      turn.onItem?.({
+        id: `request:${requestId}`,
+        kind: 'request',
+        requestId,
+        requestKind: 'approval',
+        toolCategory: 'mcp',
+        title: toolName ? `Allow ${params.serverName || 'MCP'}: ${toolName}` : `Allow ${params.serverName || 'MCP server'}`,
+        detail: params.message ? String(params.message) : undefined,
+        options: [
+          { id: 'accept', label: 'Allow', decision: 'accept' },
+          { id: 'acceptForSession', label: 'Allow for session', decision: 'acceptForSession' },
+          { id: 'decline', label: 'Decline', decision: 'decline' },
+        ],
+        status: 'pending',
+        at: Date.now(),
+      })
+      pendingUserRequests.set(requestId, {
+        rpcId,
+        method,
+        codexThreadId: threadId,
+        resolve: (resp) => {
+          turn.watchdog.resume()
+          turn.watchdog.touch()
+          respondServerRequest(rpcId, mcpElicitationResponse(params, resp?.decision || 'decline'), turn.logger)
+        },
+      })
       return
     }
 
@@ -696,6 +774,9 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         },
       }
     }
+    for (const extra of mcpConfig?.extraServers || []) {
+      cfg.mcp_servers = { ...(cfg.mcp_servers || {}), [extra.name]: { command: extra.command, args: extra.args || [], env: extra.env || {} } }
+    }
     return cfg
   }
 
@@ -734,8 +815,12 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
       const sandbox = readOnly ? 'read-only' : 'workspace-write'
       const approvalPolicy = readOnly ? 'untrusted' : 'on-request'
       const config = threadConfigFor(mcpConfig)
+      const mcpKey = JSON.stringify(Object.keys(config.mcp_servers || {}).sort().map((k) => [k, config.mcp_servers[k].env || null]))
 
       let threadId = sessionId || ''
+      if (threadId && loadedThreads.has(threadId) && threadMcpKeys.has(threadId) && threadMcpKeys.get(threadId) !== mcpKey) {
+        loadedThreads.delete(threadId)
+      }
       if (!threadId) {
         const started = await rpc(
           'thread/start',
@@ -751,6 +836,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         threadId = started?.thread?.id || ''
         if (!threadId) throw new Error('Codex app-server did not return a thread id')
         loadedThreads.add(threadId)
+        threadMcpKeys.set(threadId, mcpKey)
       } else if (!loadedThreads.has(threadId)) {
         const resumeParams = {
           threadId,
@@ -771,6 +857,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
           }
         }
         loadedThreads.add(threadId)
+        threadMcpKeys.set(threadId, mcpKey)
       }
 
       return new Promise((resolve, reject) => {
@@ -903,4 +990,4 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
   }
 }
 
-module.exports = { createCodexAppServerRuntime }
+module.exports = { createCodexAppServerRuntime, mcpElicitationResponse }

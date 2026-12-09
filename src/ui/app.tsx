@@ -351,6 +351,7 @@ export function App() {
   const [connState, setConnState] = useState<ConnState>(loadConnections)
   const [providers, setProviders] = useState<ProviderStatus[]>([])
   const [connectionsOpen, setConnectionsOpen] = useState(false)
+  const [settingsSection, setSettingsSection] = useState<'providers' | 'secrets' | 'devices'>('providers')
   const [connecting, setConnecting] = useState('')
   const [connectionError, setConnectionError] = useState('')
   const setupId = useRef('')
@@ -907,6 +908,19 @@ export function App() {
     renameCard: (cardId, title) => {
       commit((b) => renameCard(b, cardId, title))
     },
+    addImageCard: (parentId, dataUrl, title) => {
+      if (!projectId || !boardStore.available()) return
+      void boardStore
+        .importAsset({ projectId, dataUrl, filename: `${title.replace(/[^\w.-]+/g, '-').slice(0, 60) || 'screenshot'}.png` })
+        .then((imported) => {
+          commit((b) => addCard(b, { kind: imported.kind, title, asset: imported.name, parentId, x: 0, y: 0 }).board)
+        })
+        .catch(() => {})
+    },
+    openSettings: (section) => {
+      setSettingsSection(section ?? 'providers')
+      setConnectionsOpen(true)
+    },
     requestExec,
     menu: setMenu,
     close: unfocus,
@@ -1169,7 +1183,7 @@ export function App() {
   }
   const sideFooter = (
     <div className="side-footer">
-      <button type="button" className="settings-btn" aria-label="Settings" onClick={() => setConnectionsOpen(true)}>
+      <button type="button" className="settings-btn" aria-label="Settings" onClick={() => { setSettingsSection('providers'); setConnectionsOpen(true) }}>
         <Settings size={15} />
         <span>Settings</span>
       </button>
@@ -1318,6 +1332,7 @@ export function App() {
         </div>
         {connectionsOpen && (
           <ConnectionsModal
+            initialSection={settingsSection}
             connections={connState.connections}
             activeId={connState.activeConnection}
             providers={providers}

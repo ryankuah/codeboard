@@ -14,10 +14,11 @@ type RawBridge = {
   onMcpRequest?: (cb: (payload: unknown) => void) => () => void
 }
 
-const raw = (name: 'board' | 'agent' | 'files' | 'browser' | 'terminal') =>
+type BridgeName = 'board' | 'agent' | 'files' | 'browser' | 'terminal' | 'devices'
+const raw = (name: BridgeName) =>
   (globalThis as Record<string, unknown>)[name] as RawBridge | undefined
 
-async function call<T>(name: 'board' | 'agent' | 'files' | 'browser' | 'terminal', op: string, args?: unknown): Promise<T> {
+async function call<T>(name: BridgeName, op: string, args?: unknown): Promise<T> {
   const b = raw(name)
   if (!b) throw new Error('Only available in the desktop app')
   const res = await b.call(op, args)
@@ -194,6 +195,69 @@ export const terminalBridge = {
     if (!b?.onEvent) return () => {}
     return b.onEvent((payload) => {
       if (payload && typeof payload === 'object' && 'type' in payload) cb(payload as TerminalEvent)
+    })
+  },
+}
+
+// ─── Devices (expo-device-hub via the main process; the hub URL and token never reach the page) ───
+
+export type DevicePlatform = 'ios' | 'android'
+export type DeviceInfo = {
+  id: string
+  name: string
+  version: string
+  platform: DevicePlatform
+  booted: boolean
+  supported: boolean
+  lastUsedAt: number
+}
+export type DeviceToolStatus = { name: string; version?: string; pinned?: string; installed: boolean }
+export type DeviceToolchain = {
+  ios: { available: boolean; detail: string; fix: string; developerDir?: string }
+  android: {
+    available: boolean
+    sdkPath: string
+    sdkSource: string
+    candidates: string[]
+    adb: { found: boolean; path: string; fix: string }
+    emulator: { found: boolean; path: string; fix: string }
+    avdmanager: { found: boolean; path: string; fix: string }
+  }
+  tools: { hub: DeviceToolStatus; agentDevice: DeviceToolStatus }
+}
+export type DeviceHubStatus = { state: 'stopped' | 'starting' | 'running' | 'error'; error: string; startedAt?: number }
+export type DeviceSettings = { androidSdkPath: string; agentsCanDrive: boolean; defaultDeviceId: string }
+export type DeviceScreen = { width: number; height: number; orientation: string; inputUnavailable: boolean }
+export type DeviceEvent =
+  | { type: 'hub'; status: DeviceHubStatus }
+  | { type: 'screen'; deviceId: string; screen: DeviceScreen }
+  | { type: 'input'; deviceId: string; connected: boolean }
+export type DeviceRef = { id: string; platform: DevicePlatform; name?: string }
+
+/** URL the page can put in an <img>; the main process proxies it to the hub with the token. */
+export function deviceStreamUrl(device: DeviceRef): string {
+  return `codeboard-device://hub/vendor/serve-sim/helper/${encodeURIComponent(device.id)}/stream.mjpeg`
+}
+
+export const devicesBridge = {
+  available: () => Boolean(raw('devices')),
+  status: () => call<{ toolchain: DeviceToolchain; hub: DeviceHubStatus; settings: DeviceSettings }>('devices', 'status'),
+  list: () => call<{ devices: DeviceInfo[]; warnings: string[]; toolchain: DeviceToolchain }>('devices', 'list'),
+  boot: (d: DeviceRef) => call<{ id: string }>('devices', 'boot', d),
+  attach: (d: DeviceRef) => call<{ ok: boolean }>('devices', 'attach', d),
+  shutdown: (d: DeviceRef) => call<{ ok: boolean }>('devices', 'shutdown', d),
+  screenshot: (d: DeviceRef) => call<{ dataUrl: string }>('devices', 'screenshot', d),
+  connectInput: (d: DeviceRef) => call<{ ok: boolean; error?: string }>('devices', 'connectInput', { deviceId: d.id, platform: d.platform }),
+  disconnectInput: (deviceId: string) => call<{ ok: boolean }>('devices', 'disconnectInput', { deviceId }),
+  input: (msg: { deviceId: string; kind: 'touch' | 'key' | 'button' | 'rotate'; [k: string]: unknown }) =>
+    call<{ ok: boolean }>('devices', 'input', msg).catch(() => ({ ok: false })),
+  setSettings: (patch: Partial<DeviceSettings>) => call<DeviceSettings>('devices', 'setSettings', patch),
+  restartHub: () => call<{ hub: DeviceHubStatus }>('devices', 'restartHub'),
+  onEvent: (cb: (event: DeviceEvent) => void): (() => void) => {
+    const b = raw('devices')
+    if (!b?.onEvent) return () => {}
+    return b.onEvent((payload) => {
+      if (payload && typeof payload === 'object' && 'type' in payload) cb(payload as DeviceEvent)
     })
   },
 }

@@ -5,7 +5,16 @@ directories:
 files:
   - dist/**/*
   - electron/*.cjs
+  - electron/agents/*.cjs
   - '!electron/start.cjs'
+# The device hub and agent-device run as separate Node processes (Electron in Node mode) and load native
+# modules, so they must live outside the asar archive.
+asarUnpack:
+  - node_modules/expo-device-hub/**
+  - node_modules/agent-device/**
+  - node_modules/sharp/**
+  - node_modules/@img/**
+  - node_modules/node-datachannel/**
 publish:
   provider: github
   owner: ryankuah

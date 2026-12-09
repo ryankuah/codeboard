@@ -30,7 +30,7 @@ export type Project = {
   updatedAt: number
 }
 
-export type BuiltinCardKind = 'thread' | 'doc' | 'html' | 'image' | 'video' | 'browser' | 'terminal' | 'devtools'
+export type BuiltinCardKind = 'thread' | 'doc' | 'html' | 'image' | 'video' | 'browser' | 'terminal' | 'devtools' | 'device'
 export type CardKind = BuiltinCardKind | (string & {})
 /** Legacy alias kept for compatibility. */
 export type ArtifactKind = CardKind
@@ -47,10 +47,20 @@ export type TerminalProps = {
   command?: string
 }
 
+/** The simulator or emulator a device card shows. */
+export type DeviceProps = {
+  deviceId?: string
+  platform?: 'ios' | 'android'
+  deviceName?: string
+  osVersion?: string
+}
+
 export type MessageRef = {
   kind: 'card' | 'artifact' | 'thread' | 'drawing'
   id: string
   title: string
+  /** For device cards: the device the user is watching, so the agent drives that one. */
+  device?: { id: string; platform: 'ios' | 'android'; name?: string }
   cardKind?: CardKind
   /** Legacy alias for cardKind. */
   artifactKind?: CardKind
@@ -311,6 +321,22 @@ export function terminalPropsOf(c: Card | undefined): TerminalProps {
     ...(typeof p.cwd === 'string' && p.cwd.trim() ? { cwd: p.cwd.trim() } : {}),
     ...(typeof p.command === 'string' && p.command.trim() ? { command: p.command.trim() } : {}),
   }
+}
+
+export function devicePropsOf(c: Card | undefined): DeviceProps {
+  const p = (c?.props ?? {}) as Partial<DeviceProps>
+  return {
+    ...(typeof p.deviceId === 'string' && p.deviceId ? { deviceId: p.deviceId } : {}),
+    ...(p.platform === 'ios' || p.platform === 'android' ? { platform: p.platform } : {}),
+    ...(typeof p.deviceName === 'string' && p.deviceName ? { deviceName: p.deviceName } : {}),
+    ...(typeof p.osVersion === 'string' && p.osVersion ? { osVersion: p.osVersion } : {}),
+  }
+}
+
+/** The device ref a device card contributes to a chat reference, if it has a device chosen. */
+export function deviceRefOf(c: Card | undefined): MessageRef['device'] | undefined {
+  const p = devicePropsOf(c)
+  return p.deviceId && p.platform ? { id: p.deviceId, platform: p.platform, ...(p.deviceName ? { name: p.deviceName } : {}) } : undefined
 }
 
 export function normalizeRef(r: MessageRef): MessageRef {
