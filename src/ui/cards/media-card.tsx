@@ -23,6 +23,7 @@ function VideoCardBody({ board, card, active }: CardBodyProps) {
 
 registerCardUI({
   kind: 'image',
+  addMenu: { label: 'Image or video', hint: 'Pick files from disk', order: 60, keywords: 'picture photo media file' },
   iconClass: 'media',
   icon: (size = 13) => <ImageIcon size={size} className="item-icon media" />,
   Body: ImageCardBody,

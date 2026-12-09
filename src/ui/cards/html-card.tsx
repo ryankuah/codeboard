@@ -88,6 +88,7 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
 
 registerCardUI({
   kind: 'html',
+  addMenu: { label: 'HTML', hint: 'Live HTML widget', order: 50, keywords: 'widget element chart' },
   iconClass: 'html',
   icon: (size = 13) => <Code2 size={size} className="item-icon html" />,
   HeaderActions: HtmlHeaderActions,

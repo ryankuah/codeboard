@@ -4178,3 +4178,54 @@ button.ref-pill:hover {
 .manifest-summary strong {
   color: var(--ink);
 }
+
+/* ─── Board right-click add-card menu ─── */
+.add-card-menu {
+  width: 260px;
+  gap: 1px;
+}
+.add-card-menu .add-card-filter {
+  margin: 2px 2px 4px;
+  padding: 6px 9px;
+  font-size: 13px;
+  background: #1a1b1e;
+  border: 1px solid #34363c;
+  border-radius: 6px;
+  color: var(--text, #e8e9ec);
+  outline: none;
+}
+.add-card-menu .add-card-filter:focus {
+  border-color: #4a4d55;
+}
+.add-card-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.add-card-menu button.on {
+  background: #2f3035;
+}
+.add-card-icon {
+  display: inline-flex;
+  width: 18px;
+  justify-content: center;
+}
+.add-card-text {
+  display: grid;
+  min-width: 0;
+}
+.add-card-label {
+  font-size: 13px;
+}
+.add-card-hint {
+  font-size: 11.5px;
+  color: var(--text-dim, #8b8d96);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.add-card-empty {
+  margin: 6px 10px 8px;
+  font-size: 12px;
+  color: var(--text-dim, #8b8d96);
+}

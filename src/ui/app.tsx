@@ -947,6 +947,42 @@ export function App() {
     }
   }
 
+  /** Right-click add menu: create a card of `kind` at the clicked board point. Unknown kinds use the generic creator. */
+  const addCardAt = (kind: CardKind, at: { x: number; y: number }) => {
+    if (kind === 'thread') return newThreadAt(at.x - NODE_THREAD_W / 2, at.y - 60)
+    if (kind === 'browser') return addBrowserAt(at)
+    if (kind === 'terminal') return addTerminalAt(at)
+    if (kind === 'image' || kind === 'video') {
+      if (!boardStore.available()) return
+      void boardStore
+        .pickMedia()
+        .then((paths) => importMediaData(paths.map((p) => ({ filePath: p, filename: p.split(/[\\/]/).pop() || 'media' })), at))
+        .catch(() => {})
+      return
+    }
+    const core = getCardCore(kind)
+    const w = core.defaultWidth
+    const starterHtml =
+      kind === 'html'
+        ? '<!doctype html>\n<html><body style="font-family:system-ui;padding:24px;color:#ddd;background:#18191c">\n  <h2>New HTML card</h2>\n  <p>Ask a thread to build something here.</p>\n</body></html>\n'
+        : undefined
+    let id = ''
+    commit((b) => {
+      const r = addCard(b, {
+        kind,
+        title: kind === 'doc' ? 'Untitled doc' : core.label,
+        ...(starterHtml ? { body: starterHtml } : {}),
+        x: Math.round(at.x - w / 2),
+        y: Math.round(at.y - 40),
+      })
+      id = r.id
+      return r.board
+    })
+    if (!id) return
+    if (starterHtml && boardStore.available()) void boardStore.writeElementHtml(projectId, id, starterHtml).catch(() => {})
+    showNew(id)
+  }
+
   const startThreadWithRefs = (refs: MessageRef[], at: { x: number; y: number }) => {
     let id = ''
     commit((b) => {
@@ -1256,6 +1292,7 @@ export function App() {
               importMediaData={importMediaData}
               addBrowserAt={addBrowserAt}
               addTerminalAt={addTerminalAt}
+              addCardAt={addCardAt}
               createCardFromChatDrop={dropChatToCard}
               startThreadWithRefs={startThreadWithRefs}
               addRefsToThread={addRefsToThread}

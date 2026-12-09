@@ -42,6 +42,8 @@ export type CardUISpec = {
   HeaderActions?: React.ComponentType<CardHeaderProps>
   /** Main body rendered inside the unified card shell. */
   Body: React.ComponentType<CardBodyProps>
+  /** Show this card type in the board's right-click "add card" menu. Omit for cards that can't be created directly. */
+  addMenu?: { label: string; hint?: string; order?: number; keywords?: string }
 }
 
 const uiRegistry = new Map<string, CardUISpec>()
@@ -56,6 +58,13 @@ export function getCardUI(kind: string | undefined): CardUISpec | undefined {
 
 export function listCardUIs(): CardUISpec[] {
   return [...uiRegistry.values()]
+}
+
+/** Card types offered in the board's right-click add menu, in display order. */
+export function listAddableCardUIs(): Array<CardUISpec & { addMenu: NonNullable<CardUISpec['addMenu']> }> {
+  return listCardUIs()
+    .filter((s): s is CardUISpec & { addMenu: NonNullable<CardUISpec['addMenu']> } => Boolean(s.addMenu))
+    .sort((a, b) => (a.addMenu.order ?? 100) - (b.addMenu.order ?? 100))
 }
 
 export function renderCardIcon(kind: string | undefined, size = 13): React.ReactNode {

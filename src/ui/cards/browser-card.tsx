@@ -548,6 +548,7 @@ function BrowserCardBody({ board, card, active, isCanvasDragging, actions }: Car
 
 registerCardUI({
   kind: 'browser',
+  addMenu: { label: 'Browser', hint: 'Live web page or localhost', order: 10, keywords: 'web url localhost' },
   iconClass: 'browser',
   icon: (size = 13) => <Globe size={size} className="item-icon browser" />,
   HeaderLeft: BrowserHeaderLeft,

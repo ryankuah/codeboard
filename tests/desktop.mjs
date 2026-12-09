@@ -66,9 +66,32 @@ async function send(scope, text) {
   await box.press('Enter')
 }
 
+// A pane-relative point whose topmost element is the bare board (no card, toolbar or panel over it).
+async function emptyPanePoint(prefer = { x: 300, y: 300 }) {
+  const box = await pane().boundingBox()
+  return page.evaluate(({ box, prefer }) => {
+    const free = (x, y) => document.elementFromPoint(box.x + x, box.y + y)?.classList.contains('react-flow__pane')
+    // Need room around the point too, so the menu click isn't right at a card edge.
+    const roomy = (x, y) => [[0, 0], [40, 0], [-40, 0], [0, 40], [0, -40]].every(([dx, dy]) => free(x + dx, y + dy))
+    if (roomy(prefer.x, prefer.y)) return prefer
+    for (let y = 120; y < box.height - 60; y += 40) for (let x = 60; x < box.width - 60; x += 40) if (roomy(x, y)) return { x, y }
+    throw new Error('no empty board space to right-click')
+  }, { box, prefer })
+}
+
+// Right-click empty board space → add-card menu → pick a card type.
+async function addFromMenu(x, y, label) {
+  const pt = await emptyPanePoint({ x, y })
+  await pane().click({ button: 'right', position: pt })
+  const menu = page.getByRole('menu', { name: 'Add card' })
+  await menu.waitFor()
+  await menu.getByRole('menuitem', { name: new RegExp(`^${label}`) }).click()
+  await menu.waitFor({ state: 'hidden' })
+}
+
 async function rightClickNewThread(x, y, text) {
   const before = await page.locator('.rf-thread-card').count()
-  await pane().click({ button: 'right', position: { x, y } })
+  await addFromMenu(x, y, 'Thread')
   await page.waitForFunction((n) => document.querySelectorAll('.rf-thread-card').length > n, before)
   const card = page.locator('.rf-thread-card[data-active="true"]')
   await card.waitFor()
@@ -90,7 +113,7 @@ try {
   await page.getByLabel('New folder name').fill('life-repo')
   await page.getByLabel('Parent folder').fill(workspaceParent)
   await page.getByRole('button', { name: 'Create project' }).click()
-  await page.getByText(/Right-click to start a thread/).waitFor()
+  await page.getByText(/Right-click to add a card/).waitFor()
   await boardWhere((b) => b.version === 5, 'initial v5 board.json saved')
   assert.equal(await page.locator('.react-flow__edge').count(), 0, 'no board relationship edges')
 
@@ -100,6 +123,39 @@ try {
   await page.getByRole('button', { name: 'Add provider' }).click()
   await page.locator('.connform').getByRole('button', { name: 'Add connection' }).click()
   await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'hidden' })
+
+  // 2b. The top toolbar no longer adds cards; right-click on empty board opens the add menu instead.
+  assert.equal(await page.getByRole('toolbar', { name: 'Board tools' }).getByRole('button', { name: /thread|browser|terminal/i }).count(), 0, 'no card buttons in the toolbar')
+  await pane().click({ button: 'right', position: await emptyPanePoint({ x: 300, y: 300 }) })
+  const addMenu = page.getByRole('menu', { name: 'Add card' })
+  await addMenu.waitFor()
+  await shot('add-menu')
+  const labels = await addMenu.getByRole('menuitem').allInnerTexts()
+  for (const want of ['Thread', 'Browser', 'Terminal', 'Doc', 'HTML']) {
+    assert.ok(labels.some((l) => l.startsWith(want)), `add menu lists ${want}`)
+  }
+  assert.equal(await page.locator('.rf-thread-card').count(), 0, 'right-click alone creates nothing')
+  await page.keyboard.press('Escape')
+  await addMenu.waitFor({ state: 'hidden' })
+  // Type-to-filter, arrows and Enter: "do" leaves only Doc → Enter creates it at the click point.
+  await pane().click({ button: 'right', position: await emptyPanePoint({ x: 520, y: 260 }) })
+  await addMenu.waitFor()
+  await page.keyboard.type('doc')
+  assert.equal(await addMenu.getByRole('menuitem').count(), 1, 'filter narrows the list')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  await addMenu.waitFor({ state: 'hidden' })
+  let menuDoc = await boardWhere((x) => x.cards.some((c) => c.kind === 'doc'), 'doc created from add menu')
+  const menuDocId = menuDoc.cards.find((c) => c.kind === 'doc').id
+  // Right-clicking a card still opens that card's own menu, not the add menu.
+  await cardById(menuDocId).locator('.rf-card-head').click({ button: 'right' })
+  await settle(150)
+  assert.equal(await addMenu.count(), 0, 'right-clicking a card does not open the add menu')
+  await page.keyboard.press('Escape')
+  await page.getByRole('menu').first().waitFor({ state: 'hidden' }).catch(() => {})
+  await cardById(menuDocId).getByRole('button', { name: /^Delete / }).click()
+  await page.getByRole('dialog').getByRole('button', { name: /Delete/ }).click().catch(() => {})
+  await boardWhere((x) => !x.cards.some((c) => c.id === menuDocId), 'menu doc removed')
 
   // 3. Create a thread card, send a message, and fork via right-click into its attached sidebar pane.
   const mainThread = await rightClickNewThread(360, 220, 'How does the toss work?')
@@ -162,7 +218,7 @@ try {
   await shot('promoted-fork')
 
   // 4. A fresh thread writes a Doc card through the card_create MCP tool → it becomes an attached subcard of that thread.
-  await page.getByRole('button', { name: 'Add thread card' }).click()
+  await addFromMenu(700, 520, 'Thread')
   await settle(200)
   const docThread = page.locator('.rf-thread-card[data-active="true"]')
   const docThreadId = await docThread.getAttribute('data-frame-id')
@@ -246,7 +302,7 @@ try {
   const port = srv.address().port
 
   try {
-    await page.getByRole('button', { name: 'Add browser card' }).click()
+    await addFromMenu(260, 160, 'Browser')
     const urlField = page.getByLabel('URL (localhost or any website)')
     await urlField.fill(`http://127.0.0.1:${port}`)
     await page.getByRole('button', { name: 'Open', exact: true }).click()

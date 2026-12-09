@@ -387,6 +387,7 @@ function TerminalCardBody({ card, codebasePath, active, autoFocus, actions }: Ca
 
 registerCardUI({
   kind: 'terminal',
+  addMenu: { label: 'Terminal', hint: 'Shell in the project folder', order: 20, keywords: 'shell command' },
   iconClass: 'terminal',
   icon: (size = 13) => <Terminal size={size} className="item-icon terminal" />,
   HeaderActions: TerminalHeaderActions,

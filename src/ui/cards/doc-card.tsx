@@ -31,6 +31,7 @@ function DocCardBody({ card, active, onAsk, actions }: CardBodyProps) {
 
 registerCardUI({
   kind: 'doc',
+  addMenu: { label: 'Doc', hint: 'Rich text document', order: 40, keywords: 'note document text' },
   iconClass: 'doc',
   icon: (size = 13) => <FileText size={size} className="item-icon doc" />,
   Body: DocCardBody,

@@ -97,6 +97,7 @@ function ThreadCardBody({
 
 registerCardUI({
   kind: 'thread',
+  addMenu: { label: 'Thread', hint: 'Chat with an agent', order: 0, keywords: 'chat agent ai' },
   iconClass: 'thread',
   icon: (size = 13) => <MessageSquare size={size} className="item-icon thread" />,
   HeaderActions: ThreadHeaderActions,

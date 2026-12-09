@@ -19,19 +19,19 @@ import {
   ArrowUpRight,
   Circle,
   Eraser,
-  Globe,
   Hand,
   MessageSquarePlus,
   MousePointer2,
   Pencil,
   Square,
-  Terminal,
   Trash2,
   Type,
   Undo2,
   X,
 } from 'lucide-react'
-import type { Board, DrawingShape, MessageRef } from '../core/model'
+import type { Board, CardKind, DrawingShape, MessageRef } from '../core/model'
+import { AddCardMenu } from './add-card-menu'
+import type { AddCardMenuState } from './add-card-menu'
 import {
   cardKind,
   cardNodeWidth,
@@ -129,6 +129,8 @@ export type CanvasProps = {
   importMediaData(files: { dataUrl?: string; filePath?: string; filename: string }[], at: { x: number; y: number }): Promise<void>
   addBrowserAt(at: { x: number; y: number }, url?: string): void
   addTerminalAt(at: { x: number; y: number }): void
+  /** Create a card of any registered kind at a board point (from the right-click add menu). */
+  addCardAt(kind: CardKind, at: { x: number; y: number }): void
   createCardFromChatDrop(content: string, at: { x: number; y: number }): string | undefined
   startThreadWithRefs(refs: MessageRef[], at: { x: number; y: number }): void
   addRefsToThread(threadId: string, refs: MessageRef[]): void
@@ -172,6 +174,8 @@ function BoardFlow(props: CanvasProps) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [codeIds, setCodeIds] = useState<Set<string>>(() => new Set())
   const [pickedUp, setPickedUp] = useState<Record<string, PickedUpState>>({})
+  const [addMenu, setAddMenu] = useState<AddCardMenuState | null>(null)
+  const closeAddMenu = useCallback(() => setAddMenu(null), [])
   const [pendingRefsByCard, setPendingRefsByCard] = useState<Record<string, MessageRef[]>>({})
   const pickedZRef = useRef(1)
   const [autoFocusId, setAutoFocusId] = useState<string | null>(null)
@@ -1006,7 +1010,7 @@ function BoardFlow(props: CanvasProps) {
           e.preventDefault()
           if (isDrawingTool) return
           const pt = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY })
-          props.newThreadAt(pt.x - NODE_THREAD_W / 2, pt.y - 60)
+          setAddMenu({ clientX: e.clientX, clientY: e.clientY, at: { x: Math.round(pt.x), y: Math.round(pt.y) } })
         }}
         proOptions={{ hideAttribution: true }}
       >
@@ -1071,37 +1075,6 @@ function BoardFlow(props: CanvasProps) {
             <Undo2 size={15} />
           </button>
         )}
-        <span className="tb-sep" />
-        <button
-          type="button"
-          className="tb-label"
-          title="Add a new thread card"
-          aria-label="Add thread card"
-          onClick={() => {
-            const pt = centerFlowPoint()
-            props.newThreadAt(pt.x - NODE_THREAD_W / 2, pt.y - 160, true)
-          }}
-        >
-          <MessageSquarePlus size={15} /> Thread
-        </button>
-        <button
-          type="button"
-          className="tb-label"
-          title="Add live browser card (localhost or any URL)"
-          aria-label="Add browser card"
-          onClick={() => props.addBrowserAt(centerFlowPoint())}
-        >
-          <Globe size={15} /> Browser
-        </button>
-        <button
-          type="button"
-          className="tb-label"
-          title="Add terminal card"
-          aria-label="Add terminal card"
-          onClick={() => props.addTerminalAt(centerFlowPoint())}
-        >
-          <Terminal size={15} /> Terminal
-        </button>
         {showStyle && (
           <>
             <span className="tb-sep" />
@@ -1185,8 +1158,10 @@ function BoardFlow(props: CanvasProps) {
         </div>
       )}
 
+      {addMenu && <AddCardMenu state={addMenu} onPick={(kind, at) => props.addCardAt(kind, at)} onClose={closeAddMenu} />}
+
       {isEmpty && (
-        <p className="hint">Right-click to start a thread · drag any card into a thread to reference it · pin any card to the viewport</p>
+        <p className="hint">Right-click to add a card · drag any card into a thread to reference it · pin any card to the viewport</p>
       )}
       {dropActive && <div className="drop-overlay">Drop onto the board</div>}
     </div>
