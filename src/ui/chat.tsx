@@ -317,7 +317,11 @@ function Reply({
                 actions.dropBlock?.(m, quote, { x, y })
               },
               onEnd: (moved) => {
-                if (moved) justDragged.current = true
+                // Swallow only the click that ends this drag (it fires right after the release, if over the reply);
+                // a drop elsewhere gets no click, and the next real click must still pick.
+                if (!moved) return
+                justDragged.current = true
+                window.setTimeout(() => (justDragged.current = false), 0)
               },
             },
           )

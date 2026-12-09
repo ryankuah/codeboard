@@ -11,8 +11,8 @@ const path = require('node:path')
 const SAFE_ID = /^[\w-]{1,80}$/
 const SAFE_SECRET_NAME = /^[A-Z0-9_]{1,64}$/
 const SHELL_META_RE = /[;&|`$<>()\n\r]/
-const ASSET = /\.(png|jpe?g|gif|webp|avif|svg|html|mp4|webm|mov|m4v|ogv)$/i
-const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|svg)$/i
+const ASSET = /\.(png|jpe?g|gif|webp|avif|bmp|svg|html|mp4|webm|mov|m4v|ogv)$/i
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i
 const VIDEO_EXT = /\.(mp4|webm|mov|m4v|ogv)$/i
 const MAX_PROXY_BYTES = 2 * 1024 * 1024
 const MAX_FS_BYTES = 2 * 1024 * 1024
@@ -122,6 +122,47 @@ function readBoardAsset(projectId, filename) {
   const full = path.join(root, filename)
   if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) throw new Error('Asset not found')
   return fs.readFileSync(full)
+}
+
+const MEDIA_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|svg|mp4|webm|mov|m4v|ogv)$/i
+
+/** The project folder (real path) and whether `abs` is inside it; undefined when the project has no folder. */
+function projectRootOf(projectId) {
+  const folder = projectById(projectId)?.codebasePath
+  if (typeof folder !== 'string' || !folder.trim()) return undefined
+  const resolved = path.resolve(folder.trim())
+  return fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved
+}
+
+function insideRoot(root, abs) {
+  let real = abs
+  try {
+    real = fs.realpathSync(abs)
+  } catch {
+    // Missing files are checked by the caller.
+  }
+  const rel = path.relative(root, real)
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : undefined
+}
+
+/**
+ * An image or video inside the project folder, by project-relative or absolute path. Replies, docs and HTML cards show
+ * project images through board-asset://<project>/<path>; only media files, and nothing outside the folder.
+ */
+function readProjectMedia(projectId, p) {
+  const root = projectRootOf(projectId)
+  let clean = String(p || '').replace(/^file:\/\/(localhost)?/i, '')
+  try {
+    clean = decodeURI(clean)
+  } catch {
+    // keep as written
+  }
+  if (!root || !MEDIA_EXT.test(clean)) throw new Error('Not found')
+  const rel = path.isAbsolute(clean) ? insideRoot(root, clean) : clean
+  if (!rel) throw new Error('Not found')
+  const { target } = safeResolveInside(root, rel)
+  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) throw new Error('Not found')
+  return fs.readFileSync(target)
 }
 
 function readBoardElementFile(projectId, elementId, filename = 'index.html') {
@@ -291,6 +332,49 @@ const ops = {
     writeAtomic(dest, buf)
     const kind = VIDEO_EXT.test(outName) ? 'video' : IMAGE_EXT.test(outName) ? 'image' : 'image'
     return { name: outName, absPath: dest, relPath: path.join('.codeboard', 'assets', outName), kind }
+  },
+  /**
+   * Where an image from a reply lives in the project, for dragging it onto the board: a project-relative path for files
+   * already in the project (no copy); files outside it and data: URLs are copied into .codeboard/assets/ once (named by
+   * content, so the same picture isn't copied twice); web images stay URLs and are never downloaded again.
+   */
+  resolveImageSrc({ projectId, src }) {
+    const s = String(src || '').trim()
+    if (/^https?:\/\//i.test(s)) return { url: s }
+    const root = projectRootOf(projectId)
+    if (!root) throw new Error('This project has no folder')
+    const assetsDir = path.join(root, '.codeboard', 'assets')
+    const toFile = (abs) => ({ file: insideRoot(root, abs).split(path.sep).join('/') })
+    const copyIn = (buf, name) => {
+      const ext = (path.extname(name).toLowerCase() || '.png').replace(/[^a-z0-9.]/g, '')
+      const stem = path.basename(name, path.extname(name)).replace(/[^\w .-]+/g, '-').trim().slice(0, 60) || 'image'
+      const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8)
+      fs.mkdirSync(assetsDir, { recursive: true })
+      const dest = path.join(assetsDir, `${stem}-${hash}${ext}`)
+      if (!fs.existsSync(dest)) writeAtomic(dest, buf)
+      return toFile(dest)
+    }
+    if (/^data:image\//i.test(s)) {
+      const m = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/i.exec(s)
+      if (!m) throw new Error('Invalid data URL')
+      const ext = MIME_TO_EXT[(m[1] || 'image/png').toLowerCase()] || '.png'
+      const buf = m[2] ? Buffer.from(m[3], 'base64') : Buffer.from(decodeURIComponent(m[3]), 'utf8')
+      return copyIn(buf, `image${ext}`)
+    }
+    let p = s.replace(/^file:\/\/(localhost)?/i, '')
+    try {
+      p = decodeURI(p)
+    } catch {
+      // keep as written
+    }
+    let abs
+    if (path.isAbsolute(p)) abs = p
+    else if (!/[\\/]/.test(p) && fs.existsSync(path.join(assetsDir, p))) abs = path.join(assetsDir, p)
+    else abs = safeResolveInside(root, p).target
+    if (!IMAGE_EXT.test(abs)) throw new Error(`Not an image: ${s}`)
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`Image not found: ${s}`)
+    if (insideRoot(root, abs)) return toFile(abs)
+    return copyIn(fs.readFileSync(abs), path.basename(abs))
   },
   assetAbsPath({ projectId, name }) {
     if (!isBoardAsset(name)) throw new Error('Bad asset name')
@@ -532,4 +616,4 @@ function serveBoard() {
   })
 }
 
-module.exports = { serveBoard, boardsDir, boardDirOf, readBoardAsset, readBoardElementFile, isBoardAsset, ops }
+module.exports = { serveBoard, boardsDir, boardDirOf, readBoardAsset, readProjectMedia, readBoardElementFile, isBoardAsset, ops }

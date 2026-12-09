@@ -4,6 +4,7 @@
 // notices, streaming text, usage), supports MCP tools, native forks, and NDJSON log replay!
 const crypto = require('node:crypto')
 const fs = require('node:fs')
+const path = require('node:path')
 const { createThreadLogger } = require('../electron/agents/runtime-utils.cjs')
 
 const FAKE_MODELS = {
@@ -239,9 +240,23 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
         emitItem({ id: `mcp-server:${extra.name}`, kind: 'notice', noticeKind: 'info', title: `MCP server ${extra.name}`, detail: pin ? `${pin.platform} ${pin.udid || pin.serial}` : '' })
       }
 
+      const marked = parsed.refs.filter((r) => r.markedPath)
       const refNote = parsed.refs.length
-        ? `Using ${parsed.refs.length} referenced item(s) (${parsed.refs.map((r) => r.title || r.id).join(', ')}). `
+        ? `Using ${parsed.refs.length} referenced item(s) (${parsed.refs.map((r) => r.title || r.id).join(', ')}). ${
+            marked.length ? `Looked at the marked copy ${marked.map((r) => path.basename(r.markedPath)).join(', ')}. ` : ''
+          }`
         : ''
+
+      // A reply with a screenshot: the picture is written into the project, and the reply shows it by path.
+      if (/\bscreenshot\b/i.test(userMsg) && ctx.codebasePath) {
+        const rel = 'screens/login.png'
+        fs.mkdirSync(path.join(ctx.codebasePath, 'screens'), { recursive: true })
+        fs.writeFileSync(path.join(ctx.codebasePath, rel), fakeScreenshotPng())
+        const reply = `${refNote}## Login screen\n\n![Login screen](${rel})\n\nThe submit button overlaps the footer.`
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
+        return
+      }
       const about = parsed.quote ? `About “${parsed.quote.slice(0, 40)}”: ` : ''
 
       // Interactive approval + tool trace test flow
@@ -529,6 +544,54 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
 
 // ─── Prompt parsing & Fixtures ───────────────────────────────────────────────
 
+/** A 320×200 PNG: a light page with a dark "Submit" bar, made without image libraries. */
+function fakeScreenshotPng() {
+  const zlib = require('node:zlib')
+  const W = 320
+  const H = 200
+  const raw = Buffer.alloc((W * 4 + 1) * H)
+  for (let y = 0; y < H; y++) {
+    raw[y * (W * 4 + 1)] = 0
+    for (let x = 0; x < W; x++) {
+      const button = x >= 100 && x < 220 && y >= 140 && y < 176
+      const o = y * (W * 4 + 1) + 1 + x * 4
+      raw[o] = button ? 40 : 232
+      raw[o + 1] = button ? 44 : 232
+      raw[o + 2] = button ? 52 : 236
+      raw[o + 3] = 255
+    }
+  }
+  const table = Array.from({ length: 256 }, (_, n) => {
+    let c = n
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    return c >>> 0
+  })
+  const crc = (buf) => {
+    let c = 0xffffffff
+    for (const b of buf) c = table[(c ^ b) & 0xff] ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4)
+    len.writeUInt32BE(data.length)
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data])
+    const sum = Buffer.alloc(4)
+    sum.writeUInt32BE(crc(body))
+    return Buffer.concat([len, body, sum])
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(W, 0)
+  ihdr.writeUInt32BE(H, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
 function parseCleanPrompt(raw) {
   let text = String(raw || '')
   const refs = []
@@ -537,7 +600,15 @@ function parseCleanPrompt(raw) {
     let hit
     while ((hit = re.exec(inner))) {
       const titleMatch = /^title:\s*(.+)$/m.exec(hit[3])
-      refs.push({ kind: hit[1], id: hit[2], title: titleMatch ? titleMatch[1].trim() : hit[2] })
+      const markedMatch = /^markedPath:\s*(.+)$/m.exec(hit[3])
+      const pathMatch = /^path:\s*(.+)$/m.exec(hit[3])
+      refs.push({
+        kind: hit[1],
+        id: hit[2],
+        title: titleMatch ? titleMatch[1].trim() : hit[2],
+        ...(markedMatch ? { markedPath: markedMatch[1].trim() } : {}),
+        ...(pathMatch ? { path: pathMatch[1].trim() } : {}),
+      })
     }
     return ''
   })

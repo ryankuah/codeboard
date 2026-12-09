@@ -20,6 +20,8 @@ import {
   threadPropsOf,
 } from './model.ts'
 import { escapeHtml, htmlToPlainText, markdownToHtml, toDocHtml } from './html.ts'
+import { planImageDrop } from './images.ts'
+import type { ResolvedImage } from './images.ts'
 import { parseReply, titleFrom } from './parse.ts'
 import { transcript } from './prompts.ts'
 
@@ -424,15 +426,30 @@ function renderChartHtml(kind: 'bar' | 'timeline', body: string, title: string):
  * Create a standalone board card from content dragged out of a chat reply (never creates a fork):
  * - Fenced `html` or raw HTML snippet → `html` card
  * - Fenced `bar` / `timeline` chart block → rendered `html` chart card
- * - Markdown/plain text → `doc` card
+ * - One image on its own → `image` card showing that file (`images` says where each image's file is in the project)
+ * - Markdown/plain text, with or without images → one `doc` card (image links rewritten to point at the files)
  */
 export function createCardFromChatDrop(
   b: Board,
   rawContent: string,
   at: { x: number; y: number },
   now = Date.now(),
-): { board: Board; id: string; kind: 'doc' | 'html'; html?: string } {
+  images?: Map<string, ResolvedImage>,
+): { board: Board; id: string; kind: 'doc' | 'html' | 'image'; html?: string } {
   const trimmed = rawContent.trim()
+  const plan = images?.size ? planImageDrop(trimmed, images) : undefined
+  if (plan?.kind === 'image') {
+    const res = addCard(
+      b,
+      { kind: 'image', title: plan.title, ...(plan.file ? { props: { file: plan.file } } : { asset: plan.url }), x: at.x, y: at.y },
+      now,
+    )
+    return { board: res.board, id: res.id, kind: 'image' }
+  }
+  if (plan?.kind === 'doc') {
+    const res = addCard(b, { kind: 'doc', title: dropTitle(plan.markdown), body: plan.markdown, x: at.x, y: at.y }, now)
+    return { board: res.board, id: res.id, kind: 'doc' }
+  }
   const fence = /^```([a-zA-Z0-9_-]*)\n([\s\S]*?)\n```$/.exec(trimmed)
   if (fence) {
     const lang = fence[1].toLowerCase()
@@ -453,10 +470,13 @@ export function createCardFromChatDrop(
     const res = addCard(b, { kind: 'html', title: 'HTML Element', body: trimmed, x: at.x, y: at.y }, now)
     return { board: res.board, id: res.id, kind: 'html', html: trimmed }
   }
-  const plain = htmlToPlainText(markdownToHtml(trimmed)).replace(/\s+/g, ' ').trim()
-  const title = plain.length > 48 ? plain.slice(0, 45).trimEnd() + '…' : plain || 'Note'
-  const res = addCard(b, { kind: 'doc', title, body: trimmed, x: at.x, y: at.y }, now)
+  const res = addCard(b, { kind: 'doc', title: dropTitle(trimmed), body: trimmed, x: at.x, y: at.y }, now)
   return { board: res.board, id: res.id, kind: 'doc' }
+}
+
+function dropTitle(markdown: string): string {
+  const plain = htmlToPlainText(markdownToHtml(markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, ' '))).replace(/\s+/g, ' ').trim()
+  return plain.length > 48 ? plain.slice(0, 45).trimEnd() + '…' : plain || 'Note'
 }
 
 // ─── Thread Messages & Forks ─────────────────────────────────────────────────

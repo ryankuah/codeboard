@@ -7,7 +7,16 @@ export type MenuItem = { label: string; danger?: boolean; onClick(): void }
 export type MenuState = { x: number; y: number; items: MenuItem[] }
 export type DialogState =
   | { kind: 'text'; title: string; label: string; value: string; submit: string; placeholder?: string; onSubmit(v: string): void }
-  | { kind: 'confirm'; title: string; body: string; submit: string; danger?: boolean; onSubmit(): void }
+  | {
+      kind: 'confirm'
+      title: string
+      body: string
+      submit: string
+      danger?: boolean
+      onSubmit(): void
+      /** A second way to go on, shown before the main button (e.g. "New card" next to "Replace image"). */
+      alt?: { label: string; onSubmit(): void }
+    }
   | { kind: 'add-project'; onSubmit(opts: { mode: 'open' | 'create'; folderPath: string; name?: string }): Promise<void> }
 
 export function Menu({ state, onClose }: { state: MenuState; onClose(): void }) {
@@ -253,6 +262,18 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
           <button type="button" className="action secondary" onClick={handleClose} disabled={busy}>
             Cancel
           </button>
+          {state.kind === 'confirm' && state.alt && (
+            <button
+              type="button"
+              className="action secondary"
+              onClick={() => {
+                state.alt!.onSubmit()
+                onClose()
+              }}
+            >
+              {state.alt.label}
+            </button>
+          )}
           <button
             type="submit"
             className={`action${state.kind === 'confirm' && state.danger ? ' danger' : ''}`}

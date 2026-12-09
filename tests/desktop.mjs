@@ -57,7 +57,7 @@ async function launch() {
   app = await _electron.launch({ args: ['.'], env })
   page = await app.firstWindow()
   page.on('pageerror', (e) => errors.push(e.message))
-  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()))
+  page.on('console', (m) => m.type() === 'error' && errors.push(m.text() + (/Failed to load resource/.test(m.text()) && m.location()?.url ? ` (${m.location().url})` : '')))
   await page.locator('.side').waitFor()
 }
 
@@ -642,7 +642,7 @@ try {
   await writeFile(join(repoPath, 'meeting notes.md'), 'Back again.\n')
   await notesEl.getByText('Back again.').waitFor({ timeout: 5000 })
 
-  // New ▸ Sheet makes an .xlsx in .codeboard/files/ and shows the grid; a PDF opens in the built-in viewer.
+  // New ▸ Sheet makes an .xlsx in .codeboard/files/ and shows the grid; a PDF opens in the PDF viewer.
   await addFromMenu(320, 320, 'Sheet')
   b = await boardWhere((x) => x.cards.some((c) => c.kind === 'sheet'), 'sheet created from add menu')
   const sheetCard = b.cards.find((c) => c.kind === 'sheet')
@@ -657,10 +657,21 @@ try {
   await addFromMenu(320, 320, 'Open file')
   b = await boardWhere((x) => x.cards.some((c) => c.kind === 'pdf'), 'pdf opened as a card')
   const pdfCard = b.cards.find((c) => c.kind === 'pdf')
-  const pdfFrame = cardById(pdfCard.id).locator('iframe.file-frame')
-  await pdfFrame.waitFor({ timeout: 10_000 })
-  assert.match(await pdfFrame.getAttribute('src'), /^codeboard-file:\/\/local\//)
-  await settle(1200)
+  // Drawn by the pdf.js viewer: the page on a canvas, its text selectable, a thumbnail per page, and it follows the file.
+  const pdfEl = cardById(pdfCard.id)
+  await pdfEl.locator('.pdf-page canvas').first().waitFor({ timeout: 15_000 })
+  await pdfEl.locator('.pdf-page .textLayer').getByText('Hello PDF').waitFor({ timeout: 10_000 })
+  assert.equal(await pdfEl.locator('.pdf-thumb').count(), 1, 'one thumbnail for a one-page PDF')
+  assert.match(await pdfEl.locator('.pdf-bar-pages').textContent(), /\/ 1/)
+  const inked = await pdfEl.locator('.pdf-page canvas').first().evaluate((c) => {
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+    for (let i = 0; i < d.length; i += 4) if (d[i] < 128) return true
+    return false
+  })
+  assert.ok(inked, 'the PDF page is drawn')
+  await writeFile(pdfPath, TINY_PDF.replace('(Hello PDF)', '(Hello BOB)'))
+  await pdfEl.locator('.pdf-page .textLayer').getByText('Hello BOB').waitFor({ timeout: 10_000 })
+  await settle(300)
   await shot('pdf-card')
 
   // A Word file opens in the docx editor, opening it doesn't rewrite it, and an edit is saved back as DOCX.
@@ -714,9 +725,188 @@ try {
   const brokenEl = await openDocx(brokenPath, 'broken.docx', brokenBefore)
   await brokenEl.getByRole('alert').getByText(/Couldn't save: the Word editor couldn't write this file/).waitFor({ timeout: 10_000 })
   assert.ok((await readFile(brokenPath)).equals(brokenBefore), 'a failed export leaves the file as it was')
+  // Remove the broken card: it keeps the unsaved edit and would retry (and fail) the export when it unmounts.
+  {
+    const brokenId = await brokenEl.getAttribute('data-frame-id')
+    await brokenEl.getByRole('button', { name: /^Delete / }).click()
+    const dlg = page.getByRole('dialog')
+    if (await dlg.count()) await dlg.getByRole('button', { name: 'Delete' }).click()
+    await boardWhere((x) => !x.cards.some((c) => c.id === brokenId), 'broken docx card removed')
+    await settle(800)
+  }
   // SuperDoc logs the export failure to the console; that one is expected.
   const exportErrors = errors.splice(errorsBefore)
   assert.ok(exportErrors.every((e) => /reading 'elements'/.test(e)), `unexpected errors: ${exportErrors.join('; ')}`)
+
+  // 7e. Images. A reply's screenshot dragged out is an image card on the same file (no copy); its heading's section
+  //     dragged out is one Markdown doc whose image link works; a circle drawn with the board's ellipse tool is the
+  //     image card's own mark; Flatten writes a new PNG with it (the original untouched); dragging the marked image
+  //     into a thread sends the marked copy; Edit image saves an edited copy as a new file.
+  const shotThread = await rightClickNewThread(320, 320, 'Show me a screenshot of the login page')
+  const shotThreadId = await shotThread.getAttribute('data-frame-id')
+  await idle()
+  const shotThreadEl = cardById(shotThreadId)
+  const loginPath = join(repoPath, 'screens', 'login.png')
+  const loginBefore = await readFile(loginPath)
+  const imgLoaded = (sel, width = 320) =>
+    page.waitForFunction(({ s, width }) => {
+      const img = document.querySelector(s)
+      return Boolean(img?.complete && img.naturalWidth === width)
+    }, { s: sel, width }, { timeout: 10_000 })
+  await imgLoaded(`.rf-card[data-frame-id="${shotThreadId}"] .msg.agent img[alt="Login screen"]`)
+
+  // Pick blocks in the reply (a click), then press on them and drag them onto bare board. A dropped card is selected,
+  // which brings it to the front.
+  async function dragOutOfReply(target) {
+    const paneBox = await pane().boundingBox()
+    const to = await emptyPanePoint({ x: paneBox.width - 220, y: 200 })
+    await target.click()
+    await settle(150)
+    const box = await target.boundingBox()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(paneBox.x + to.x, paneBox.y + to.y, { steps: 14 })
+    await settle(120)
+    await page.mouse.up()
+    await settle(300)
+  }
+
+  // One image → an image card on the reply's file.
+  await dragOutOfReply(shotThreadEl.locator('.msg.agent img[alt="Login screen"]'))
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'image' && c.props?.file === 'screens/login.png'), 'image card on the reply’s own file')
+  const imgCard = b.cards.find((c) => c.kind === 'image' && c.props?.file === 'screens/login.png')
+  assert.equal(imgCard.title, 'Login screen')
+  assert.equal(imgCard.asset, undefined, 'a picture in the project is used where it is, not copied')
+  const imgEl = cardById(imgCard.id)
+  await imgLoaded(`.rf-card[data-frame-id="${imgCard.id}"] .image-stage img`)
+  await shot('image-dragged-out')
+
+  // The heading's section (heading, picture, text) → one Markdown doc whose relative link shows the picture.
+  const cardsBefore = new Set((await readBoard()).cards.map((c) => c.id))
+  await dragOutOfReply(shotThreadEl.locator('.msg.agent h2', { hasText: 'Login screen' }))
+  b = await boardWhere((x) => x.cards.some((c) => !cardsBefore.has(c.id) && c.kind === 'doc' && c.props?.file), 'section dropped as one doc with a file')
+  const newCards = b.cards.filter((c) => !cardsBefore.has(c.id))
+  assert.equal(newCards.length, 1, 'text and image together make one card')
+  const sectionDoc = newCards[0]
+  assert.match(sectionDoc.props.file, /^\.codeboard\/files\/.+\.md$/)
+  const sectionMd = await readFile(join(repoPath, sectionDoc.props.file), 'utf8')
+  assert.match(sectionMd, /!\[Login screen\]\(\.\.\/\.\.\/screens\/login\.png\)/, `image linked relative to the doc: ${sectionMd}`)
+  assert.match(sectionMd, /The submit button overlaps the footer\./)
+  await imgLoaded(`.rf-card[data-frame-id="${sectionDoc.id}"] .doc-editor-body img`)
+  await shot('section-doc-with-image')
+
+  // Draw a circle on the image card with the board's ellipse tool: it's stored on the card, in image space.
+  await page.locator('.side-items').getByRole('button', { name: 'Login screen', exact: true }).first().click()
+  await settle(500)
+  const drawingsBefore = (await readBoard()).drawings.length
+  const stage = await imgEl.locator('.image-stage').boundingBox()
+  const topIsImage = await page.evaluate(({ x, y, id }) => document.elementFromPoint(x, y)?.closest('[data-annotate-card]')?.getAttribute('data-annotate-card') === id, {
+    x: stage.x + stage.width / 2,
+    y: stage.y + stage.height / 2,
+    id: imgCard.id,
+  })
+  assert.ok(topIsImage, 'the image card is on top where the circle is drawn')
+  await page.getByRole('button', { name: 'Draw ellipse' }).click()
+  await page.mouse.move(stage.x + stage.width * 0.25, stage.y + stage.height * 0.25)
+  await page.mouse.down()
+  await page.mouse.move(stage.x + stage.width * 0.75, stage.y + stage.height * 0.75, { steps: 10 })
+  await page.mouse.up()
+  b = await boardWhere((x) => (cardOfBoard(x, imgCard.id)?.props?.annotations ?? []).length === 1, 'circle stored on the image card')
+  const mark = cardOfBoard(b, imgCard.id).props.annotations[0]
+  assert.equal(mark.kind, 'ellipse')
+  for (const [k, want] of [['x', 0.25], ['y', 0.25], ['w', 0.5], ['h', 0.5]]) assert.ok(Math.abs(mark[k] - want) < 0.03, `mark ${k} in image space: ${JSON.stringify(mark)}`)
+  assert.equal(b.drawings.length, drawingsBefore, 'the circle is the card’s mark, not a board drawing')
+  await imgEl.locator('svg.image-marks ellipse').waitFor()
+  await shot('image-marked')
+
+  // Flatten → New card: a new PNG with the circle drawn in; the original file is unchanged.
+  await imgEl.locator('.rf-card-title').first().click()
+  await imgEl.getByRole('button', { name: 'Flatten' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'New card' }).click()
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'image' && /^\.codeboard\/assets\/login marked\.png$/.test(c.props?.file ?? '')), 'flattened copy on a new card')
+  const flatCard = b.cards.find((c) => c.kind === 'image' && c.props?.file === '.codeboard/assets/login marked.png')
+  assert.equal(flatCard.props.annotations, undefined, 'the copy has the marks in its pixels, not as marks')
+  assert.equal(cardOfBoard(b, imgCard.id).props.annotations.length, 1, 'the original card keeps its marks')
+  assert.ok((await readFile(loginPath)).equals(loginBefore), 'flattening never writes the original')
+  const pixel = (buf, x, y) =>
+    page.evaluate(async ({ b64, x, y }) => {
+      const img = new Image()
+      img.src = `data:image/png;base64,${b64}`
+      await img.decode()
+      const c = document.createElement('canvas')
+      c.width = img.naturalWidth
+      c.height = img.naturalHeight
+      const ctx = c.getContext('2d')
+      ctx.drawImage(img, 0, 0)
+      return { size: [c.width, c.height], rgb: [...ctx.getImageData(x, y, 1, 1).data.slice(0, 3)] }
+    }, { b64: buf.toString('base64'), x, y })
+  const flatPng = await readFile(join(repoPath, '.codeboard', 'assets', 'login marked.png'))
+  const onCircle = await pixel(flatPng, 80, 100)
+  assert.deepEqual(onCircle.size, [320, 200], 'flattened at the picture’s natural size')
+  assert.ok(onCircle.rgb[0] > 200 && onCircle.rgb[2] < 160, `the circle's stroke is in the pixels: ${onCircle.rgb}`)
+  assert.deepEqual((await pixel(loginBefore, 80, 100)).rgb, [232, 232, 236], 'the original has no circle there')
+  await shot('image-flattened')
+
+  // Drag the marked image card into the screenshot thread (the image picked up, so it floats over the board while the
+  // thread is brought into view): the agent gets the marked copy and the original. Flatten moved the view to the new
+  // card, so bring the original back into view first.
+  await page.locator('.side-items').getByRole('button', { name: 'Login screen', exact: true }).first().click()
+  await settle(500)
+  await imgEl.getByRole('button', { name: /^Pick up / }).click()
+  await settle(200)
+  await page.locator('.side-items').getByRole('button', { name: 'Show me a screenshot of the login page', exact: true }).first().click()
+  await settle(500)
+  const imgHead = await imgEl.locator('.rf-card-head').boundingBox()
+  const threadCol = await shotThreadEl.locator('.card-main-col').boundingBox()
+  assert.ok(imgHead && threadCol, 'image card and thread both on screen')
+  const imgGrab = await page.evaluate(({ id, y, x0, x1 }) => {
+    for (let x = x1; x > x0; x -= 12) {
+      const el = document.elementFromPoint(x, y)
+      if (el?.closest('.rf-card-head') && el.closest('.rf-card')?.getAttribute('data-frame-id') === id && !el.closest('button')) return x
+    }
+    return null
+  }, { id: imgCard.id, y: imgHead.y + 14, x0: imgHead.x, x1: imgHead.x + imgHead.width - 8 })
+  assert.ok(imgGrab, 'image card header has a visible grab spot')
+  await page.mouse.move(imgGrab, imgHead.y + 14)
+  await page.mouse.down()
+  await page.mouse.move(threadCol.x + threadCol.width / 2, threadCol.y + threadCol.height / 2, { steps: 12 })
+  await settle(150)
+  await page.mouse.up()
+  await shotThreadEl.locator('.composer-refs').getByText('Login screen').waitFor({ timeout: 5000 })
+  await send(shotThreadEl, 'Fix what I circled')
+  await idle()
+  const markedReply = shotThreadEl.locator('.msg.agent', { hasText: 'Looked at the marked copy' })
+  await markedReply.waitFor({ timeout: 10_000 })
+  const markedName = /marked copy (\S+\.png)/.exec(await markedReply.innerText())?.[1]
+  assert.match(markedName ?? '', /^login-marked-[0-9a-f]{8}\.png$/, `marked copy named after the picture: ${markedName}`)
+  assert.ok(existsSync(join(repoPath, '.codeboard', 'assets', markedName)), 'the marked copy is in the board’s assets')
+  assert.ok((await readFile(loginPath)).equals(loginBefore), 'sending never writes the original')
+  await shot('marked-image-sent')
+  await imgEl.getByRole('button', { name: /^Place .* here$/ }).click()
+  await settle(200)
+
+  // Edit image → rotate a quarter turn, black & white → Save as new file: the card shows "login edited.png"; the
+  // original stays.
+  await page.locator('.side-items').getByRole('button', { name: 'Login screen', exact: true }).first().click()
+  await settle(500)
+  await imgEl.locator('.rf-card-title').first().click()
+  await imgEl.getByRole('button', { name: 'Edit image' }).click()
+  const editor = page.getByRole('dialog', { name: 'Edit Login screen' })
+  await editor.locator('.image-editor-body .cropper-crop-box').waitFor({ timeout: 15_000 })
+  await editor.getByRole('button', { name: 'Rotate right' }).click()
+  await editor.getByLabel('Filter').selectOption({ label: 'Black & white' })
+  await settle(400)
+  await shot('image-editor')
+  await editor.getByRole('button', { name: 'Save as new file' }).click()
+  await editor.waitFor({ state: 'hidden', timeout: 10_000 })
+  b = await boardWhere((x) => cardOfBoard(x, imgCard.id)?.props?.file === 'screens/login edited.png', 'card shows the edited copy')
+  // Turned a quarter right, the 320×200 picture is 200×320 and the button (x 100–220, y 140–176) lands at x 24–59.
+  const edited = await pixel(await readFile(join(repoPath, 'screens', 'login edited.png')), 40, 160)
+  assert.deepEqual(edited.size, [200, 320], 'rotated a quarter turn')
+  const [r, g, bl] = edited.rgb
+  assert.ok(r < 90 && Math.abs(r - g) <= 2 && Math.abs(g - bl) <= 2, `the button, now grey: ${edited.rgb}`)
+  assert.ok((await readFile(loginPath)).equals(loginBefore), 'saving as a new file leaves the original alone')
+  await imgLoaded(`.rf-card[data-frame-id="${imgCard.id}"] .image-stage img`, 200)
 
   // 8. Restart Electron and verify board persistence.
   await app.close()

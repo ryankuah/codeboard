@@ -57,6 +57,17 @@ import {
   toStoredPath,
 } from '../core/files'
 import { isHtmlBody } from '../core/html'
+import {
+  addAnnotation,
+  classifyImageSrc,
+  hasVisibleAnnotations,
+  markdownImages,
+  projectRelative,
+  removeAnnotations,
+  replaceImageWithFlattened,
+  updateAnnotation,
+} from '../core/images'
+import type { ResolvedImage } from '../core/images'
 import { activeConnectionOf, reconcileConnections, savedConnections } from '../core/connections'
 import type { Connection, ProviderStatus, ThinkingLevel } from '../core/connections'
 import type { Board, Card, CardKind, MessageRef, Project } from '../core/model'
@@ -77,6 +88,7 @@ import {
   NODE_TERMINAL_W,
   NODE_THREAD_W,
   rootCards,
+  rootOfCard,
   ROW_GAP,
   threadPropsOf,
 } from '../core/model'
@@ -92,6 +104,7 @@ import type { DialogState, MenuState } from './dialogs'
 import { htmlToFileText } from './doc-editor'
 import { pickRelinkPath } from './file-doc'
 import { createFileSyncer } from './file-sync'
+import { imageFileOf, isLocalImage, markedCopyForAgent, writeFlattened } from './image-flatten'
 import type { FrameActions } from './frames'
 import { AppStore } from './store'
 
@@ -108,7 +121,8 @@ async function renameCardAndFile(projectId: string, cardId: string, title: strin
   const c = b && cardOf(b, cardId)
   if (!c) return
   const codebasePath = store.project(projectId)?.codebasePath
-  const file = cardFileOf(c)
+  // An image keeps its file name: its title is often a caption, and docs and code link to the picture by name.
+  const file = cardKind(c) === 'image' ? undefined : cardFileOf(c)
   const next = file ? renamedFilePath(file, title) : undefined
   if (!file || !next || next === file || !cardFiles.available()) {
     store.commit(projectId, (cur) => renameCard(cur, cardId, title))
@@ -852,7 +866,26 @@ export function App() {
   )
 
   const actions: FrameActions = {
-    send: (threadId, text, quote, refs) => ensureConnection() && runner.send(projectId, threadId, text, quote, refs),
+    send: (threadId, text, quote, refs) => {
+      if (!ensureConnection()) return
+      const b = store.board(projectId)
+      const marked = (refs ?? []).filter((r) => r.kind === 'card' && r.cardKind === 'image' && b && hasVisibleAnnotations(cardOf(b, r.id)))
+      if (!marked.length) return runner.send(projectId, threadId, text, quote, refs)
+      // An image with marks goes to the agent as a copy with the marks drawn in (the original stays as it is).
+      void Promise.all(
+        (refs ?? []).map(async (r) => {
+          const c = marked.includes(r) && b ? cardOf(b, r.id) : undefined
+          if (!c || !isLocalImage(c)) return r
+          try {
+            const source = await imageFileOf(c, projectId, project?.codebasePath)
+            return source ? { ...r, marked: await markedCopyForAgent(projectId, c, source) } : r
+          } catch (e) {
+            store.setNotice(`Sent “${c.title}” without its marks: ${errorText(e)}`)
+            return r
+          }
+        }),
+      ).then((withMarks) => runner.send(projectId, threadId, text, quote, withMarks))
+    },
     retry: (threadId, replyId) => ensureConnection() && runner.retry(projectId, threadId, replyId),
     cancel: (threadId, replyId) => runner.cancel(projectId, threadId, replyId),
     respondRequest: (threadId, replyId, requestId, response) =>
@@ -1016,6 +1049,10 @@ export function App() {
     relinkFile: (cardId) => {
       void relinkFile(cardId)
     },
+    addAnnotation: (cardId, shape) => commit((b) => addAnnotation(b, cardId, shape)),
+    updateAnnotation: (cardId, id, patch) => commit((b) => updateAnnotation(b, cardId, id, patch)),
+    removeAnnotations: (cardId, ids) => commit((b) => removeAnnotations(b, cardId, ids)),
+    flattenImage: (cardId) => flattenImage(cardId),
     addImageCard: (parentId, dataUrl, title) => {
       if (!projectId || !boardStore.available()) return
       void boardStore
@@ -1196,9 +1233,15 @@ export function App() {
     if (kind === 'terminal') return addTerminalAt(at)
     if (kind === 'image' || kind === 'video') {
       if (!boardStore.available()) return
+      // Pictures already in the project open in place; anything from elsewhere is copied into the board's assets.
       void boardStore
         .pickMedia()
-        .then((paths) => importMediaData(paths.map((p) => ({ filePath: p, filename: p.split(/[\\/]/).pop() || 'media' })), at))
+        .then((paths) => {
+          const inPlace = paths.filter((p) => cardKindForFile(p) === 'image' && projectRelative(project?.codebasePath, p) !== undefined)
+          if (inPlace.length) openFilesAt(inPlace, at)
+          const copied = paths.filter((p) => !inPlace.includes(p))
+          return importMediaData(copied.map((p) => ({ filePath: p, filename: p.split(/[\\/]/).pop() || 'media' })), at)
+        })
         .catch(() => {})
       return
     }
@@ -1240,11 +1283,72 @@ export function App() {
     focusFrame(threadId, refs.length ? refs : undefined)
   }
 
-  const dropChatToCard = (content: string, at: { x: number; y: number }): string | undefined => {
+  /** Flatten an image card's marks into a new PNG; the card shows it (marks cleared), or a new card does. */
+  const flattenImage = (cardId: string) => {
+    const b = store.board(projectId)
+    const c = b && cardOf(b, cardId)
+    if (!c || !cardFiles.available() || !boardStore.available()) return
+    const codebasePath = project?.codebasePath
+    const run = async (mode: 'replace' | 'new') => {
+      try {
+        const cur = cardOf(store.board(projectId)!, cardId) ?? c
+        const source = await imageFileOf(cur, projectId, codebasePath)
+        if (!source) throw new Error('this image has no file on this computer')
+        const file = toStoredPath(codebasePath, await writeFlattened(projectId, cur, source))
+        if (mode === 'replace') return commit((x) => replaceImageWithFlattened(x, cardId, file))
+        let newId = ''
+        commit((x) => {
+          const self = cardOf(x, cardId) ?? cur
+          const root = rootOfCard(x, self)
+          const w = cardNodeWidth(self)
+          const spot = freeSpotNear(x, root.x + cardNodeWidth(root) + ROW_GAP, root.y, w)
+          const r = addCard(x, { kind: 'image', title: `${self.title} (marked)`, props: { file }, x: spot.x, y: spot.y })
+          newId = r.id
+          return r.board
+        })
+        if (newId) showNew(newId)
+      } catch (e) {
+        store.setNotice(`Couldn't flatten the marks: ${errorText(e)}`)
+      }
+    }
+    setDialog({
+      kind: 'confirm',
+      title: 'Flatten the marks?',
+      body: 'Saves a copy of the picture with the marks drawn in, as a new PNG in .codeboard/assets/. The original file is not changed.',
+      submit: 'Replace on this card',
+      onSubmit: () => void run('replace'),
+      alt: { label: 'New card', onSubmit: () => void run('new') },
+    })
+  }
+
+  /**
+   * Where each image in dropped reply Markdown lives: a file in the project (copied into the board's assets only
+   * when it's outside the project) or a web URL. Without a project folder, board assets and URLs stay as they are.
+   */
+  const resolveDropImages = async (content: string): Promise<Map<string, ResolvedImage> | undefined> => {
+    const imgs = markdownImages(content)
+    if (!imgs.length || !boardStore.available()) return undefined
+    const map = new Map<string, ResolvedImage>()
+    await Promise.all(
+      imgs.map(async ({ src }) => {
+        if (!project?.codebasePath) {
+          const kind = classifyImageSrc(src).kind
+          if (kind === 'remote' || kind === 'name') map.set(src, { url: src })
+          return
+        }
+        const r = await boardStore.resolveImageSrc(projectId, src).catch(() => undefined)
+        if (r) map.set(src, r)
+      }),
+    )
+    return map
+  }
+
+  const dropChatToCard = async (content: string, at: { x: number; y: number }): Promise<string | undefined> => {
+    const images = await resolveDropImages(content)
     let createdId: string | undefined
     let writtenHtml: { id: string; html: string } | undefined
     commit((b) => {
-      const r = createCardFromChatDrop(b, content, at)
+      const r = createCardFromChatDrop(b, content, at, Date.now(), images)
       createdId = r.id
       if (r.kind === 'html' && r.html) writtenHtml = { id: r.id, html: r.html }
       return r.board

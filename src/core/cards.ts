@@ -5,6 +5,7 @@ import type { BrowserProps, Card, CardKind, Message, ThreadProps } from './model
 import { devicePropsOf, terminalPropsOf, threadPropsOf } from './model.ts'
 import { cardFileOf, fileKindFor } from './files.ts'
 import type { CardFileSpec } from './files.ts'
+import { IMAGE_EXTENSIONS } from './images.ts'
 import { transcript } from './prompts.ts'
 import type { PromptArtifact, PromptRef } from './prompts.ts'
 
@@ -326,7 +327,11 @@ registerCardCore({
   },
 })
 
+// Image cards are views of an image file (props.file) like other file cards; older ones and videos keep a file name
+// in .codeboard/assets/ (asset). Marks drawn on an image live in its props (see images.ts), never in the file.
 function registerMediaCard(kind: 'image' | 'video', label: string) {
+  const fileOf = async (host: CardContextHost, projectId: string, c: Card) =>
+    cardFileOf(c) ?? (c.asset ? ((await host.assetAbsPath?.(projectId, c.asset).catch(() => undefined)) ?? c.asset) : undefined)
   registerCardCore({
     kind,
     label,
@@ -334,16 +339,15 @@ function registerMediaCard(kind: 'image' | 'video', label: string) {
     defaultWidth: DEFAULT_MEDIA_W,
     defaultChildWidth: 440,
     deleteLabel: 'Delete media…',
+    ...(kind === 'image' ? { files: { extensions: IMAGE_EXTENSIONS, binary: true } } : {}),
     prepareCreate(spec) {
-      return { body: spec.body ?? '', ...(spec.asset ? { asset: spec.asset } : {}) }
+      return { body: spec.body ?? '', ...(spec.asset ? { asset: spec.asset } : {}), ...(spec.props ? { props: spec.props } : {}) }
     },
     async resolveAttachedContext(host, projectId, c) {
-      const absPath = c.asset ? await host.assetAbsPath?.(projectId, c.asset).catch(() => undefined) : undefined
-      return { kind, title: c.title, filePath: absPath ?? c.asset }
+      return { kind, title: c.title, filePath: await fileOf(host, projectId, c) }
     },
     async resolveRefContext(host, projectId, c) {
-      const absPath = c.asset ? await host.assetAbsPath?.(projectId, c.asset).catch(() => undefined) : undefined
-      return { kind: 'card', cardKind: kind, artifactKind: kind, title: c.title, filePath: absPath ?? c.asset }
+      return { kind: 'card', cardKind: kind, artifactKind: kind, title: c.title, filePath: await fileOf(host, projectId, c) }
     },
     formatAttachedPrompt(a) {
       return [

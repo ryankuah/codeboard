@@ -362,9 +362,9 @@ export class Runner {
     projectId: string,
     board: Board,
     refs: MessageRef[] | undefined,
-  ): Promise<Array<MessageRef & { absPath?: string; file?: boolean }> | undefined> {
+  ): Promise<Array<MessageRef & { absPath?: string; file?: boolean; markedPath?: string }> | undefined> {
     if (!refs?.length) return undefined
-    const out: Array<MessageRef & { absPath?: string; file?: boolean }> = []
+    const out: Array<MessageRef & { absPath?: string; file?: boolean; markedPath?: string }> = []
     for (const ref of refs) {
       if (ref.kind === 'drawing') {
         const absPath = ref.asset ? await this.host.assetAbsPath?.(projectId, ref.asset).catch(() => undefined) : undefined
@@ -373,10 +373,13 @@ export class Runner {
         const card = cardOf(board, ref.id)
         const ck = card ? card.kind : refCardKind(ref)
         let absPath: string | undefined
+        // An image with marks drawn on it also goes as a copy with the marks (made by the UI when it was sent).
+        const markedPath = ref.marked ? await this.host.assetAbsPath?.(projectId, ref.marked).catch(() => undefined) : undefined
+        const marked = markedPath ? { markedPath } : {}
         if (card && isFileBacked(card)) {
           absPath = cardAbsPath(card, this.host.codebasePath(projectId))
           if (absPath) {
-            out.push({ ...ref, absPath, file: true })
+            out.push({ ...ref, absPath, file: true, ...marked })
             continue
           }
         }
@@ -386,7 +389,7 @@ export class Runner {
           const ctx = await this.host.readElementContext?.(projectId, card.id).catch(() => undefined)
           absPath = ctx?.absPath
         }
-        out.push({ ...ref, ...(absPath ? { absPath } : {}) })
+        out.push({ ...ref, ...(absPath ? { absPath } : {}), ...marked })
       }
     }
     return out

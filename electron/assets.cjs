@@ -1,12 +1,12 @@
 // Serves a board's images, videos and HTML elements from the project's .codeboard/ folder.
 // HTML elements run in an isolated iframe and talk to the app exclusively via window.codeboard postMessage.
 const { protocol } = require('electron')
-const { readBoardAsset, readBoardElementFile, isBoardAsset } = require('./board.cjs')
+const { readBoardAsset, readProjectMedia, readBoardElementFile, isBoardAsset } = require('./board.cjs')
 
 const BOARD_SCHEME = 'board-asset'
 const TYPES = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
-  avif: 'image/avif', svg: 'image/svg+xml', html: 'text/html; charset=utf-8',
+  avif: 'image/avif', bmp: 'image/bmp', svg: 'image/svg+xml', html: 'text/html; charset=utf-8',
   css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', json: 'application/json; charset=utf-8',
   mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/x-m4v', ogv: 'video/ogg',
 }
@@ -99,9 +99,14 @@ function boardAssetResponse(url, rangeHeader) {
     let content
     let name
     if (parts.length === 1) {
+      // A board asset by file name, else an image or video in the project folder by path (replies, docs).
       name = parts[0]
-      if (!isBoardAsset(name)) return new Response(null, { status: 404 })
-      content = readBoardAsset(boardId, name)
+      try {
+        if (!isBoardAsset(name)) throw new Error('not an asset name')
+        content = readBoardAsset(boardId, name)
+      } catch {
+        content = readProjectMedia(boardId, name)
+      }
     } else if (parts.length === 3 && parts[0] === 'elements') {
       const elementId = parts[1]
       name = parts[2]

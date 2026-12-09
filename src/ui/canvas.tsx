@@ -30,6 +30,8 @@ import {
   X,
 } from 'lucide-react'
 import { cardKindForFile } from '../core/cards'
+import { annotationsHidden, annotationsOf, fromImageSpace, projectRelative, toImageSpace } from '../core/images'
+import type { Rect } from '../core/images'
 import type { Board, CardKind, DrawingShape, MessageRef } from '../core/model'
 import { AddCardMenu } from './add-card-menu'
 import type { AddCardMenuState } from './add-card-menu'
@@ -53,6 +55,7 @@ import type { DragTurnPayload } from './chat'
 import type { AgentControlProps } from './connections'
 import type { Bounds } from './drawing-export'
 import { arrowHead, drawingPad, exportDrawingsPng, pointInShape, shapeBounds, smoothPath, TEXT_LINE, TEXT_SIZE, textBox, transformShape } from './drawing-export'
+import { editAnnotationText, setLiveAnnotation } from './image-annotations'
 import type { FrameActions } from './frames'
 
 export type Tool = 'select' | 'pan' | 'freehand' | 'rect' | 'ellipse' | 'arrow' | 'text' | 'eraser'
@@ -133,7 +136,8 @@ export type CanvasProps = {
   addTerminalAt(at: { x: number; y: number }): void
   /** Create a card of any registered kind at a board point (from the right-click add menu). */
   addCardAt(kind: CardKind, at: { x: number; y: number }): void
-  createCardFromChatDrop(content: string, at: { x: number; y: number }): string | undefined
+  /** Resolves once the card exists (images in the dropped reply are located first). */
+  createCardFromChatDrop(content: string, at: { x: number; y: number }): Promise<string | undefined>
   /** Open files (absolute paths) as file-backed cards at a board point. */
   openFilesAt(paths: string[], at: { x: number; y: number }): void
   /** Right-click menu "Open file…": native dialog, then open what was picked at `at`. */
@@ -579,10 +583,10 @@ function BoardFlow(props: CanvasProps) {
   const dropChatBlock = useCallback(
     (content: string, point: { x: number; y: number }) => {
       const pt = rf.screenToFlowPosition(point)
-      const id = propsRef.current.createCardFromChatDrop(content, { x: pt.x - 240, y: pt.y - 24 })
-      if (!id) return
       window.getSelection()?.removeAllRanges()
-      setSelectedIds(new Set([id]))
+      void propsRef.current.createCardFromChatDrop(content, { x: pt.x - 240, y: pt.y - 24 }).then((id) => {
+        if (id) setSelectedIds(new Set([id]))
+      })
     },
     [rf],
   )
@@ -808,14 +812,17 @@ function BoardFlow(props: CanvasProps) {
     if (!dropped.length) return
     e.preventDefault()
     const at = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY })
-    // Files a card type opens (documents, sheets, PDFs, code…) open in place as file cards; images and videos are
-    // imported into the board's assets as before.
+    // Files a card type opens (documents, sheets, PDFs, code…) open in place as file cards. Images and videos from
+    // outside the project are copied into the board's assets (a Desktop screenshot may not stay there); images already
+    // in the project open in place.
     const openPaths: string[] = []
     const media: File[] = []
     for (const f of dropped) {
       const p = boardStore.pathForFile(f)
-      if (p && cardKindForFile(p)) openPaths.push(p)
-      else if (f.type.startsWith('image/') || f.type.startsWith('video/')) media.push(f)
+      const isMedia = f.type.startsWith('image/') || f.type.startsWith('video/')
+      const inProject = Boolean(p && codebasePath && projectRelative(codebasePath, p) !== undefined)
+      if (p && cardKindForFile(p) && (!isMedia || inProject)) openPaths.push(p)
+      else if (isMedia) media.push(f)
     }
     if (openPaths.length) props.openFilesAt(openPaths, at)
     if (media.length) void readFiles(media).then((list) => props.importMediaData(list, at))
@@ -823,9 +830,38 @@ function BoardFlow(props: CanvasProps) {
 
   // ─── Drawing Tools ───────────────────────────────────────────────────────
 
+  /**
+   * The image card under the pointer, if the topmost card there is one: drawing on it makes marks that belong to the
+   * card (core/images.ts). Its picture's box is returned in board coordinates.
+   */
+  const annotateTargetAt = (clientX: number, clientY: number): { cardId: string; rect: Rect } | undefined => {
+    for (const el of document.elementsFromPoint(clientX, clientY)) {
+      // A board drawing over the card wins; layers that aren't a card (the capture overlay, wrappers) are looked past.
+      if (el.closest('.react-flow__node')) return undefined
+      if (!el.closest('.rf-card')) continue
+      const stage = el.closest<HTMLElement>('[data-annotate-card]')
+      if (!stage?.dataset.annotateCard) return undefined
+      const r = stage.getBoundingClientRect()
+      const a = rf.screenToFlowPosition({ x: r.left, y: r.top })
+      const b = rf.screenToFlowPosition({ x: r.right, y: r.bottom })
+      if (b.x - a.x < 1 || b.y - a.y < 1) return undefined
+      return { cardId: stage.dataset.annotateCard, rect: { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y } }
+    }
+    return undefined
+  }
+
   const eraseAt = (clientX: number, clientY: number) => {
     const pt = rf.screenToFlowPosition({ x: clientX, y: clientY })
-    const hit = [...boardRef.current.drawings].reverse().find((d) => pointInShape(pt.x, pt.y, d, 14 / Math.max(0.2, rf.getViewport().zoom)))
+    const tolerance = 14 / Math.max(0.2, rf.getViewport().zoom)
+    const target = annotateTargetAt(clientX, clientY)
+    if (target) {
+      const card = cardOf(boardRef.current, target.cardId)
+      if (!annotationsHidden(card)) {
+        const mark = [...annotationsOf(card)].reverse().find((a) => pointInShape(pt.x, pt.y, fromImageSpace(a, target.rect), tolerance))
+        if (mark) return actions.removeAnnotations?.(target.cardId, [mark.id])
+      }
+    }
+    const hit = [...boardRef.current.drawings].reverse().find((d) => pointInShape(pt.x, pt.y, d, tolerance))
     if (hit) props.removeDrawings([hit.id])
   }
 
@@ -834,8 +870,18 @@ function BoardFlow(props: CanvasProps) {
     e.preventDefault()
     e.stopPropagation()
     const start = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY })
+    // Over an image card, the same tools draw on the picture instead of the board.
+    const target = tool === 'eraser' ? undefined : annotateTargetAt(e.clientX, e.clientY)
 
     if (tool === 'text') {
+      if (target && actions.addAnnotation) {
+        const id = newDrawingId()
+        const draft = { kind: 'text' as const, x: start.x, y: start.y - (TEXT_SIZE * TEXT_LINE) / 2, text: '', fontSize: TEXT_SIZE, color, strokeWidth }
+        actions.addAnnotation(target.cardId, { ...toImageSpace(draft, target.rect), id, createdAt: Date.now() })
+        setTool('select')
+        editAnnotationText({ cardId: target.cardId, id })
+        return
+      }
       startText(start)
       return
     }
@@ -855,7 +901,16 @@ function BoardFlow(props: CanvasProps) {
     if (tool === 'freehand') draft = { kind: 'freehand', x: start.x, y: start.y, points: [{ x: start.x, y: start.y }], color, strokeWidth }
     else if (tool === 'arrow') draft = { kind: 'arrow', x: start.x, y: start.y, points: [start, start], color, strokeWidth }
     else draft = { kind: tool, x: start.x, y: start.y, w: 0, h: 0, color, strokeWidth }
-    setLiveShape(draft)
+    /** Normalized (rect and ellipse boxes have positive sizes). */
+    const settled = (d: typeof draft) => {
+      if (d.kind !== 'rect' && d.kind !== 'ellipse') return d
+      const b = shapeBounds({ ...d, id: '', createdAt: 0 })
+      return { ...d, x: b.x, y: b.y, w: b.w, h: b.h }
+    }
+    // The mark being drawn shows on the image card (cards sit above the board's drawing layer).
+    const showLive = (d: typeof draft) =>
+      target ? setLiveAnnotation({ cardId: target.cardId, shape: { ...toImageSpace(settled(d), target.rect), id: 'live', createdAt: 0 } }) : setLiveShape(d)
+    showLive(draft)
 
     const onMove = (ev: PointerEvent) => {
       const pt = rf.screenToFlowPosition({ x: ev.clientX, y: ev.clientY })
@@ -868,12 +923,13 @@ function BoardFlow(props: CanvasProps) {
       } else {
         draft = { ...draft, w: pt.x - start.x, h: pt.y - start.y }
       }
-      setLiveShape(draft)
+      showLive(draft)
     }
     const onUp = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       setLiveShape(null)
+      if (target) setLiveAnnotation(null)
       const meaningful =
         draft.kind === 'freehand'
           ? (draft.points?.length ?? 0) >= 2
@@ -881,11 +937,13 @@ function BoardFlow(props: CanvasProps) {
             ? Math.hypot((draft.points?.[1]?.x ?? 0) - start.x, (draft.points?.[1]?.y ?? 0) - start.y) > 12
             : Math.abs(draft.w ?? 0) > 10 || Math.abs(draft.h ?? 0) > 10
       if (!meaningful) return
-      if (draft.kind === 'rect' || draft.kind === 'ellipse') {
-        const b = shapeBounds({ ...draft, id: '', createdAt: 0 })
-        draft = { ...draft, x: b.x, y: b.y, w: b.w, h: b.h }
-      }
+      draft = settled(draft)
       const id = newDrawingId()
+      if (target && actions.addAnnotation) {
+        actions.addAnnotation(target.cardId, { ...toImageSpace(draft, target.rect), id, createdAt: Date.now() })
+        if (draft.kind !== 'freehand') setTool('select')
+        return
+      }
       props.addDrawing({ ...draft, id })
       if (draft.kind !== 'freehand') {
         setTool('select')

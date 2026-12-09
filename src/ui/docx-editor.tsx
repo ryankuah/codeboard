@@ -23,7 +23,23 @@ async function blobToBase64(blob: Blob): Promise<string> {
 
 // When SuperDoc can't export a document it emits "exception" and returns the bytes it was opened with, which would
 // silently write the old document over the user's edits. Treat that as a failed save so the card says so.
-async function exportDocx(sd: SuperDoc): Promise<string> {
+// A save the card starts as it closes (the unmount flush) still needs the editor, so a closed editor stays alive
+// briefly and until any export in flight has finished; only then is it destroyed.
+const CLOSE_GRACE_MS = 1500
+type Instance = { sd: SuperDoc; destroyed: boolean; exporting: Promise<unknown> | null }
+
+async function exportDocx(inst: Instance): Promise<string> {
+  if (inst.destroyed) throw new Error("the Word editor was closed before it could save. Reopen the card to keep editing")
+  const run = exportFrom(inst.sd)
+  inst.exporting = run
+  try {
+    return await run
+  } finally {
+    if (inst.exporting === run) inst.exporting = null
+  }
+}
+
+async function exportFrom(sd: SuperDoc): Promise<string> {
   let failure: unknown
   const onException = (payload: { error?: unknown }) => {
     failure ??= payload?.error ?? new Error('export failed')
@@ -61,12 +77,23 @@ export default function DocxEditor({
   const toolbarId = `docx-toolbar-${useId().replace(/[^\w-]/g, '')}`
   const host = useRef<HTMLDivElement>(null)
   const sdRef = useRef<SuperDoc | null>(null)
+  const instRef = useRef<Instance | null>(null)
   // SuperDoc throws if its mode is changed before it reports ready.
   const readyRef = useRef(false)
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
   const latest = useRef({ base64, editable, name })
   latest.current = { base64, editable, name }
+
+  // Declared before the editor effect so that on unmount its cleanup runs first and the editor effect can tell an
+  // unmount (keep the editor for the closing save) from a reload (destroy now; reloads only happen without edits).
+  const unmounting = useRef(false)
+  useEffect(() => {
+    unmounting.current = false
+    return () => {
+      unmounting.current = true
+    }
+  }, [])
 
   useEffect(() => {
     let ready = false
@@ -80,6 +107,10 @@ export default function DocxEditor({
       documentMode: startEditable ? 'editing' : 'viewing',
       // SuperDoc reports each opened document to its servers by default; Codeboard keeps documents local.
       telemetry: { enabled: false },
+      // The page follows the card's width (never larger than its real size), so the whole line is in view, and the
+      // toolbar tucks buttons that don't fit the card (not the window) into its overflow menu.
+      zoom: { mode: 'fit-width', initial: 65, fitWidth: { min: 25, max: 100, padding: 28 } },
+      modules: { toolbar: { responsiveToContainer: true } },
       onReady: () => {
         if (sdRef.current !== sd) return
         readyRef.current = true
@@ -89,15 +120,27 @@ export default function DocxEditor({
         window.setTimeout(() => (ready = true), 300)
       },
       onEditorUpdate: () => {
-        if (!ready) return
-        onChangeRef.current(() => exportDocx(sd))
+        if (!ready || !instRef.current || instRef.current.sd !== sd) return
+        const inst = instRef.current
+        onChangeRef.current(() => exportDocx(inst))
       },
     })
+    const inst: Instance = { sd, destroyed: false, exporting: null }
+    instRef.current = inst
     sdRef.current = sd
     return () => {
       sdRef.current = null
       readyRef.current = false
-      sd.destroy()
+      if (instRef.current === inst) instRef.current = null
+      const destroy = () => {
+        inst.destroyed = true
+        sd.destroy()
+      }
+      if (!unmounting.current) {
+        destroy()
+        return
+      }
+      window.setTimeout(() => void Promise.resolve(inst.exporting).catch(() => {}).finally(destroy), CLOSE_GRACE_MS)
     }
   }, [version])
 

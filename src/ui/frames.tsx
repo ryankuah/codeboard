@@ -1,6 +1,6 @@
 // Unified actions and card body dispatcher via the Card UI Registry.
 import React from 'react'
-import type { Board, Card, CardKind, MessageRef } from '../core/model'
+import type { Board, Card, CardKind, DrawingShape, MessageRef } from '../core/model'
 import { cardKind } from '../core/model'
 import { getCardUI } from './card-registry'
 import type { AgentControlProps } from './connections'
@@ -65,6 +65,12 @@ export type FrameActions = {
   renameCard(cardId: string, title: string): void
   /** Point a file card whose file went missing at another file. */
   relinkFile?(cardId: string): void
+  /** Marks on an image card (image space; see core/images.ts). */
+  addAnnotation?(cardId: string, shape: DrawingShape): void
+  updateAnnotation?(cardId: string, id: string, patch: Partial<Omit<DrawingShape, 'id' | 'createdAt'>>): void
+  removeAnnotations?(cardId: string, ids: string[]): void
+  /** Write a copy of an image with its marks drawn in; asks whether the card should show it or a new card should. */
+  flattenImage?(cardId: string): void
   menu(state: MenuState): void
   close(): void
 }

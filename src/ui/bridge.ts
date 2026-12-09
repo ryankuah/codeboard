@@ -64,6 +64,9 @@ export const boardStore = {
   importAsset: (req: { projectId: string; filePath?: string; dataUrl?: string; filename?: string }) =>
     call<ImportedAsset>('board', 'importAsset', req),
   assetAbsPath: (projectId: string, name: string) => call<string>('board', 'assetAbsPath', { projectId, name }),
+  /** Where an image from a reply lives in the project (copied into .codeboard/assets/ only if it's outside). */
+  resolveImageSrc: (projectId: string, src: string) =>
+    call<{ file: string } | { url: string }>('board', 'resolveImageSrc', { projectId, src }),
   writeElementHtml: (projectId: string, elementId: string, html: string) =>
     call<{ absPath: string; relPath: string }>('board', 'writeElementHtml', { projectId, elementId, html }),
   readElementHtml: (projectId: string, elementId: string) =>
@@ -224,7 +227,8 @@ export const cardFiles = {
   /** `notify`: tell the cards showing this file (for writes that don't come from the card itself). */
   writeText: (path: string, text: string, opts: { exclusive?: boolean; notify?: boolean } = {}) =>
     call<{ path: string; hash: string }>('cardfiles', 'write', { path, text, ...opts }),
-  writeBase64: (path: string, base64: string) => call<{ path: string; hash: string }>('cardfiles', 'write', { path, base64 }),
+  writeBase64: (path: string, base64: string, opts: { notify?: boolean } = {}) =>
+    call<{ path: string; hash: string }>('cardfiles', 'write', { path, base64, ...opts }),
   rename: (from: string, to: string) => call<{ path: string }>('cardfiles', 'rename', { from, to }),
   watch: (path: string) => call<{ ok: boolean }>('cardfiles', 'watch', { path }),
   unwatch: (path: string) => call<{ ok: boolean }>('cardfiles', 'unwatch', { path }),

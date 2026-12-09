@@ -4598,23 +4598,273 @@ button.ref-pill:hover {
   min-height: 0;
   position: relative;
 }
+/* SuperDoc's toolbar, menus and popups in the board's dark colors (its own rules sit in @layer superdoc, so these
+   win). They're set on :root because SuperDoc puts some popups at the end of <body>. The page stays white paper. */
+:root {
+  --sd-ui-font-family: 'Geist Variable', -apple-system, sans-serif;
+  --sd-ui-bg: #1d1e22;
+  --sd-ui-text: #dfe0e4;
+  --sd-ui-text-muted: #96979e;
+  --sd-ui-text-disabled: #5d5f66;
+  --sd-ui-border: #33353b;
+  --sd-ui-hover-bg: #2a2c31;
+  --sd-ui-active-bg: #3a2c22;
+  --sd-ui-disabled-bg: #24252a;
+  --sd-ui-action: #f2ab74;
+  --sd-ui-action-hover: #f5bd8f;
+  --sd-ui-action-text: #1a1410;
+  --sd-ui-shadow: 0 6px 20px #00000066;
+  --sd-ui-toolbar-bg: #18191c;
+  --sd-ui-toolbar-button-text: #c9cad0;
+  --sd-ui-toolbar-button-hover-bg: #2a2c31;
+  --sd-ui-toolbar-button-active-bg: #3a2c22;
+  --sd-ui-dropdown-bg: #1d1e22;
+  --sd-ui-dropdown-border: #33353b;
+  --sd-ui-dropdown-hover-bg: #2a2c31;
+  --sd-ui-dropdown-active-bg: #3a2c22;
+  --sd-ui-dropdown-shadow: 0 10px 28px #00000080;
+  --sd-ui-tooltip-bg: #2a2c31;
+  --sd-ui-tooltip-text: #eeeff1;
+  --sd-ui-menu-bg: #1d1e22;
+  --sd-ui-menu-header-bg: #18191c;
+  --sd-ui-menu-text-muted: #96979e;
+  --sd-ui-menu-shadow: 0 0 0 1px #33353b, 0 10px 24px #00000080;
+  --sd-ui-surface-bg: #1d1e22;
+  --sd-ui-surface-shadow: 0 10px 32px #00000080;
+  --sd-ui-ruler-bg: #18191c;
+  --sd-ui-tools-item-bg: #2a2c31;
+  --sd-ui-comments-card-bg: #24252a;
+  --sd-ui-comments-tag-bg: #2a2c31;
+  --sd-ui-find-replace-toggle-active-bg: #3a2c22;
+  --sd-ui-find-replace-toggle-active-color: #f2ab74;
+  --sd-ui-password-prompt-cancel-hover-bg: #2a2c31;
+  --sd-surface-canvas: #141517;
+  --sd-surface-selected: #3a2c22;
+  --sd-surface-page: #fff;
+  --sd-layout-page-bg: #fff;
+  --sd-layout-page-shadow: 0 2px 14px #00000073;
+}
 .docx-editor {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #2b2c30;
+  background: #141517;
 }
 .docx-toolbar {
   flex: none;
-  background: #f4f4f5;
-  border-bottom: 1px solid #d4d4d8;
+  background: #18191c;
+  border-bottom: 1px solid var(--line);
 }
 .docx-page {
   flex: 1;
   min-height: 0;
   overflow: auto;
   padding: 16px 0;
+}
+/* SuperDoc lays its pages out from the left edge; center them in the card. */
+.docx-page .superdoc__layers {
+  margin-inline: auto;
+}
+
+/* PDFs (and slide previews): pages at the card's width, a thin strip of page thumbnails on the left. */
+.pdf-viewer {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #141517;
+}
+.pdf-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--line);
+  background: #18191c;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.pdf-bar .iconbtn {
+  width: 24px;
+  height: 24px;
+}
+.pdf-bar .iconbtn.on {
+  color: var(--text);
+  background: #ffffff0f;
+}
+.pdf-bar .iconbtn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  background: none;
+}
+.pdf-bar-pages {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.pdf-bar-pages input {
+  width: 30px;
+  height: 22px;
+  padding: 0 4px;
+  text-align: center;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #111215;
+  color: var(--text);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.pdf-bar-pages input:focus {
+  outline: none;
+  border-color: #f2ab7480;
+}
+.pdf-bar-gap {
+  flex: 1;
+}
+.pdf-bar-zoom {
+  min-width: 40px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.pdf-bar-zoom:hover {
+  color: #fff;
+  background: #ffffff0c;
+}
+.pdf-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.pdf-rail {
+  position: relative;
+  flex: none;
+  width: 84px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 0 4px;
+  border-right: 1px solid var(--line);
+  background: #18191c;
+  scrollbar-width: thin;
+}
+.pdf-thumb {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+  padding: 0 0 8px;
+  color: var(--faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.pdf-thumb-page {
+  position: relative;
+  width: 64px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: #fff;
+  outline: 1px solid #ffffff14;
+  outline-offset: 0;
+}
+.pdf-thumb-page canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.pdf-thumb:hover .pdf-thumb-page {
+  outline-color: #ffffff40;
+}
+.pdf-thumb.on {
+  color: var(--orange);
+}
+.pdf-thumb.on .pdf-thumb-page {
+  outline: 2px solid var(--orange);
+}
+.pdf-pages {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 12px;
+}
+.pdf-page {
+  position: relative;
+  margin: 0 auto 12px;
+  background: #fff;
+  box-shadow: 0 2px 12px #00000066;
+}
+.pdf-page canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.pdf-viewer.passive .pdf-body {
+  pointer-events: none;
+}
+
+/* pdf.js text layer: invisible text over the drawn page, so it can be selected and copied. */
+.pdf-page .textLayer {
+  color-scheme: only light;
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.pdf-page .textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+.pdf-page .textLayer > :not(.markedContent),
+.pdf-page .textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.pdf-page .textLayer .markedContent {
+  display: contents;
+}
+.pdf-page .textLayer span[role='img'] {
+  user-select: none;
+  cursor: default;
+}
+.pdf-page .textLayer ::selection {
+  background: rgb(0 90 255 / 0.25);
+}
+.pdf-page .textLayer br::selection {
+  background: transparent;
+}
+.pdf-page .textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
 }
 .slides-fallback {
   flex: 1;
@@ -4650,4 +4900,173 @@ button.ref-pill:hover {
   align-items: center;
   gap: 6px;
   color: #c9d4e6;
+}
+
+/* ─── Image cards: the picture, its marks, and the image editor ─── */
+.rf-media-preview.image-card {
+  position: relative;
+}
+.rf-media-preview.image-card > .file-banner {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 2;
+}
+.image-stage {
+  position: relative;
+  max-width: 100%;
+  line-height: 0;
+}
+.image-stage img {
+  display: block;
+}
+.image-stage.fitted img {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+}
+.rf-card.sized .rf-media-preview .image-stage.fitted img {
+  max-height: none;
+}
+.image-marks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 6px;
+  pointer-events: none;
+}
+.image-mark-text {
+  position: absolute;
+  z-index: 3;
+  min-width: 80px;
+  max-width: 100%;
+  margin: 0;
+  padding: 0 2px;
+  border: 1px dashed rgba(242, 171, 116, 0.7);
+  border-radius: 3px;
+  background: rgba(18, 19, 22, 0.35);
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  font-weight: 500;
+  line-height: 1.25;
+  resize: none;
+  outline: none;
+  overflow: hidden;
+  field-sizing: content;
+}
+.image-editor-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 28px;
+  background: rgba(8, 9, 11, 0.72);
+}
+.image-editor {
+  display: flex;
+  flex-direction: column;
+  width: min(1200px, 100%);
+  height: min(820px, 100%);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #17181c;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
+}
+.image-editor-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.image-editor-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.image-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.image-editor-warn {
+  color: #f0b4aa;
+  font-size: 12px;
+}
+.image-editor-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.image-editor-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  flex: none;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.image-editor-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.image-editor-size {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #a9adb7;
+}
+.image-editor-size input {
+  width: 72px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: inherit;
+  background: #121316;
+  font: inherit;
+}
+.image-editor-slider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #a9adb7;
+}
+.image-editor-slider input[type='range'] {
+  width: 120px;
+  accent-color: #f2ab74;
+}
+.image-editor-slider output {
+  min-width: 38px;
+  color: #eceef2;
+  font-variant-numeric: tabular-nums;
+}
+.image-editor-slider select {
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: inherit;
+  background: #121316;
+  font: inherit;
+}
+.image-editor-body {
+  background: #0e0f12;
+}
+.image-editor-source {
+  display: block;
+  max-width: 100%;
+}
+.image-editor-body .cropper-canvas img,
+.image-editor-body .cropper-view-box img {
+  filter: var(--edit-filter);
 }

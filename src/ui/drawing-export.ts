@@ -133,9 +133,22 @@ export function exportDrawingsPng(shapes: DrawingShape[]): { dataUrl: string; su
   ctx.fillStyle = '#141517'
   ctx.fillRect(0, 0, width, height)
   ctx.translate(pad - minX, pad - minY)
+  const labels = paintShapes(ctx, shapes)
+
+  const counts: Record<string, number> = {}
+  for (const s of shapes) counts[s.kind] = (counts[s.kind] ?? 0) + 1
+  const parts = Object.entries(counts).map(([k, n]) => `${n} ${k}${n === 1 ? '' : 's'}`)
+  const summary = `Drawing with ${parts.join(', ')}${labels.length ? `. Text labels: ${labels.map((l) => `"${l}"`).join(', ')}` : ''}.`
+  return { dataUrl: canvas.toDataURL('image/png'), summary }
+}
+
+/**
+ * Paint drawings onto a 2D canvas in their own coordinates: board sketches for agents, and an image card's marks when
+ * they're flattened into the picture. Returns the text labels it drew.
+ */
+export function paintShapes(ctx: CanvasRenderingContext2D, shapes: DrawingShape[], headSize: (s: DrawingShape) => number = () => 12): string[] {
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
-
   const labels: string[] = []
   for (const s of shapes) {
     ctx.strokeStyle = s.color
@@ -162,7 +175,7 @@ export function exportDrawingsPng(shapes: DrawingShape[]): { dataUrl: string; su
       ctx.lineTo(p1.x, p1.y)
       ctx.stroke()
       const angle = Math.atan2(p1.y - p0.y, p1.x - p0.x)
-      const sz = 12
+      const sz = headSize(s)
       ctx.beginPath()
       ctx.moveTo(p1.x - sz * Math.cos(angle - Math.PI / 6), p1.y - sz * Math.sin(angle - Math.PI / 6))
       ctx.lineTo(p1.x, p1.y)
@@ -176,10 +189,5 @@ export function exportDrawingsPng(shapes: DrawingShape[]): { dataUrl: string; su
       s.text.split('\n').forEach((line, idx) => ctx.fillText(line, box.x, box.y + idx * box.fontSize * TEXT_LINE))
     }
   }
-
-  const counts: Record<string, number> = {}
-  for (const s of shapes) counts[s.kind] = (counts[s.kind] ?? 0) + 1
-  const parts = Object.entries(counts).map(([k, n]) => `${n} ${k}${n === 1 ? '' : 's'}`)
-  const summary = `Drawing with ${parts.join(', ')}${labels.length ? `. Text labels: ${labels.map((l) => `"${l}"`).join(', ')}` : ''}.`
-  return { dataUrl: canvas.toDataURL('image/png'), summary }
+  return labels
 }

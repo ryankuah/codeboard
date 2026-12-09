@@ -1,8 +1,8 @@
 // A document edited like a normal document, not as Markdown: what you see is what you edit. The text is
 // read-only until its card is selected; then it takes typing, with a formatting toolbar on top. Changes
 // save on their own shortly after you stop typing, and when you click away.
-import React, { useEffect, useRef, useState } from 'react'
-import { Editor, EditorContent, useEditor, useEditorState } from '@tiptap/react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Editor, EditorContent, mergeAttributes, useEditor, useEditorState } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Highlight from '@tiptap/extension-highlight'
 import Image from '@tiptap/extension-image'
@@ -29,6 +29,50 @@ import { openExternalUrl } from './bridge'
 
 const SAVE_AFTER_MS = 500
 
+const IMAGE = Image.configure({ allowBase64: true })
+
+/**
+ * Images shown through `imageSrc`: a Markdown file's relative links (../../screens/login.png) are resolved to a URL the
+ * app can load, while the link written in the file stays as it is.
+ */
+function imageWithSrc(imageSrc: { current?: (src: string) => string }, closing: { current: boolean }) {
+  return Image.extend({
+    // Tiptap's EditorContent drops node views as it unmounts, which redraws every node with this renderer for a
+    // moment. A relative link would then be fetched against the app's own URL, so a closing editor leaves src out.
+    // Saving (getHTML) happens before that and keeps the link.
+    renderHTML({ HTMLAttributes }) {
+      const attrs = mergeAttributes(this.options.HTMLAttributes, HTMLAttributes)
+      if (!closing.current) return ['img', attrs]
+      const { src: _drop, ...rest } = attrs
+      return ['img', rest]
+    },
+    addNodeView() {
+      return ({ node }) => {
+        const img = document.createElement('img')
+        const show = (n: typeof node) => {
+          const src = String(n.attrs.src ?? '')
+          const url = imageSrc.current ? imageSrc.current(src) : src
+          if (url) img.src = url
+          else img.removeAttribute('src')
+          for (const key of ['alt', 'title'] as const) {
+            if (n.attrs[key]) img.setAttribute(key, String(n.attrs[key]))
+            else img.removeAttribute(key)
+          }
+        }
+        show(node)
+        return {
+          dom: img,
+          update: (n) => {
+            if (n.type !== node.type) return false
+            show(n)
+            return true
+          },
+        }
+      }
+    },
+  }).configure({ allowBase64: true })
+}
+
 const EXTENSIONS = [
   StarterKit.configure({
     heading: { levels: [1, 2, 3, 4] },
@@ -37,7 +81,7 @@ const EXTENSIONS = [
     link: { openOnClick: false, autolink: true, HTMLAttributes: { rel: 'noopener noreferrer', target: null } },
   }),
   Highlight,
-  Image.configure({ allowBase64: true }),
+  IMAGE,
   TaskList,
   TaskItem.configure({ nested: true }),
   TableKit.configure({ table: { resizable: false } }),
@@ -66,9 +110,17 @@ function docValue(ed: Editor, format: DocFormat): string {
   return ed.isEmpty ? '' : ed.getHTML().replace(/(?:<p><\/p>)+$/, '')
 }
 
+// Conversions run a headless editor; its view is detached but Chromium still loads <img> elements, and a relative link
+// (../../screens/login.png) would be fetched against the app's own URL. Images only need to exist in the document here.
+const HEADLESS_EXTENSIONS = EXTENSIONS.map((e) =>
+  e === IMAGE
+    ? Image.extend({ addNodeView: () => () => ({ dom: document.createElement('span') }) }).configure({ allowBase64: true })
+    : e,
+)
+
 /** A doc's HTML (an agent's content, an old board.json body) as file text: Markdown, or plain lines for .txt. */
 export function htmlToFileText(html: string, format: Exclude<DocFormat, 'html'>): string {
-  const ed = new Editor({ extensions: EXTENSIONS, content: html })
+  const ed = new Editor({ extensions: HEADLESS_EXTENSIONS, content: html })
   try {
     return docValue(ed, format)
   } finally {
@@ -95,6 +147,7 @@ export function DocEditor({
   header,
   onSave,
   onChange,
+  imageSrc,
 }: {
   /** Legacy (board-stored) documents: the HTML as stored. A change from outside replaces what's shown. */
   html?: string
@@ -112,6 +165,8 @@ export function DocEditor({
   onSave?(html: string): void
   /** File mode: called on every edit with the serialized file text (the file hook debounces the save). */
   onChange?(value: string): void
+  /** How to load an image the document links to (e.g. a link relative to the document's file). */
+  imageSrc?(src: string): string
 }) {
   const fileMode = value !== undefined
   const initial = fileMode ? value : html ?? ''
@@ -123,6 +178,11 @@ export function DocEditor({
   const dirty = useRef(false)
   const timer = useRef<number | undefined>(undefined)
   const editorRef = useRef<Editor | null>(null)
+  const imageSrcRef = useRef(imageSrc)
+  imageSrcRef.current = imageSrc
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const closingRef = useRef(false)
+  const extensions = useMemo(() => EXTENSIONS.map((e) => (e === IMAGE ? imageWithSrc(imageSrcRef, closingRef) : e)), [])
 
   const flush = () => {
     window.clearTimeout(timer.current)
@@ -138,7 +198,7 @@ export function DocEditor({
   flushRef.current = flush
 
   const editor = useEditor({
-    extensions: EXTENSIONS,
+    extensions,
     content: format === 'text' ? textDoc(initial) : initial,
     ...(format === 'markdown' ? { contentType: 'markdown' as const } : {}),
     editable,
@@ -183,6 +243,14 @@ export function DocEditor({
   }, [editor, version, value, format, fileMode])
 
   useEffect(() => () => flushRef.current(), [])
+  // Layout cleanups run before EditorContent's componentWillUnmount: save first, then mark the editor closing.
+  useLayoutEffect(
+    () => () => {
+      flushRef.current()
+      closingRef.current = true
+    },
+    [],
+  )
 
   return (
     <div

@@ -82,6 +82,8 @@ export type MessageRef = {
   asset?: string
   /** Optional text summary for drawing selections. */
   summary?: string
+  /** Image card refs: file name in .codeboard/assets/ of a copy with the user's marks drawn on it. */
+  marked?: string
 }
 
 export type ToolCategory = 'read' | 'edit' | 'command' | 'search' | 'web' | 'mcp' | 'subagent'

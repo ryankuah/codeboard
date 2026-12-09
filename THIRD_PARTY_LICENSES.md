@@ -15,7 +15,13 @@ https://github.com/superdoc/docx-editor.
 Codeboard stays on the SuperDoc 1.x line. SuperDoc 2.x depends on `@superdoc/docx-engine`, which is proprietary and
 may not be redistributed, so it is not part of Codeboard.
 
-## Bundled in the app window (175 packages)
+## Image editing
+
+Cropping, rotating and flipping images uses [Cropper.js](https://github.com/fengyuanchen/cropperjs) 1.x (MIT; its
+text is below). The Filerobot Image Editor was considered and not used: it requires `@scaleflex/ui` and
+`@scaleflex/icons`, whose license allows personal use only.
+
+## Bundled in the app window (177 packages)
 
 | Package | Version | License |
 | --- | --- | --- |
@@ -134,6 +140,7 @@ may not be redistributed, so it is not part of Codeboard.
 | [clsx](lukeed/clsx) | 2.1.1 | MIT |
 | [cmdk](https://github.com/pacocoursey/cmdk#readme) | 1.1.1 | MIT |
 | [collapse-white-space](wooorm/collapse-white-space) | 2.1.0 | MIT |
+| [cropperjs](https://fengyuanchen.github.io/cropperjs) | 1.7.0 | MIT |
 | [d3-color](https://d3js.org/d3-color/) | 3.1.1 | ISC |
 | [d3-dispatch](https://d3js.org/d3-dispatch/) | 3.0.2 | ISC |
 | [d3-drag](https://d3js.org/d3-drag/) | 3.0.1 | ISC |
@@ -159,6 +166,7 @@ may not be redistributed, so it is not part of Codeboard.
 | [orderedmap](https://github.com/marijnh/orderedmap#readme) | 2.1.1 | MIT |
 | [ot-json1](https://github.com/josephg/json1#readme) | 1.0.2 | ISC |
 | [ot-text-unicode](https://github.com/ottypes/text) | 4.0.0 | ISC |
+| [pdfjs-dist](https://mozilla.github.io/pdf.js/) | 6.5.438 | Apache-2.0 |
 | [prosemirror-commands](https://code.haverbeke.berlin/prosemirror/prosemirror-commands) | 1.7.2 | MIT |
 | [prosemirror-dropcursor](https://code.haverbeke.berlin/prosemirror/prosemirror-dropcursor) | 1.8.4 | MIT |
 | [prosemirror-gapcursor](https://github.com/prosemirror/prosemirror-gapcursor) | 1.4.1 | MIT |
@@ -746,7 +754,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### @univerjs/core 1.6.1, @univerjs/design 1.6.1, @univerjs/docs 1.6.1, @univerjs/docs-ui 1.6.1, @univerjs/drawing 1.6.1, @univerjs/engine-formula 1.6.1, @univerjs/engine-render 1.6.1, @univerjs/network 1.6.1, @univerjs/preset-sheets-core 1.6.1, @univerjs/presets 1.6.1, @univerjs/rpc 1.6.1, @univerjs/sheets 1.6.1, @univerjs/sheets-formula 1.6.1, @univerjs/sheets-formula-ui 1.6.1, @univerjs/sheets-numfmt 1.6.1, @univerjs/sheets-numfmt-ui 1.6.1, @univerjs/sheets-ui 1.6.1, @univerjs/telemetry 1.6.1, @univerjs/themes 1.6.1, @univerjs/ui 1.6.1
+### @univerjs/core 1.6.1, @univerjs/design 1.6.1, @univerjs/docs 1.6.1, @univerjs/docs-ui 1.6.1, @univerjs/drawing 1.6.1, @univerjs/engine-formula 1.6.1, @univerjs/engine-render 1.6.1, @univerjs/network 1.6.1, @univerjs/preset-sheets-core 1.6.1, @univerjs/presets 1.6.1, @univerjs/rpc 1.6.1, @univerjs/sheets 1.6.1, @univerjs/sheets-formula 1.6.1, @univerjs/sheets-formula-ui 1.6.1, @univerjs/sheets-numfmt 1.6.1, @univerjs/sheets-numfmt-ui 1.6.1, @univerjs/sheets-ui 1.6.1, @univerjs/telemetry 1.6.1, @univerjs/themes 1.6.1, @univerjs/ui 1.6.1, pdfjs-dist 6.5.438
 
 ```text
 Apache License
@@ -1319,6 +1327,32 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### cropperjs 1.7.0
+
+```text
+The MIT License (MIT)
+
+Copyright 2015-present Chen Fengyuan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ```
 
 ### d3-color 3.1.1, d3-dispatch 3.0.2, d3-drag 3.0.1, d3-interpolate 3.0.2, d3-selection 3.0.1, d3-timer 3.0.2, d3-transition 3.0.2, d3-zoom 3.0.1

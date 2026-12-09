@@ -1,5 +1,5 @@
 // File-backed cards: each is a view of a real file (the card stores only its path). Code and text in CodeMirror,
-// PDFs in Chromium's built-in viewer, spreadsheets in Univer, Word documents in SuperDoc, and slides as a preview.
+// PDFs in a pdf.js viewer, spreadsheets in Univer, Word documents in SuperDoc, and slides as a preview.
 // Formats are picked by extension through the card registry (src/core/cards.ts), one entry per format.
 import React, { Suspense, useEffect, useMemo, useState } from 'react'
 import { FileCode2, FileSpreadsheet, FileText, FileType2, FolderOpen, Loader2, Presentation } from 'lucide-react'
@@ -9,7 +9,7 @@ import type { Board, Card } from '../../core/model'
 import { cardKind } from '../../core/model'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
-import { cardFileUrl, cardFiles } from '../bridge'
+import { cardFiles } from '../bridge'
 import type { SheetData } from '../bridge'
 import { CodeEditor } from '../code-editor'
 import { binaryIO, FileDocBanner, textIO, useFileDoc, useFileWatch } from '../file-doc'
@@ -17,6 +17,7 @@ import type { FileDocIO } from '../file-doc'
 
 const SheetEditor = React.lazy(() => import('../sheet-editor'))
 const DocxEditor = React.lazy(() => import('../docx-editor'))
+const PdfViewer = React.lazy(() => import('../pdf-viewer'))
 
 /** The card's file as an absolute path. */
 export function useCardPath(card: Card, codebasePath: string | undefined): string | undefined {
@@ -87,16 +88,13 @@ function PdfCardBody({ card, codebasePath, active, isCanvasDragging, actions }: 
   const abs = useCardPath(card, codebasePath)
   const w = useFileWatch(abs)
   return (
-    <div className="file-card pdf-card">
+    <div className={`file-card pdf-card nodrag${active ? ' nowheel' : ''}`}>
       {w.status === 'missing' && <FileDocBanner doc={missingDoc} absPath={abs} onRelink={() => actions.relinkFile?.(card.id)} />}
       {w.status === 'loading' && <Loading />}
       {w.status === 'ready' && abs && (
-        <iframe
-          key={w.version}
-          className={`file-frame${active && !isCanvasDragging ? '' : ' passive'}`}
-          title={card.title}
-          src={`${cardFileUrl(abs)}?v=${w.version}`}
-        />
+        <Suspense fallback={<Loading />}>
+          <PdfViewer absPath={abs} version={w.version} interactive={active && !isCanvasDragging} />
+        </Suspense>
       )}
     </div>
   )
@@ -106,7 +104,7 @@ const missingDoc = { status: 'missing' as const, error: '', conflict: false, rel
 
 // ─── Slides (.pptx): a preview; agents do the editing ───
 
-type SlidesPreview = { state: 'converting' } | { state: 'pdf'; url: string } | { state: 'none'; reason: string; outline: string }
+type SlidesPreview = { state: 'converting' } | { state: 'pdf'; path: string; version: number } | { state: 'none'; reason: string; outline: string }
 
 function SlidesCardBody({ card, codebasePath, active, isCanvasDragging, actions }: CardBodyProps) {
   const abs = useCardPath(card, codebasePath)
@@ -121,7 +119,7 @@ function SlidesCardBody({ card, codebasePath, active, isCanvasDragging, actions 
       if (!alive) return
       if (r.ok) {
         await cardFiles.watch(r.pdfPath).catch(() => {})
-        if (alive) setPreview({ state: 'pdf', url: `${cardFileUrl(r.pdfPath)}?v=${w.version}` })
+        if (alive) setPreview({ state: 'pdf', path: r.pdfPath, version: w.version })
         return
       }
       const outline = await cardFiles.fileText(abs, 0, 20000).then((t) => t.text, () => '')
@@ -136,7 +134,9 @@ function SlidesCardBody({ card, codebasePath, active, isCanvasDragging, actions 
       {w.status === 'missing' && <FileDocBanner doc={missingDoc} absPath={abs} onRelink={() => actions.relinkFile?.(card.id)} />}
       {w.status === 'ready' && preview.state === 'converting' && <Loading label="Rendering slides…" />}
       {w.status === 'ready' && preview.state === 'pdf' && (
-        <iframe className={`file-frame${active && !isCanvasDragging ? '' : ' passive'}`} title={card.title} src={preview.url} />
+        <Suspense fallback={<Loading label="Rendering slides…" />}>
+          <PdfViewer absPath={preview.path} version={preview.version} interactive={active && !isCanvasDragging} />
+        </Suspense>
       )}
       {w.status === 'ready' && preview.state === 'none' && (
         <div className="slides-fallback">
