@@ -77,8 +77,7 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
             className="el-iframe-full"
             onContextUpdate={(ctx) => actions.updateLiveContext(card.id, ctx)}
             onStatusUpdate={(st) => actions.updateCardStatus?.(card.id, st)}
-            onAskAgent={() => actions.askAboutCard?.(card.id)}
-            onRequestExec={actions.requestExec}
+            onAskAgent={(prompt) => actions.askAboutCard?.(card.id, prompt)}
           />
         </div>
       )}

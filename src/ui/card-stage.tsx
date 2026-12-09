@@ -11,6 +11,7 @@ import { createPortal } from 'react-dom'
 import type { Viewport } from '@xyflow/react'
 import {
   Archive,
+  ArrowLeftRight,
   ArrowUpRight,
   Bug,
   FilePlus2,
@@ -34,6 +35,7 @@ import {
   cardNodeWidth,
   cardOf,
   childrenOf,
+  descendantsOf,
   deviceRefOf,
   hasRunningDescendant,
   isRunning,
@@ -146,7 +148,7 @@ function findDropTarget(
   if (canAttach) {
     let bestAttach: { id: string; title: string; dist: number } | null = null
     for (const c of board.cards) {
-      if (c.archived || c.parentId || excludeIds.has(c.id)) continue
+      if (c.archived || excludeIds.has(c.id)) continue
       const el = cardEls.get(c.id)
       if (!el || getComputedStyle(el).visibility === 'hidden') continue
       const r = el.getBoundingClientRect()
@@ -408,7 +410,8 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
   const isLocked = Boolean(card.lockedToParent)
   const icon = isFork ? <GitBranch size={13} className="item-icon fork" /> : renderCardIcon(kind, 13)
   const childrenCards = useMemo(() => childrenOf(board, card.id), [board, card.id])
-  const canHaveSubbar = !isSplitChild
+  // Every card, subcards included, has its own floating subcard row (subcards nest to any depth).
+  const canHaveSubbar = true
   const subbarOpen = canHaveSubbar && Boolean(card.sidebarOpen)
   const hasOpenSplitChild = canHaveSubbar && Boolean(card.activeChildId && childrenCards.some((k) => k.id === card.activeChildId))
 
@@ -625,6 +628,20 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
 
               {isSplitChild && card.parentId && (
                 <>
+                  {!isLocked && (
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      aria-label={`Make ${card.title} main`}
+                      title="Make main: swap places with the parent card"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        actions.makeMain(card.id)
+                      }}
+                    >
+                      <ArrowLeftRight size={13} />
+                    </button>
+                  )}
                   {!isLocked && (
                     <button
                       type="button"
@@ -881,68 +898,46 @@ export function CardStage(props: CardStageProps) {
       return { x, y, w, h, picked: Boolean(p), z: baseZ }
     }
 
-    for (const c of liveCards) {
+    const byId = new Map(liveCards.map((c) => [c.id, c]))
+    const treeZ = (c: Card) => normalizedGroupZ[rootOfCard(board, c).id] ?? 10
+    const hidden = (c: Card, w: number, h = 420): CardPlacement => ({ mode: 'hidden', x: -9999, y: -9999, w, h, zIndex: 1, visible: false })
+
+    // Panels chain to any depth: a subcard rides on the right edge of its parent's placement (A | B | C), and is
+    // hidden whenever its parent is hidden or shows another subcard. Every card in a tree shares the tree's z band.
+    const place = (c: Card, depth = 0): CardPlacement => {
+      const done = out[c.id]
+      if (done) return done
+      if (depth > 64) return (out[c.id] = hidden(c, cardNodeWidth(c, true)))
       if (pickedUp[c.id]) {
         const r = rootRect(c)
-        out[c.id] = {
-          mode: 'picked',
-          x: r.x,
-          y: r.y,
-          w: r.w,
-          h: r.h,
-          zIndex: draggingId === c.id ? 95 : r.z,
-          visible: true,
-        }
-        continue
+        return (out[c.id] = { mode: 'picked', x: r.x, y: r.y, w: r.w, h: r.h, zIndex: draggingId === c.id ? 95 : r.z, visible: true })
       }
-
       if (!c.parentId) {
         const r = rootRect(c)
-        out[c.id] = {
-          mode: 'canvas',
-          x: r.x,
-          y: r.y,
-          w: r.w,
-          h: r.h,
-          zIndex: draggingId === c.id ? 90 : r.z,
-          visible: true,
-        }
-        continue
+        return (out[c.id] = { mode: 'canvas', x: r.x, y: r.y, w: r.w, h: r.h, zIndex: draggingId === c.id ? 90 : r.z, visible: true })
       }
-
-      // Attached subcard: visible whenever its parent's activeChildId points to it!
-      const parent = cardOf(board, c.parentId)
-      if (!parent || parent.archived) {
-        out[c.id] = { mode: 'hidden', x: -9999, y: -9999, w: cardNodeWidth(c, true), h: 420, zIndex: 1, visible: false }
-        continue
-      }
-
-      const pr = rootRect(parent)
+      const parent = byId.get(c.parentId)
       const childLive = liveSize[c.id]
       const childW = childLive?.w ?? cardNodeWidth(c, true)
+      if (!parent) return (out[c.id] = hidden(c, childW))
+      const pr = place(parent, depth + 1)
       const parentH = pr.h ?? measuredHeights[parent.id] ?? 480
-      // Independent panel height: respects user's resized height (`cardH`), defaulting to parent height until resized.
+      // Each panel keeps its own height (`cardH`), defaulting to its parent's height until resized.
       const childH = childLive?.h ?? c.cardH ?? Math.max(340, parentH)
-      const visible = parent.activeChildId === c.id
-
-      if (!visible) {
-        out[c.id] = { mode: 'hidden', x: -9999, y: -9999, w: childW, h: childH, zIndex: 1, visible: false }
-      } else {
-        const childDrag = dragPos[c.id]
-        const attachX = pr.x + pr.w - 1
-        const attachY = pr.y
-        out[c.id] = {
-          mode: pr.picked ? 'child-picked' : 'child-canvas',
-          x: childDrag ? childDrag.x : attachX,
-          y: childDrag ? childDrag.y : attachY,
-          w: childW,
-          h: childH,
-          // Always rides directly on top of its parent card as one unified z-group!
-          zIndex: draggingId === c.id ? 95 : pr.z + 1,
-          visible: true,
-        }
-      }
+      if (!pr.visible || parent.activeChildId !== c.id) return (out[c.id] = hidden(c, childW, childH))
+      const childDrag = dragPos[c.id]
+      const picked = pr.mode === 'picked' || pr.mode === 'child-picked'
+      return (out[c.id] = {
+        mode: picked ? 'child-picked' : 'child-canvas',
+        x: childDrag ? childDrag.x : pr.x + pr.w - 1,
+        y: childDrag ? childDrag.y : pr.y,
+        w: childW,
+        h: childH,
+        zIndex: draggingId === c.id ? 95 : picked ? pr.zIndex + (pr.mode === 'picked' ? 1 : 0) : treeZ(c) + 1,
+        visible: true,
+      })
     }
+    for (const c of liveCards) place(c)
     return out
   }, [liveCards, board, pickedUp, liveSize, dragPos, draggingId, measuredHeights, normalizedGroupZ])
 
@@ -953,8 +948,17 @@ export function CardStage(props: CardStageProps) {
     for (const c of liveCards) {
       const pl = placements[c.id]
       if (!pl || pl.mode !== 'canvas') continue
-      const activeKid = c.activeChildId ? cardOf(board, c.activeChildId) : undefined
-      const totalW = pl.w + (activeKid && !activeKid.archived && !pickedUp[activeKid.id] ? cardNodeWidth(activeKid, true) : 0)
+      // Footprint of the whole open panel chain, for fit-to-view and overlap checks.
+      let totalW = pl.w
+      const seen = new Set([c.id])
+      let cur: Card | undefined = c
+      while (cur?.activeChildId && !seen.has(cur.activeChildId)) {
+        const kid = cardOf(board, cur.activeChildId)
+        if (!kid || kid.archived || pickedUp[kid.id] || kid.parentId !== cur.id) break
+        seen.add(kid.id)
+        totalW += placements[kid.id]?.w ?? cardNodeWidth(kid, true)
+        cur = kid
+      }
       const h = pl.h ?? measuredHeights[c.id] ?? 420
       measuredRef.current[c.id] = { width: totalW, height: h }
     }
@@ -1011,10 +1015,10 @@ export function CardStage(props: CardStageProps) {
       const scale = startPl.mode === 'picked' || startPl.mode === 'child-picked' ? 1 : viewportRef.current.zoom
       let moved = false
       let currentIntent: DropIntent = null
-      const excludeIds = new Set([card.id, ...childrenOf(boardRef.current, card.id).map((k) => k.id)])
+      // A card can't be docked inside its own subtree; dropping onto its current parent changes nothing.
+      const excludeIds = new Set([card.id, ...descendantsOf(boardRef.current, card.id).map((k) => k.id)])
       if (card.parentId) excludeIds.add(card.parentId)
-      // Cards with their own children stay top-level (keep nesting 1-level clean); cards without children can dock next to any card.
-      const canAttach = !childrenOf(boardRef.current, card.id).length
+      const canAttach = true
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX
@@ -1089,7 +1093,7 @@ export function CardStage(props: CardStageProps) {
       const startY = e.clientY
       let dragging = false
       let currentIntent: DropIntent = null
-      const excludeIds = new Set([child.id, ...(child.parentId ? [child.parentId] : [])])
+      const excludeIds = new Set([child.id, ...descendantsOf(boardRef.current, child.id).map((k) => k.id), ...(child.parentId ? [child.parentId] : [])])
 
       const onMove = (ev: PointerEvent) => {
         if (child.lockedToParent) return

@@ -46,6 +46,24 @@ test('board storage: repo-backed .codeboard/ folder, elements, assets, scoped fs
     assert.equal(saved.file, path.join(created.path, '.codeboard', 'board.json'))
     assert.deepEqual(ops.read({ projectId: 'my-game' }), board)
 
+    // Nested subcards (any depth) round-trip through board.json with their parentId chain and open panels intact.
+    const nested = {
+      version: 5,
+      projectId: 'my-game',
+      updatedAt: 3,
+      drawings: [],
+      cards: [
+        { id: 'a', kind: 'doc', title: 'A', body: '', x: 0, y: 0, createdAt: 1, updatedAt: 1, sidebarOpen: true, activeChildId: 'b' },
+        { id: 'b', kind: 'doc', title: 'B', body: '', parentId: 'a', x: 0, y: 0, createdAt: 2, updatedAt: 2, activeChildId: 'c', cardW: 420 },
+        { id: 'c', kind: 'thread', title: 'C', body: '', parentId: 'b', x: 0, y: 0, createdAt: 3, updatedAt: 3, props: { messages: [] } },
+      ],
+    }
+    ops.save({ board: nested })
+    const back = ops.read({ projectId: 'my-game' })
+    assert.deepEqual(back.cards.map((c) => [c.id, c.parentId ?? null, c.activeChildId ?? null]), [['a', null, 'b'], ['b', 'a', 'c'], ['c', 'b', null]])
+    assert.equal(back.cards[1].cardW, 420)
+    ops.save({ board })
+
     assert.throws(() => ops.read({ projectId: '../etc' }), /Bad project id/)
     assert.throws(() => ops.save({ board: { ...board, projectId: 'a/b' } }), /Bad project id/)
 
@@ -111,15 +129,6 @@ test('board storage: repo-backed .codeboard/ folder, elements, assets, scoped fs
         }),
       /bound to "127.0.0.1"/,
     )
-    await assert.rejects(
-      () =>
-        ops.proxyFetch({
-          url: 'https://other.example.com/data',
-          allowedHosts: ['api.linear.app'],
-          projectId: 'my-game',
-        }),
-      /not declared in the panel manifest/,
-    )
 
     // Start a tiny local HTTP server to verify {{secret:MY_API_TOKEN}} is substituted when host matches.
     const http = require('node:http')
@@ -136,7 +145,6 @@ test('board storage: repo-backed .codeboard/ folder, elements, assets, scoped fs
         url: `http://127.0.0.1:${port}/ping`,
         headers: { Authorization: 'Bearer {{secret:MY_API_TOKEN}}' },
         projectId: 'my-game',
-        allowedHosts: ['127.0.0.1'],
       })
       assert.equal(fetched.ok, true)
       assert.equal(seenAuth, 'Bearer super-secret-123')

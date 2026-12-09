@@ -356,6 +356,101 @@ try {
     srv.close()
   }
 
+  // 7a. Nested subcards: X → N1 → N2 chain their panels (X | N1 | N2); hiding N1 hides N2 without remounting;
+  //     deleting N1 moves N2 up onto X; pulling N2 out brings N3; "Make main" swaps N3 with N2.
+  await addFromMenu(300, 300, 'Doc')
+  b = await boardWhere((x) => x.cards.filter((c) => c.kind === 'doc' && !c.parentId && c.title === 'Untitled doc').length === 1, 'nesting root doc')
+  const xId = b.cards.find((c) => c.kind === 'doc' && !c.parentId && c.title === 'Untitled doc').id
+  const attachNoteTo = async (id) => {
+    const before = (await readBoard()).cards.filter((c) => c.parentId === id).length
+    const el = cardById(id)
+    if (!(await el.locator('.card-subbar-overlay').count())) await el.getByRole('button', { name: /^Toggle sidebar for/ }).click()
+    await el.locator('.card-subbar-overlay').getByRole('button', { name: /^Attach note to/ }).click()
+    const nb = await boardWhere((x) => x.cards.filter((c) => c.parentId === id).length > before, `note attached to ${id}`)
+    return nb.cards.filter((c) => c.parentId === id).sort((p, q) => q.createdAt - p.createdAt)[0].id
+  }
+  const n1 = await attachNoteTo(xId)
+  await settle(200)
+  const n2 = await attachNoteTo(n1)
+  await settle(300)
+  b = await readBoard()
+  assert.equal(cardOfBoard(b, n2).parentId, n1, 'N2 nests under N1, not the root')
+  const boxOf = (id) => cardById(id).boundingBox()
+  const [bx, b1, b2] = [await boxOf(xId), await boxOf(n1), await boxOf(n2)]
+  assert.ok(bx && b1 && b2, 'whole chain visible')
+  assert.ok(Math.abs(b1.x - (bx.x + bx.width)) < 6, 'N1 panel rides on X right edge')
+  assert.ok(Math.abs(b2.x - (b1.x + b1.width)) < 6, 'N2 panel rides on N1 right edge')
+  await shot('nested-chain')
+
+  // Hide N1 (chip in X's row) → N2 hides too; both keep their DOM nodes.
+  await page.evaluate((ids) => { window.__nest = ids.map((id) => document.querySelector(`.rf-card[data-frame-id="${id}"]`)) }, [n1, n2])
+  const n1Chip = cardById(xId).locator('.card-subbar-overlay .subbar-chip-main').first()
+  await n1Chip.click()
+  await settle(200)
+  const hiddenBoth = await page.evaluate((ids) => ids.every((id, i) => {
+    const el = document.querySelector(`.rf-card[data-frame-id="${id}"]`)
+    return el === window.__nest[i] && getComputedStyle(el).visibility === 'hidden'
+  }), [n1, n2])
+  assert.equal(hiddenBoth, true, 'hiding a panel hides its open descendants without unmounting')
+  await n1Chip.click()
+  await settle(200)
+  assert.equal(await page.evaluate((id) => getComputedStyle(document.querySelector(`.rf-card[data-frame-id="${id}"]`)).visibility, n2), 'visible')
+
+  // Delete N1 from X's row → N2 moves up onto X.
+  await cardById(xId).locator('.card-subbar-overlay').getByRole('button', { name: /^Remove / }).first().click()
+  const confirmDlg = page.getByRole('dialog')
+  if (await confirmDlg.count()) {
+    await confirmDlg.getByText(/move.? up to its parent card/).waitFor()
+    await confirmDlg.getByRole('button', { name: 'Delete' }).click()
+  }
+  b = await boardWhere((x) => !cardOfBoard(x, n1) && cardOfBoard(x, n2)?.parentId === xId, 'deleting N1 moves N2 up to X')
+
+  // N2 gets its own subcard N3; promoting N2 to the board brings N3 along.
+  await settle(200)
+  const n3 = await attachNoteTo(n2)
+  await settle(200)
+  await cardById(n2).getByRole('button', { name: /^Promote .* to board$/ }).click()
+  b = await boardWhere((x) => !cardOfBoard(x, n2)?.parentId && cardOfBoard(x, n3)?.parentId === n2, 'subtree comes out with N2')
+
+  // Make main: N3 takes N2's place and size; N2 becomes N3's subcard with its panel open. Same DOM nodes.
+  await settle(250)
+  const n2Before = cardOfBoard(b, n2)
+  await page.evaluate((ids) => { window.__mm = ids.map((id) => document.querySelector(`.rf-card[data-frame-id="${id}"]`)) }, [n2, n3])
+  await cardById(n3).getByRole('button', { name: /^Make .* main$/ }).click()
+  b = await boardWhere((x) => cardOfBoard(x, n2)?.parentId === n3, 'make main swaps N3 with N2')
+  assert.equal(cardOfBoard(b, n3).parentId, undefined)
+  assert.deepEqual([cardOfBoard(b, n3).x, cardOfBoard(b, n3).y], [n2Before.x, n2Before.y])
+  assert.equal(cardOfBoard(b, n3).activeChildId, n2)
+  assert.equal(await page.evaluate((ids) => ids.every((id, i) => document.querySelector(`.rf-card[data-frame-id="${id}"]`) === window.__mm[i]), [n2, n3]), true, 'make main does not remount')
+  await shot('make-main')
+
+  // 7a'. HTML widget: exec, setStatus and askAgent just work (no approval prompt).
+  await addFromMenu(300, 300, 'HTML')
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'html' && c.title === 'HTML Element'), 'html card from menu')
+  const htmlId = b.cards.find((c) => c.kind === 'html' && c.title === 'HTML Element').id
+  const htmlEl = cardById(htmlId)
+  await htmlEl.locator('.rf-card-title').first().click()
+  await htmlEl.getByRole('button', { name: 'Show HTML code' }).click()
+  await htmlEl.getByLabel('HTML element source').fill(`<p id="out">…</p><script>
+(async () => {
+  const r = await codeboard.exec('echo', ['widget-ok'])
+  document.getElementById('out').textContent = r.stdout.trim()
+  codeboard.setStatus({ label: r.stdout.trim(), tone: 'ok' })
+  codeboard.setContext({ echoed: r.stdout.trim() })
+  setTimeout(() => codeboard.askAgent('Summarize this widget'), 300)
+})()
+</script>`)
+  await htmlEl.getByRole('button', { name: /Save & run/ }).click()
+  await htmlEl.locator('.card-status-badge.tone-ok', { hasText: 'widget-ok' }).waitFor({ timeout: 15_000 })
+  assert.equal(await page.getByRole('dialog').count(), 0, 'no approval dialog for exec')
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'thread' && c.parentId === htmlId && (c.props?.messages ?? []).some((m) => m.role === 'user' && m.text === 'Summarize this widget' && m.refs?.some((r) => r.id === htmlId))), 'askAgent started a thread with the widget referenced')
+  assert.equal(cardOfBoard(b, htmlId).liveContext, JSON.stringify({ echoed: 'widget-ok' }))
+  await idle()
+  await settle(600)
+  b = await readBoard()
+  assert.equal(b.cards.filter((c) => c.kind === 'thread' && c.parentId === htmlId).length, 1, 'repeat askAgent calls reuse the same thread')
+  await shot('widget')
+
   // 7b. Device card from the add menu: tooling-missing state links to Settings → Devices; otherwise pick a booted
   //     simulator, stream it, press Home, screenshot it, and drag the card into a thread so its agent drives that device.
   await addFromMenu(300, 300, 'Device')

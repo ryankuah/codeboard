@@ -104,33 +104,37 @@ export function addThread(
   return addCard(b, { kind: 'thread', title: NEW, x: at.x, y: at.y }, now)
 }
 
-/** Delete a card. Locked subcards (e.g. Browser DevTools) are removed with their parent; normal subcards promote onto the board. */
+/** Clear or move a parent's open panel when `goneIds` leave it: prefer `preferId`, else another subcard, else none. */
+function fixActiveChild(c: Card, goneIds: Set<string>, cards: Card[], preferId?: string): Card {
+  if (!c.activeChildId || !goneIds.has(c.activeChildId)) return c
+  const next = (preferId && cards.some((k) => k.id === preferId && k.parentId === c.id) ? preferId : undefined) ??
+    cards.find((k) => k.parentId === c.id && !k.archived && !goneIds.has(k.id))?.id
+  if (next) return { ...c, activeChildId: next }
+  const { activeChildId: _drop, ...rest } = c
+  return rest
+}
+
+/**
+ * Delete a card. Its subcards move up one level: onto the deleted card's parent, or onto the board when it was
+ * top-level. Their own subcards stay attached to them. Locked subcards (Browser DevTools) are removed with it.
+ */
 export function removeCard(b: Board, id: string, now = Date.now()): Board {
   const target = cardOf(b, id)
   if (!target) return b
-  const root = rootOfCard(b, target)
-  const baseX = target.parentId ? root.x + cardNodeWidth(root) + 40 : target.x
-  const baseY = target.parentId ? root.y : target.y
-  const lockedChildIds = new Set(b.cards.filter((c) => c.parentId === id && c.lockedToParent).map((c) => c.id))
+  const removed = new Set([id, ...b.cards.filter((c) => c.parentId === id && c.lockedToParent).map((c) => c.id)])
+  const newParent = target.parentId ? cardOf(b, target.parentId) : undefined
+  const moved = b.cards.filter((c) => !removed.has(c.id) && c.parentId && removed.has(c.parentId))
   let row = 0
-  const remaining = b.cards
-    .filter((c) => c.id !== id && !lockedChildIds.has(c.id))
+  let cards = b.cards
+    .filter((c) => !removed.has(c.id))
     .map((c) => {
-      if (c.parentId === id) {
-        return promoteCardRecord(c, { x: baseX, y: baseY + row++ * (FRAME_H / 2 + ROW_GAP / 2) })
-      }
-      return c
+      if (!moved.some((m) => m.id === c.id)) return c
+      if (newParent) return { ...c, parentId: newParent.id, updatedAt: now }
+      return promoteCardRecord(c, { x: target.x, y: target.y + row++ * (FRAME_H / 2 + ROW_GAP / 2) })
     })
-  const finalCards = remaining.map((c) => {
-    if (target.parentId && c.id === target.parentId && c.activeChildId === id) {
-      const nextKid = remaining.find((k) => k.parentId === c.id && !k.archived)?.id
-      if (nextKid) return { ...c, activeChildId: nextKid }
-      const { activeChildId: _drop, ...rest } = c
-      return rest
-    }
-    return c
-  })
-  return touch({ ...b, cards: finalCards }, now)
+  const firstMoved = moved.find((m) => !m.archived)?.id
+  cards = cards.map((c) => fixActiveChild(c, removed, cards, c.id === newParent?.id ? firstMoved : undefined))
+  return touch({ ...b, cards }, now)
 }
 
 export function moveCard(b: Board, id: string, x: number, y: number, now = Date.now()): Board {
@@ -191,15 +195,15 @@ export function selectCardChild(b: Board, parentId: string, childId: string | un
   )
 }
 
-/** Attach an existing card as a subcard of `parentId` (e.g. dragged next to its right edge). */
+/** Attach an existing card (and its whole subtree) as a subcard of `parentId` (e.g. dragged next to its right edge). */
 export function attachCard(b: Board, cardId: string, parentId: string, now = Date.now()): Board {
   if (cardId === parentId) return b
   const card = cardOf(b, cardId)
   const parent = cardOf(b, parentId)
   if (!card || !parent || parent.archived || card.lockedToParent) return b
+  // A card can't be attached inside its own subtree; attach to exactly the card it was dropped on (any depth).
   if (descendantsOf(b, cardId).some((d) => d.id === parentId)) return b
-  const targetParentId = parent.parentId ? rootOfCard(b, parent).id : parentId
-  if (targetParentId === cardId) return b
+  const targetParentId = parentId
   const oldParentId = card.parentId
   const cards = b.cards.map((c) => {
     if (c.id === cardId) {
@@ -220,7 +224,7 @@ export function attachCard(b: Board, cardId: string, parentId: string, now = Dat
   return touch({ ...b, cards }, now)
 }
 
-/** Promote a non-locked subcard out of its parent onto the board at `at`. */
+/** Promote a non-locked subcard out of its parent onto the board at `at`; its own subcards come with it. */
 export function promoteCard(b: Board, cardId: string, at: { x: number; y: number }, now = Date.now()): Board {
   const card = cardOf(b, cardId)
   if (!card || card.lockedToParent) return b
@@ -238,28 +242,73 @@ export function promoteCard(b: Board, cardId: string, at: { x: number; y: number
   return touch({ ...b, cards }, now)
 }
 
-/** Archive cards: they leave the board for the project sidebar's Archived list. Non-locked subcards are promoted. */
+/**
+ * "Make main": a subcard swaps with its parent. It takes the parent's position, size and place in the tree; the
+ * old parent becomes its subcard with its panel open and keeps its other subcards. Both keep their ids, so
+ * nothing remounts.
+ */
+export function makeMainCard(b: Board, childId: string, now = Date.now()): Board {
+  const child = cardOf(b, childId)
+  if (!child?.parentId || child.lockedToParent || child.archived) return b
+  const parent = cardOf(b, child.parentId)
+  if (!parent || parent.archived) return b
+  const grandId = parent.parentId
+  const withSize = (c: Card, from: Card): Card => {
+    const next = { ...c }
+    if (from.cardW !== undefined) next.cardW = from.cardW
+    else delete next.cardW
+    if (from.cardH !== undefined) next.cardH = from.cardH
+    else delete next.cardH
+    return next
+  }
+  const cards = b.cards.map((c) => {
+    if (c.id === child.id) {
+      // Becoming top-level goes through promoteCardRecord so a fork turns into a standalone thread.
+      const base = grandId ? { ...c, parentId: grandId } : promoteCardRecord(c)
+      return { ...withSize(base, parent), x: parent.x, y: parent.y, sidebarOpen: true, activeChildId: parent.id, updatedAt: now }
+    }
+    if (c.id === parent.id) {
+      const { activeChildId: _drop, ...rest } = c
+      const keepOpen = c.activeChildId && c.activeChildId !== child.id ? { activeChildId: c.activeChildId } : {}
+      return { ...withSize(rest as Card, child), ...keepOpen, parentId: child.id, updatedAt: now }
+    }
+    if (grandId && c.id === grandId && c.activeChildId === parent.id) return { ...c, activeChildId: child.id, updatedAt: now }
+    return c
+  })
+  return touch({ ...b, cards }, now)
+}
+
+/**
+ * Archive cards: they leave the board for the project sidebar's Archived list. Their subcards move up one level
+ * (onto the nearest ancestor that stays, or onto the board); locked subcards are archived with them.
+ */
 export function archiveCards(b: Board, ids: Iterable<string>, now = Date.now()): Board {
   const set = new Set([...ids].filter((id) => cardOf(b, id) && !cardOf(b, id)!.archived))
   if (!set.size) return b
+  const stayingAncestor = (archivedId: string): string | undefined => {
+    let p = cardOf(b, archivedId)?.parentId
+    while (p && (set.has(p) || cardOf(b, p)?.archived)) p = cardOf(b, p)?.parentId
+    return p
+  }
+  const movedTo = new Map<string, string>()
   const cards = b.cards.map((c) => {
-    if (set.has(c.id)) return { ...c, archived: true, sidebarOpen: false, activeChildId: undefined, updatedAt: now }
+    if (set.has(c.id)) {
+      const { activeChildId: _drop, ...rest } = c
+      return { ...rest, archived: true, sidebarOpen: false, updatedAt: now }
+    }
     if (!c.archived && c.parentId && set.has(c.parentId)) {
       if (c.lockedToParent) return { ...c, archived: true, updatedAt: now }
-      const parent = cardOf(b, c.parentId)!
-      return promoteCardRecord(c, { x: parent.x + 40, y: parent.y + 40 })
+      const np = stayingAncestor(c.parentId)
+      if (np) {
+        if (!movedTo.has(np)) movedTo.set(np, c.id)
+        return { ...c, parentId: np, updatedAt: now }
+      }
+      const anchor = rootOfCard(b, cardOf(b, c.parentId)!)
+      return promoteCardRecord(c, { x: anchor.x + 40, y: anchor.y + 40 })
     }
     return c
   })
-  const finalCards = cards.map((c) => {
-    if (c.activeChildId && set.has(c.activeChildId)) {
-      const nextKid = cards.find((k) => k.parentId === c.id && !k.archived)?.id
-      if (nextKid) return { ...c, activeChildId: nextKid }
-      const { activeChildId: _drop, ...rest } = c
-      return rest
-    }
-    return c
-  })
+  const finalCards = cards.map((c) => fixActiveChild(c, set, cards, movedTo.get(c.id)))
   return touch({ ...b, cards: finalCards }, now)
 }
 
@@ -477,7 +526,8 @@ export function forkThread(
   const context = [tp.context, transcript(upTo)].filter(Boolean).join('\n\n')
   const short = htmlToPlainText(markdownToHtml(quote)).replace(/\s+/g, ' ').trim()
   const title = short.length > 50 ? short.slice(0, 47).trimEnd() + '…' : short || 'Fork'
-  const hostParentId = parent.parentId ? rootOfCard(b, parent).id : parent.id
+  // A fork attaches to the thread it was forked from (subcards nest at any depth).
+  const hostParentId = parent.id
   const forkProps: ThreadProps = {
     messages: [],
     forkOf: {
@@ -530,16 +580,18 @@ export function convertForkToDoc(b: Board, forkId: string, now = Date.now()): { 
 }
 
 /**
- * Create a new doc or HTML element card as an attached subcard of `threadId` (used by MCP `card_create`).
+ * Create a new doc or HTML element card for `threadId` (used by MCP `card_create`). `placement: "subcard"` (default)
+ * attaches it to the thread; `"main"` makes it take the thread's place with the thread as its subcard.
  */
 export function createThreadSubcard(
   b: Board,
   threadId: string,
-  spec: { kind: 'doc' | 'html'; title: string; content: string },
+  spec: { kind: 'doc' | 'html'; title: string; content: string; placement?: 'subcard' | 'main' },
   now = Date.now(),
 ): { board: Board; id: string; html?: string } {
   const t = cardOf(b, threadId)
-  const hostParentId = t ? (t.parentId ? rootOfCard(b, t).id : t.id) : undefined
+  // Agent-created cards attach to the calling thread itself, wherever it sits in the tree.
+  const hostParentId = t?.id
   const isDoc = spec.kind === 'doc'
   const body = isDoc ? toDocHtml(spec.content, spec.title) : spec.content
   const res = addCard(
@@ -554,7 +606,8 @@ export function createThreadSubcard(
     },
     now,
   )
-  return { board: res.board, id: res.id, ...(spec.kind === 'html' ? { html: spec.content } : {}) }
+  const board = spec.placement === 'main' && hostParentId ? makeMainCard(res.board, res.id, now) : res.board
+  return { board, id: res.id, ...(spec.kind === 'html' ? { html: spec.content } : {}) }
 }
 
 /** Update an existing doc or HTML card in place (used by MCP `card_update`). */
@@ -648,7 +701,7 @@ export function finishReplyDetailed(
   if (reply.artifact) {
     wrote = true
     wroteKind = reply.artifact.kind
-    const kids = childrenOf(board, t.parentId ? rootOfCard(board, t).id : t.id).filter((k) => cardKind(k) === reply.artifact!.kind)
+    const kids = childrenOf(board, t.id).filter((k) => cardKind(k) === reply.artifact!.kind)
     const wantTitle = reply.artifact.title.trim().toLowerCase()
     const existing = kids.find((k) => k.title.trim().toLowerCase() === wantTitle) ?? (kids.length === 1 ? kids[0] : undefined)
     if (existing) {

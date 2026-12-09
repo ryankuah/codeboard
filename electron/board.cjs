@@ -477,8 +477,8 @@ const ops = {
     }
     return { ok: true }
   },
-  /** Live widgets fetch through here with host allowlist & host-locked {{secret:NAME}} substitution. */
-  async proxyFetch({ url, method = 'GET', headers = {}, body, projectId, allowedHosts } = {}) {
+  /** Live widgets fetch through here (no CORS limits; host-locked {{secret:NAME}} substitution, not advertised yet). */
+  async proxyFetch({ url, method = 'GET', headers = {}, body, projectId } = {}) {
     let parsed
     try {
       parsed = new URL(String(url || ''))
@@ -486,10 +486,6 @@ const ops = {
       throw new Error('Invalid URL')
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Only http:// and https:// URLs can be fetched')
-    if (Array.isArray(allowedHosts) && allowedHosts.length > 0) {
-      const okHost = allowedHosts.some((p) => hostMatchesPattern(parsed.hostname, p))
-      if (!okHost) throw new Error(`Host "${parsed.hostname}" is not declared in the panel manifest.`)
-    }
     const secretsMap = projectId ? readSecretsMap(projectId) : {}
     const resolvedUrl = substituteSecrets(parsed.toString(), parsed.hostname, secretsMap)
     const cleanMethod = String(method || 'GET').toUpperCase()

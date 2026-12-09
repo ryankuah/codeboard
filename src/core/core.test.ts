@@ -12,6 +12,7 @@ import {
   finishReply,
   finishReplyDetailed,
   forkThread,
+  makeMainCard,
   moveCard,
   moveDrawings,
   promoteCard,
@@ -32,7 +33,6 @@ import {
   upsertReplyItem,
 } from './board.ts'
 import { browserPropsOf, browserTitleFromUrl, isLocalhostUrl, normalizeBrowserUrl, registerCardCore } from './cards.ts'
-import { elementContentHash, isExecAllowedByManifest, isUrlAllowedByHosts, parseElementManifest } from './manifest.ts'
 import type { Board } from './model.ts'
 import {
   archivedCards,
@@ -40,6 +40,7 @@ import {
   cardNodeWidth,
   cardOf,
   childrenOf,
+  descendantsOf,
   deviceRefOf,
   emptyBoard,
   forksOfThread,
@@ -301,21 +302,6 @@ test('zero-prompt message formatting sends user text verbatim and appends lightw
   assert.doesNotMatch(withRef, /<<<MESSAGE>>>/)
 })
 
-test('manifest parser, allowlists, and SHA-256 content hash', () => {
-  const html = `<script type="application/codeboard-manifest">
-  { "exec": [{ "command": "git", "argsPrefix": ["status"] }], "hosts": ["api.linear.app", "*.github.com"], "secrets": [{ "name": "LINEAR_KEY", "host": "api.linear.app" }] }
-  </script><div>panel</div>`
-  const manifest = parseElementManifest(html)
-  assert.equal(manifest.hasManifest, true)
-  assert.equal(isExecAllowedByManifest(manifest, 'git', ['status', '--short']), true)
-  assert.equal(isExecAllowedByManifest(manifest, 'rm', ['-rf', '/']), false)
-  assert.equal(isUrlAllowedByHosts(manifest.hosts, 'https://api.linear.app/graphql'), true)
-  assert.equal(isUrlAllowedByHosts(manifest.hosts, 'https://api.github.com/repos'), true)
-  assert.equal(isUrlAllowedByHosts(manifest.hosts, 'https://evil.example.com/steal'), false)
-  assert.notEqual(elementContentHash(html), elementContentHash(html + ' '))
-  assert.equal(elementContentHash(html).length, 64)
-})
-
 test('browser & terminal card specs, parseReply, drawings, and custom card registry plugin', () => {
   assert.equal(normalizeBrowserUrl('localhost:5173'), 'http://localhost:5173')
   assert.equal(normalizeBrowserUrl(':3000/app'), 'http://localhost:3000/app')
@@ -422,4 +408,123 @@ test('device cards: phone-height card, device ref from props, and a pointer that
   assert.match(msg, /<context kind="device" id="dv-/)
   assert.match(msg, /device: iPhone 17 \(iOS simulator, id 8451610C-0802-40CA-B468-006C96FD2EEB\)/)
   assert.match(msg, /agent_device MCP tools are bound to it/)
+})
+
+test('subcards nest to any depth: attach to the drop target, pull out with the subtree, cycle-safe', () => {
+  let b: Board = emptyBoard('p')
+  const a = addCard(b, { kind: 'doc', title: 'A', x: 0, y: 0 }); b = a.board
+  const bb = addCard(b, { kind: 'doc', title: 'B', x: 800, y: 0 }); b = bb.board
+  const c = addCard(b, { kind: 'doc', title: 'C', x: 1600, y: 0 }); b = c.board
+  const d = addCard(b, { kind: 'doc', title: 'D', x: 2400, y: 0 }); b = d.board
+
+  // A ⟵ B ⟵ C: attaching to a subcard nests under it instead of flattening to the root.
+  b = attachCard(b, bb.id, a.id)
+  b = attachCard(b, c.id, bb.id)
+  assert.equal(cardOf(b, c.id)!.parentId, bb.id)
+  assert.equal(cardOf(b, bb.id)!.activeChildId, c.id, 'opening chains: B shows C')
+  assert.equal(rootOfCard(b, cardOf(b, c.id)!).id, a.id)
+
+  // An older card (D) attached under a newer one still counts as a descendant (order-independent).
+  b = attachCard(b, d.id, c.id)
+  assert.deepEqual(descendantsOf(b, a.id).map((x) => x.id).sort(), [bb.id, c.id, d.id].sort())
+
+  // Cycles are refused: A can't go inside its own subtree.
+  const before = b
+  assert.equal(attachCard(b, a.id, d.id), before)
+  assert.equal(attachCard(b, bb.id, c.id), before)
+
+  // Pulling B out brings C and D along.
+  b = promoteCard(b, bb.id, { x: 100, y: 900 })
+  assert.equal(cardOf(b, bb.id)!.parentId, undefined)
+  assert.equal(cardOf(b, c.id)!.parentId, bb.id)
+  assert.equal(cardOf(b, d.id)!.parentId, c.id)
+  assert.equal(cardOf(b, a.id)!.activeChildId, undefined, 'A no longer shows B')
+
+  // Attaching a card that has its own subcards moves the whole subtree under the target.
+  b = attachCard(b, bb.id, a.id)
+  assert.equal(cardOf(b, bb.id)!.parentId, a.id)
+  assert.equal(cardOf(b, d.id)!.parentId, c.id)
+})
+
+test('delete and archive move subcards up one level; locked subcards go with their parent', () => {
+  let b: Board = emptyBoard('p')
+  const a = addCard(b, { kind: 'browser', title: 'A', props: { url: 'localhost:3000' }, x: 10, y: 20 }); b = a.board
+  const mid = addCard(b, { kind: 'doc', title: 'Mid', parentId: a.id, x: 0, y: 0 }); b = mid.board
+  const k1 = addCard(b, { kind: 'doc', title: 'K1', parentId: mid.id, x: 0, y: 0 }); b = k1.board
+  const k2 = addCard(b, { kind: 'terminal', title: 'K2', parentId: mid.id, x: 0, y: 0 }); b = k2.board
+  const gk = addCard(b, { kind: 'doc', title: 'GK', parentId: k1.id, x: 0, y: 0 }); b = gk.board
+  const dt = addCard(b, { kind: 'devtools', title: 'DevTools', parentId: mid.id, lockedToParent: true, x: 0, y: 0 }); b = dt.board
+
+  // Deleting a subcard: its children attach to its parent, grandchildren stay put, locked DevTools is removed.
+  let del = removeCard(b, mid.id)
+  assert.equal(cardOf(del, mid.id), undefined)
+  assert.equal(cardOf(del, dt.id), undefined)
+  assert.equal(cardOf(del, k1.id)!.parentId, a.id)
+  assert.equal(cardOf(del, k2.id)!.parentId, a.id)
+  assert.equal(cardOf(del, gk.id)!.parentId, k1.id)
+  assert.equal(cardOf(del, a.id)!.activeChildId, k1.id, "parent's panel moves to a moved-up child")
+
+  // Deleting a top-level card puts its children on the board at its spot.
+  del = removeCard(del, a.id)
+  assert.equal(cardOf(del, k1.id)!.parentId, undefined)
+  assert.equal(cardOf(del, k1.id)!.x, 10)
+  assert.equal(cardOf(del, gk.id)!.parentId, k1.id, 'subtree stays attached')
+
+  // Archive behaves the same: children move up to the nearest ancestor that stays.
+  let arch = archiveCards(b, [mid.id])
+  assert.equal(cardOf(arch, mid.id)!.archived, true)
+  assert.equal(cardOf(arch, dt.id)!.archived, true, 'locked subcard archived with it')
+  assert.equal(cardOf(arch, k1.id)!.parentId, a.id)
+  assert.equal(cardOf(arch, gk.id)!.parentId, k1.id)
+  // Archiving a parent and its child together moves grandchildren past both.
+  arch = archiveCards(b, [a.id, mid.id])
+  assert.equal(cardOf(arch, k1.id)!.parentId, undefined)
+  assert.equal(cardOf(arch, gk.id)!.parentId, k1.id)
+})
+
+test('make main swaps a subcard with its parent; forks and agent cards attach to the thread itself', () => {
+  let b: Board = emptyBoard('p')
+  const root = addCard(b, { kind: 'doc', title: 'Root', x: 0, y: 0 }); b = root.board
+  let t = addThread(b, { parentId: root.id }); b = t.board
+  b = resizeCard(b, t.id, { w: 500, h: 600 })
+  b = chat(b, t.id, 'Q', 'A')
+  const answer = threadPropsOf(cardOf(b, t.id)!).messages[1].id
+
+  // A fork of a nested thread attaches to that thread, not the board root.
+  const f = forkThread(b, t.id, answer, 'A'); b = f.board
+  assert.equal(cardOf(b, f.id!)!.parentId, t.id)
+
+  // card_create attaches to the calling (nested) thread.
+  const sub = createThreadSubcard(b, t.id, { kind: 'html', title: 'Widget', content: '<p>w</p>' }); b = sub.board
+  assert.equal(cardOf(b, sub.id)!.parentId, t.id)
+
+  // Make main: the widget takes the thread's place (parent, size); the thread becomes its subcard, panel open,
+  // and keeps its other subcard (the fork).
+  b = resizeCard(b, sub.id, { w: 300, h: 200 })
+  b = makeMainCard(b, sub.id)
+  const w = cardOf(b, sub.id)!
+  const th = cardOf(b, t.id)!
+  assert.equal(w.parentId, root.id)
+  assert.equal(w.cardW, 500)
+  assert.equal(w.cardH, 600)
+  assert.equal(w.activeChildId, t.id)
+  assert.equal(w.sidebarOpen, true)
+  assert.equal(th.parentId, sub.id)
+  assert.equal(th.cardW, 300)
+  assert.equal(cardOf(b, f.id!)!.parentId, t.id)
+  assert.equal(cardOf(b, root.id)!.activeChildId, sub.id, 'grandparent now shows the new main card')
+  assert.equal(threadPropsOf(th).messages.length, 2, 'thread keeps its chat')
+
+  // placement "main" from card_create: a top-level thread hands its spot to the new card.
+  let b2: Board = emptyBoard('p')
+  const top = addThread(b2, { x: 300, y: 400 }); b2 = top.board
+  const app = createThreadSubcard(b2, top.id, { kind: 'html', title: 'Dashboard', content: '<p>d</p>', placement: 'main' }); b2 = app.board
+  assert.equal(cardOf(b2, app.id)!.parentId, undefined)
+  assert.equal(cardOf(b2, app.id)!.x, 300)
+  assert.equal(cardOf(b2, app.id)!.y, 400)
+  assert.equal(cardOf(b2, top.id)!.parentId, app.id)
+  assert.equal(cardOf(b2, app.id)!.activeChildId, top.id)
+
+  // Locked or top-level cards can't be made main.
+  assert.equal(makeMainCard(b2, app.id), b2)
 })

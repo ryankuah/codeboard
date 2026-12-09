@@ -7,12 +7,21 @@ const http = require('node:http')
 const MAX_BODY_BYTES = 1024 * 1024
 
 const MCP_INSTRUCTIONS =
-  'You are working inside Codeboard. Use board_list, card_read, thread_read, card_create, card_update, and browser_* tools when the user refers to board cards or asks to create or update documents or interactive HTML panels.'
+  'You are working inside Codeboard. Use board_list, card_read, thread_read, card_create, card_update, and browser_* tools when the user refers to board cards or asks to create or update documents or interactive HTML panels. When the user asks for an app, tool or dashboard, create it with card_create placement "main".'
 
 const HTML_PANEL_API_DOC =
-  'For kind="html", write a self-contained HTML snippet (HTML + <style> + <script>). It lives in .codeboard/elements/<id>/index.html and has theme CSS vars (--background, --card, --foreground, --muted, --muted-foreground, --border, --primary, --primary-foreground, --accent, --destructive, --success, --info, --radius, --font-sans, --font-mono) plus window.codeboard: ' +
-  'state.get()/set(data), fs.list/read/write/mkdir/delete(relPath), exec(command, args?) [argv array, no shell], fetch(url, opts?) [supports {{secret:NAME}} for host-bound secrets], setContext(summaryOrObj), setStatus({label, tone?: "neutral"|"ok"|"warn"|"error"}), askAgent(prompt?). ' +
-  'To request exec/network/secret permissions cleanly in one approval dialog, include <script type="application/codeboard-manifest">{"exec":[["cmd","arg"]],"hosts":["api.example.com"],"secrets":{"TOKEN":"api.example.com"}}</script>.'
+  'For kind="html", write a self-contained HTML snippet (HTML + <style> + <script>). It is saved to .codeboard/elements/<id>/index.html and runs in a sandboxed frame. ' +
+  'Theme CSS vars: --background, --card, --foreground, --muted, --muted-foreground, --border, --primary, --primary-foreground, --accent, --destructive, --warning, --success, --info, --radius, --font-sans, --font-mono, --chart-1..--chart-6. ' +
+  'window.codeboard (all async calls return Promises; widgets are always allowed, no prompts): ' +
+  'exec(command, args[]) runs a program in the project folder with an argv array, no shell, and resolves {code, stdout, stderr, durationMs}; ' +
+  'fs.list(relPath?) / fs.read(relPath) / fs.write(relPath, content) / fs.mkdir(relPath) / fs.delete(relPath) work inside the project folder; ' +
+  'fetch(url, {method?, headers?, body?}) makes an http(s) request without CORS limits and resolves {ok, status, statusText, headers, text}; ' +
+  'state.get() / state.set(value) persist JSON for this card; ' +
+  'setContext(textOrObject) publishes what the widget currently shows, so agents can read it with card_read; ' +
+  'setStatus({label, tone?: "neutral"|"ok"|"warn"|"error"}) shows a status pill on the card header (setStatus(null) clears it); ' +
+  'askAgent(prompt?) opens the nearest thread above this card (or starts one) with the card referenced, and sends prompt if given. ' +
+  'Example, a pull-request widget: ' +
+  '<div id="prs">Loading…</div>\n<script>\nasync function load() {\n  const r = await codeboard.exec(\'gh\', [\'pr\', \'list\', \'--json\', \'number,title,author,url\'])\n  if (r.code !== 0) { codeboard.setStatus({ label: \'gh failed\', tone: \'error\' }); return }\n  const prs = JSON.parse(r.stdout)\n  document.getElementById(\'prs\').innerHTML = prs.map((p) => `<div><a href="${p.url}">#${p.number}</a> ${p.title} · ${p.author.login}</div>`).join(\'\') || \'No open PRs\'\n  codeboard.setStatus({ label: `${prs.length} open`, tone: prs.length ? \'warn\' : \'ok\' })\n  codeboard.setContext({ openPullRequests: prs.map((p) => ({ number: p.number, title: p.title })) })\n}\nload(); setInterval(load, 60000)\n</script>'
 
 const TOOLS = [
   {
@@ -56,7 +65,9 @@ const TOOLS = [
   {
     name: 'card_create',
     description:
-      'Create a new document ("doc") or interactive HTML panel ("html") attached as a subcard of the current thread (opens in its side panel; the user can drag it out to make it a main card). ' +
+      'Create a new document ("doc") or interactive HTML panel ("html") for the current thread. ' +
+      'placement "subcard" (default) attaches it to the thread and opens it in the thread\'s side panel. ' +
+      'Use placement "main" when the user asked for an app, tool or dashboard: the new card takes the thread\'s place on the board and the thread becomes its subcard. ' +
       HTML_PANEL_API_DOC,
     inputSchema: {
       type: 'object',
@@ -64,6 +75,11 @@ const TOOLS = [
         kind: { type: 'string', enum: ['doc', 'html'], description: 'Card kind to create.' },
         title: { type: 'string', description: 'Concise card title.' },
         content: { type: 'string', description: 'Markdown or HTML for doc; complete HTML/CSS/JS snippet for html.' },
+        placement: {
+          type: 'string',
+          enum: ['subcard', 'main'],
+          description: '"subcard" (default) attaches to the thread; "main" puts the card in the thread\'s place with the thread as its subcard. Use "main" for apps, tools and dashboards.',
+        },
       },
       required: ['kind', 'title', 'content'],
       additionalProperties: false,

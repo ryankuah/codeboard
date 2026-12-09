@@ -80,7 +80,7 @@ export const boardStore = {
     call<unknown>('board', 'elementFs', req),
   elementExec: (req: { projectId: string; command: string; args?: string[] }) =>
     call<ExecResult>('board', 'elementExec', req),
-  proxyFetch: (req: { url: string; method?: string; headers?: Record<string, string>; body?: string; projectId?: string; allowedHosts?: string[]; secretHosts?: Record<string, string> }) =>
+  proxyFetch: (req: { url: string; method?: string; headers?: Record<string, string>; body?: string; projectId?: string }) =>
     call<{ ok: boolean; status: number; statusText: string; headers: Record<string, string>; text: string }>('board', 'proxyFetch', req),
   secretsList: (projectId: string) => call<Array<{ name: string; host: string; updatedAt: number }>>('board', 'secretsList', { projectId }),
   secretsSet: (projectId: string, name: string, value: string, host: string) =>

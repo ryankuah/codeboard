@@ -341,8 +341,12 @@ function BoardFlow(props: CanvasProps) {
     }
     const c = cardOf(boardRef.current, focus.id)
     if (!c) return
-    if (c.parentId) {
-      actions.selectChild(c.parentId, c.id)
+    // Open every panel down the chain to a nested card (root | … | parent | card).
+    for (let cur = c, guard = 0; cur.parentId && guard < 64; guard++) {
+      const parent = cardOf(boardRef.current, cur.parentId)
+      if (!parent) break
+      if (parent.activeChildId !== cur.id) actions.selectChild(parent.id, cur.id)
+      cur = parent
     }
     const mode = focus.zoom ?? 'fit'
     if (mode === 'fit' && !savedViewport.current) savedViewport.current = rf.getViewport()

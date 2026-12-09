@@ -241,10 +241,6 @@ export type Card = {
   liveContext?: string
   /** Live status badge published by an HTML element via window.codeboard.setStatus(). */
   statusBadge?: CardStatusBadge
-  /** Legacy boolean flag superseded by manifest + HTML content-hash approval (`approvedHash`). */
-  allowExec?: boolean
-  /** SHA-256 hash of approved HTML + manifest for this HTML element. */
-  approvedHash?: string
   /** Extensible per-card-type configuration & payload bag (ThreadProps, BrowserProps, TerminalProps, etc.). */
   props?: Record<string, unknown>
   /** Parent card id when nested as an attached subcard of another card. */
@@ -483,7 +479,6 @@ export function normalizeBoard(raw: unknown, projectId: string): Board {
       ...(rawA.asset ? { asset: rawA.asset } : {}),
       ...(rawA.htmlFile ? { htmlFile: rawA.htmlFile } : {}),
       ...(rawA.liveContext ? { liveContext: rawA.liveContext } : {}),
-      ...(rawA.allowExec ? { allowExec: rawA.allowExec } : {}),
       ...(rawA.props ? { props: rawA.props } : {}),
       x: rawA.x ?? 0,
       y: rawA.y ?? 0,
@@ -549,14 +544,36 @@ export const childrenOf = (b: Board, parentId: string) =>
   b.cards.filter((c) => c.parentId === parentId && !c.archived).sort((x, y) => x.createdAt - y.createdAt)
 
 /** All descendants of `parentId` (breadth-first / creation order). */
+/** Every card nested under `parentId`, at any depth (independent of creation order, cycle-safe). */
 export function descendantsOf(b: Board, parentId: string): Card[] {
   const out: Card[] = []
   const ids = new Set([parentId])
-  for (const c of [...b.cards].sort((x, y) => x.createdAt - y.createdAt)) {
-    if (c.parentId && ids.has(c.parentId)) {
-      out.push(c)
-      ids.add(c.id)
+  const sorted = [...b.cards].sort((x, y) => x.createdAt - y.createdAt)
+  let added = true
+  while (added) {
+    added = false
+    for (const c of sorted) {
+      if (c.parentId && ids.has(c.parentId) && !ids.has(c.id)) {
+        out.push(c)
+        ids.add(c.id)
+        added = true
+      }
     }
+  }
+  return out
+}
+
+/** Ancestors of a card, nearest first. */
+export function ancestorsOf(b: Board, c: Card): Card[] {
+  const out: Card[] = []
+  const seen = new Set<string>([c.id])
+  let cur = c
+  while (cur.parentId && !seen.has(cur.parentId)) {
+    const parent = cardOf(b, cur.parentId)
+    if (!parent) break
+    out.push(parent)
+    seen.add(parent.id)
+    cur = parent
   }
   return out
 }

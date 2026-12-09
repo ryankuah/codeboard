@@ -40,7 +40,9 @@ export type FrameActions = {
   addChildCard(parentId: string, kind: CardKind, opts?: { title?: string; quote?: string; url?: string; lockedToParent?: boolean }): string | undefined
   /** Attach an existing card as a subcard of `parentId`. */
   attachCard(cardId: string, parentId: string): void
-  /** Promote a non-locked subcard out of its parent onto the board at `at`. */
+  /** "Make main": swap a subcard with its parent (it takes the parent's place; the parent becomes its subcard). */
+  makeMain(cardId: string): void
+  /** Promote a non-locked subcard out of its parent onto the board at `at` (its subtree comes with it). */
   promoteCard(cardId: string, at: { x: number; y: number }): void
   /** Pick up / drop a card in the viewport HUD. */
   pickupCard?(cardId: string): void
@@ -50,8 +52,8 @@ export type FrameActions = {
   addImageCard?(parentId: string, dataUrl: string, title: string): void
   /** Open Settings at a section (e.g. 'devices'). */
   openSettings?(section?: 'providers' | 'secrets' | 'devices'): void
-  /** Open a thread referencing this HTML panel (from "Ask agent about this"). */
-  askAboutCard?(cardId: string): void
+  /** Reopen or start a thread with this card referenced; a prompt (from a widget's askAgent) is sent there. */
+  askAboutCard?(cardId: string, prompt?: string): void
   focusFrame(frameId: string, refs?: MessageRef[]): void
   openRef(ref: MessageRef): void
   saveHtmlSource(cardId: string, html: string): Promise<void>
@@ -60,7 +62,6 @@ export type FrameActions = {
   updateCardStatus?(cardId: string, status: { label: string; tone?: 'neutral' | 'ok' | 'warn' | 'error' } | null): void
   updateCardProps(cardId: string, patch: Record<string, unknown>, opts?: { resetWidth?: boolean }): void
   renameCard(cardId: string, title: string): void
-  requestExec(card: Card, command: string, args?: string[]): Promise<boolean>
   menu(state: MenuState): void
   close(): void
 }

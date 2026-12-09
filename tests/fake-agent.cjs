@@ -570,14 +570,7 @@ const WANTS_HTML = /\b(html|button|script|editor|widget|map editor|cms)\b/i
 const CHANGE = /^(add|change|update|remove|rewrite|expand)\b/i
 
 function fakeScriptRunnerHtml() {
-  return `<script type="application/codeboard-manifest">
-{
-  "exec": [{ "command": "echo", "argsPrefix": ["hello-from-codeboard"] }],
-  "hosts": [],
-  "secrets": []
-}
-</script>
-<div style="display:flex;flex-direction:column;gap:10px;padding:12px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius)">
+  return `<div style="display:flex;flex-direction:column;gap:10px;padding:12px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius)">
   <strong style="font-size:14px">Script Runner</strong>
   <button id="run-btn" type="button" style="padding:6px 12px;background:var(--primary);color:var(--primary-foreground);border:0;border-radius:6px;cursor:pointer">Run Hello Script</button>
   <pre id="out" style="margin:0;padding:8px;background:var(--code-background);border-radius:6px;font-family:var(--font-mono);font-size:12px">Idle</pre>

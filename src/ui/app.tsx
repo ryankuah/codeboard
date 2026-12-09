@@ -24,6 +24,7 @@ import {
   convertForkToDoc,
   createCardFromChatDrop,
   createThreadSubcard,
+  makeMainCard,
   forkThread,
   moveCard,
   moveDrawings,
@@ -43,9 +44,9 @@ import {
 import { browserTitleFromUrl, getCardCore, normalizeBrowserUrl } from '../core/cards'
 import { activeConnectionOf, reconcileConnections, savedConnections } from '../core/connections'
 import type { Connection, ProviderStatus, ThinkingLevel } from '../core/connections'
-import { elementContentHash, parseElementManifest } from '../core/manifest'
 import type { Board, Card, CardKind, MessageRef, Project } from '../core/model'
 import {
+  ancestorsOf,
   archivedCards,
   cardKind,
   cardNodeWidth,
@@ -493,11 +494,12 @@ export function App() {
           const kind = args.kind === 'html' ? 'html' : 'doc'
           const title = String(args.title || '').trim() || (kind === 'html' ? 'HTML Element' : 'Document')
           const content = String(args.content ?? '')
+          const placement = args.placement === 'main' ? 'main' : 'subcard'
           let createdId = ''
           let writtenHtml: string | undefined
           store.commit(pid, (b) => {
             const res = req.threadId
-              ? createThreadSubcard(b, req.threadId, { kind, title, content })
+              ? createThreadSubcard(b, req.threadId, { kind, title, content, placement })
               : addCard(b, { kind, title, body: content, x: 120, y: 120 })
             createdId = res.id
             if (kind === 'html') writtenHtml = content
@@ -506,7 +508,13 @@ export function App() {
           if (writtenHtml !== undefined && createdId) {
             await boardStore.writeElementHtml(pid, createdId, writtenHtml).catch(() => {})
           }
-          return reply(true, { id: createdId, kind, title, attachedToThread: req.threadId ?? null })
+          return reply(true, {
+            id: createdId,
+            kind,
+            title,
+            placement: req.threadId ? placement : 'main',
+            ...(req.threadId ? (placement === 'main' ? { threadIsNowSubcardOf: createdId } : { attachedToThread: req.threadId }) : {}),
+          })
         }
 
         if (req.op === 'card_update') {
@@ -642,42 +650,6 @@ export function App() {
       return { id, zoom: 'gentle', seq: Date.now(), ...extra }
     })
 
-  const requestExec = useCallback(
-    (card: Card, command: string, args?: string[]): Promise<boolean> => {
-      const latest = store.board(projectId)
-      const cur = (latest && cardOf(latest, card.id)) ?? card
-      const contentHash = elementContentHash(cur.body || '')
-      if (cur.approvedHash && cur.approvedHash === contentHash) return Promise.resolve(true)
-      const manifest = parseElementManifest(cur.body || '')
-      const fullCmd = args?.length ? `${command} ${args.join(' ')}` : command
-      const manifestSummary = manifest.hasManifest
-        ? {
-            exec: manifest.exec.map((e) => (e.argsPrefix?.length ? `${e.command} ${e.argsPrefix.join(' ')}` : e.command)),
-            hosts: manifest.hosts,
-            secrets: manifest.secrets.map((s) => `${s.name} → ${s.host}`),
-          }
-        : undefined
-      return new Promise((resolve) => {
-        setDialog({
-          kind: 'exec-approve',
-          elementTitle: cur.title,
-          command: fullCmd,
-          cwd: store.project(projectId)?.codebasePath || '.',
-          manifestSummary,
-          contentHash,
-          onApprove: (always) => {
-            if (always) {
-              store.commit(projectId, (b) => patchCard(b, cur.id, (a) => ({ ...a, approvedHash: contentHash, allowExec: true })))
-            }
-            resolve(true)
-          },
-          onDeny: () => resolve(false),
-        })
-      })
-    },
-    [projectId],
-  )
-
   const openRef = useCallback(
     (ref: MessageRef) => {
       const b = store.board(projectId)
@@ -761,7 +733,9 @@ export function App() {
       setDialog({
         kind: 'confirm',
         title: `Delete “${item.title}”?`,
-        body: kidCount ? `Its ${kidCount} attached item${kidCount === 1 ? '' : 's'} will stay on the board.` : "It's deleted for good.",
+        body: kidCount
+          ? `Its ${kidCount} subcard${kidCount === 1 ? '' : 's'} move${kidCount === 1 ? 's' : ''} up to ${item.parentId ? 'its parent card' : 'the board'}.`
+          : "It's deleted for good.",
         submit: 'Delete',
         danger: true,
         onSubmit: perform,
@@ -852,6 +826,9 @@ export function App() {
     attachCard: (cardId, parentId) => {
       commit((b) => attachCard(b, cardId, parentId))
     },
+    makeMain: (cardId) => {
+      commit((b) => makeMainCard(b, cardId))
+    },
     promoteCard: (cardId, at) => {
       commit((b) => promoteCard(b, cardId, at))
     },
@@ -861,13 +838,36 @@ export function App() {
       const base = near ? { x: near.x + cardNodeWidth(near) + ROW_GAP, y: near.y } : { x: 400, y: 260 }
       spawnBrowser(url, base)
     },
-    askAboutCard: (cardId) => {
+    // "Ask agent" (header button or a widget's codeboard.askAgent(prompt)): reopen the card's thread, or attach a new
+    // one, with the card referenced. A prompt is sent unless that thread is busy (so a widget can't pile up runs).
+    askAboutCard: (cardId, prompt) => {
       const b = store.board(projectId)
       const c = b && cardOf(b, cardId)
-      if (!c) return
+      if (!b || !c) return
       const ck = cardKind(c)
-      const ref: MessageRef = { kind: 'card', id: c.id, title: c.title, cardKind: ck, artifactKind: ck, asset: c.asset }
-      startThreadWithRefs([ref], { x: c.x + cardNodeWidth(c) + ROW_GAP, y: c.y })
+      const ref: MessageRef = { kind: 'card', id: c.id, title: c.title, cardKind: ck, artifactKind: ck, ...(c.asset ? { asset: c.asset } : {}) }
+      // Nearest thread above the card, else the card's own latest thread subcard, else a new one attached to it.
+      let threadId =
+        ancestorsOf(b, c).find((a) => isThreadCard(a) && !a.archived)?.id ??
+        childrenOf(b, c.id)
+          .filter((k) => isThreadCard(k) && !k.archived)
+          .sort((x, y) => y.createdAt - x.createdAt)[0]?.id
+      if (!threadId) {
+        commit((cur) => {
+          const r = addCard(cur, { kind: 'thread', title: 'New thread', parentId: c.id, x: 0, y: 0 })
+          threadId = r.id
+          return r.board
+        })
+      }
+      if (!threadId) return
+      const text = (prompt ?? '').trim()
+      const target = cardOf(store.board(projectId)!, threadId)
+      if (text && target && !isRunning(target)) {
+        actions.send(threadId, text, undefined, [ref])
+        focusFrame(threadId)
+      } else {
+        focusFrame(threadId, [ref])
+      }
     },
     focusFrame,
     openRef,
@@ -921,7 +921,6 @@ export function App() {
       setSettingsSection(section ?? 'providers')
       setConnectionsOpen(true)
     },
-    requestExec,
     menu: setMenu,
     close: unfocus,
   }

@@ -1,6 +1,6 @@
-// Popup menu and modal dialogs used by the shell (text, confirm, add project folder, exec approval).
+// Popup menu and modal dialogs used by the shell (text, confirm, add project folder).
 import React, { useEffect, useRef, useState } from 'react'
-import { FolderOpen, FolderPlus, ShieldAlert, Terminal, X } from 'lucide-react'
+import { FolderOpen, FolderPlus, X } from 'lucide-react'
 import { boardStore } from './bridge'
 
 export type MenuItem = { label: string; danger?: boolean; onClick(): void }
@@ -9,20 +9,6 @@ export type DialogState =
   | { kind: 'text'; title: string; label: string; value: string; submit: string; placeholder?: string; onSubmit(v: string): void }
   | { kind: 'confirm'; title: string; body: string; submit: string; danger?: boolean; onSubmit(): void }
   | { kind: 'add-project'; onSubmit(opts: { mode: 'open' | 'create'; folderPath: string; name?: string }): Promise<void> }
-  | {
-      kind: 'exec-approve'
-      elementTitle: string
-      command: string
-      cwd: string
-      manifestSummary?: {
-        exec: string[]
-        hosts: string[]
-        secrets: string[]
-      }
-      contentHash?: string
-      onApprove(always: boolean): void
-      onDeny(): void
-    }
 
 export function Menu({ state, onClose }: { state: MenuState; onClose(): void }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -72,9 +58,6 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
-  // Exec approval state
-  const [alwaysAllow, setAlwaysAllow] = useState(false)
-
   useEffect(() => {
     ref.current?.showModal()
     if (state.kind === 'add-project' && boardStore.available()) {
@@ -82,10 +65,7 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
     }
   }, [state.kind])
 
-  const handleClose = () => {
-    if (state.kind === 'exec-approve') state.onDeny()
-    onClose()
-  }
+  const handleClose = () => onClose()
 
   const computedCreatePath = (() => {
     const base = parentDir.trim().replace(/[\\/]+$/, '')
@@ -102,11 +82,6 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
     }
     if (state.kind === 'confirm') {
       state.onSubmit()
-      onClose()
-      return
-    }
-    if (state.kind === 'exec-approve') {
-      state.onApprove(alwaysAllow)
       onClose()
       return
     }
@@ -133,12 +108,7 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
     }
   }
 
-  const title =
-    state.kind === 'add-project'
-      ? 'Add project'
-      : state.kind === 'exec-approve'
-        ? 'Allow script execution?'
-        : state.title
+  const title = state.kind === 'add-project' ? 'Add project' : state.title
 
   const pickDir = async (forParent: boolean) => {
     const picked = await boardStore.pickCodebase().catch(() => null)
@@ -158,7 +128,7 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
   return (
     <dialog
       ref={ref}
-      className={`modal ${state.kind === 'add-project' || state.kind === 'exec-approve' ? 'medium-modal' : 'small-modal'}`}
+      className={`modal ${state.kind === 'add-project' ? 'medium-modal' : 'small-modal'}`}
       aria-label={title}
       onClose={handleClose}
       onCancel={handleClose}
@@ -277,48 +247,6 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
             </>
           )}
 
-          {state.kind === 'exec-approve' && (
-            <>
-              <div className="exec-warn">
-                <ShieldAlert size={16} />
-                <span>
-                  <strong>{state.elementTitle}</strong> wants to run a command in your project folder.
-                </span>
-              </div>
-              <div className="exec-cmd">
-                <Terminal size={13} />
-                <code>{state.command}</code>
-              </div>
-              <div className="path-preview">
-                Working directory: <code>{state.cwd}</code>
-              </div>
-              {state.manifestSummary && (
-                <div className="manifest-summary">
-                  {state.manifestSummary.exec.length > 0 && (
-                    <div>
-                      <strong>Declared commands:</strong> <code>{state.manifestSummary.exec.join(', ')}</code>
-                    </div>
-                  )}
-                  {state.manifestSummary.hosts.length > 0 && (
-                    <div>
-                      <strong>Allowed hosts:</strong> <code>{state.manifestSummary.hosts.join(', ')}</code>
-                    </div>
-                  )}
-                  {state.manifestSummary.secrets.length > 0 && (
-                    <div>
-                      <strong>Host-bound secrets:</strong> <code>{state.manifestSummary.secrets.join(', ')}</code>
-                    </div>
-                  )}
-                </div>
-              )}
-              <label className="check-row">
-                <input type="checkbox" checked={alwaysAllow} onChange={(e) => setAlwaysAllow(e.target.checked)} />
-                <span>
-                  Always allow this exact version{state.contentHash ? ` (${state.contentHash.slice(0, 8)})` : ''} — re-prompts if edited
-                </span>
-              </label>
-            </>
-          )}
         </div>
 
         <div className="dialog-actions">
@@ -334,9 +262,7 @@ export function Dialog({ state, onClose }: { state: DialogState; onClose(): void
               ? mode === 'open'
                 ? 'Open project'
                 : 'Create project'
-              : state.kind === 'exec-approve'
-                ? 'Run command'
-                : state.submit}
+              : state.submit}
           </button>
         </div>
       </form>
