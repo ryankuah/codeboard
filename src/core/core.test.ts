@@ -1,0 +1,371 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  addCard,
+  addDrawing,
+  addThread,
+  archiveCards,
+  attachCard,
+  convertForkToDoc,
+  createCardFromChatDrop,
+  createThreadSubcard,
+  finishReply,
+  finishReplyDetailed,
+  forkThread,
+  moveCard,
+  moveDrawings,
+  promoteCard,
+  removeCard,
+  removeDrawings,
+  renameCard,
+  resizeCard,
+  restoreCard,
+  selectCardChild,
+  sendMessage,
+  settled,
+  toggleCardSidebar,
+  undoDrawing,
+  updateCardContent,
+  updateDrawing,
+} from './board.ts'
+import { browserPropsOf, browserTitleFromUrl, isLocalhostUrl, normalizeBrowserUrl, registerCardCore } from './cards.ts'
+import { elementContentHash, isExecAllowedByManifest, isUrlAllowedByHosts, parseElementManifest } from './manifest.ts'
+import type { Board } from './model.ts'
+import {
+  archivedCards,
+  cardKind,
+  cardNodeWidth,
+  cardOf,
+  childrenOf,
+  emptyBoard,
+  forksOfThread,
+  htmlCards,
+  NODE_BROWSER_MOBILE_W,
+  NODE_BROWSER_W,
+  NODE_DEVTOOLS_W,
+  NODE_FORK_W,
+  NODE_TERMINAL_W,
+  NODE_THREAD_W,
+  normalizeBoard,
+  rootCards,
+  rootOfCard,
+  terminalPropsOf,
+  threadPropsOf,
+} from './model.ts'
+import { markdownBlocks } from './html.ts'
+import { parseReply, titleFrom } from './parse.ts'
+import { formatUserTurnMessage } from './prompts.ts'
+
+function chat(b: Board, threadId: string, ask: string, reply: string): Board {
+  const r = sendMessage(b, threadId, ask)
+  return finishReply(r.board, threadId, r.replyId, reply)
+}
+
+test('thread is a card type: messages append and title comes from the first message', () => {
+  let { board: b, id } = addThread(emptyBoard('p'), { x: 10, y: 20 })
+  b = chat(b, id, 'The poop toss is hard to aim, how do I fix it?', 'Show a landing ring.')
+  b = chat(b, id, 'How big?', 'About the bowl.')
+  const c = cardOf(b, id)!
+  assert.equal(c.kind, 'thread')
+  assert.equal(c.title, 'The poop toss is hard to aim, how do I fix it?')
+  assert.deepEqual(
+    threadPropsOf(c).messages.map((m) => [m.role, m.text]),
+    [
+      ['user', 'The poop toss is hard to aim, how do I fix it?'],
+      ['agent', 'Show a landing ring.'],
+      ['user', 'How big?'],
+      ['agent', 'About the bowl.'],
+    ],
+  )
+  assert.deepEqual([c.x, c.y], [10, 20])
+  assert.equal(cardNodeWidth(c), NODE_THREAD_W)
+})
+
+test('pending replies stay running until settled', () => {
+  const { board, id } = addThread(emptyBoard('p'), { x: 0, y: 0 })
+  const r = sendMessage(board, id, 'Hi')
+  const msgs = threadPropsOf(cardOf(r.board, id)!).messages
+  assert.equal(msgs[1].status, 'running')
+  assert.equal(settled(msgs).length, 0)
+})
+
+test('forks attach as subcards of the parent thread and become normal standalone cards when dragged out', () => {
+  let { board: b, id } = addThread(emptyBoard('p'), { x: 0, y: 0 })
+  b = chat(b, id, 'Q1', 'A1 with a landing ring')
+  b = chat(b, id, 'Q2', 'A2')
+  const a1 = threadPropsOf(cardOf(b, id)!).messages[1].id
+  const f = forkThread(b, id, a1, 'a landing ring')
+  b = f.board
+  const parent = cardOf(b, id)!
+  const fork = cardOf(b, f.id!)!
+  assert.equal(fork.parentId, id)
+  assert.equal(parent.sidebarOpen, true, 'creating a fork opens the parent overlay')
+  assert.equal(parent.activeChildId, f.id)
+  assert.equal(threadPropsOf(fork).forkOf!.quote, 'a landing ring')
+  assert.match(threadPropsOf(fork).context!, /User: Q1\n\nAssistant: A1 with a landing ring/)
+  assert.doesNotMatch(threadPropsOf(fork).context!, /Q2/)
+  assert.equal(rootCards(b).length, 1)
+  assert.deepEqual(childrenOf(b, id).map((c) => c.id), [f.id])
+  assert.deepEqual(forksOfThread(b, id).map((c) => c.id), [f.id])
+
+  // Promoting the fork moves it onto the board as a top-level card.
+  b = promoteCard(b, f.id!, { x: 420, y: 180 })
+  const promoted = cardOf(b, f.id!)!
+  assert.equal(promoted.parentId, undefined)
+  assert.deepEqual([promoted.x, promoted.y], [420, 180])
+  assert.equal(promoted.cardW, NODE_FORK_W)
+  assert.equal(rootCards(b).length, 2)
+  assert.equal(cardOf(b, id)!.activeChildId, undefined)
+})
+
+test('dragging a reply block out of chat creates a standalone doc or html/chart card, not a fork', () => {
+  let { board: b } = addThread(emptyBoard('p'), { x: 0, y: 0 })
+  const textDrop = createCardFromChatDrop(b, '## Option A\n\nUse a **ring**.', { x: 920, y: 240 })
+  b = textDrop.board
+  const docCard = cardOf(b, textDrop.id)!
+  assert.equal(docCard.kind, 'doc')
+  assert.equal(docCard.parentId, undefined)
+  assert.deepEqual([docCard.x, docCard.y], [920, 240])
+
+  const htmlDrop = createCardFromChatDrop(b, '```html\n<div id="chart">Chart</div>\n```', { x: 1200, y: 240 })
+  const htmlCard = cardOf(htmlDrop.board, htmlDrop.id)!
+  assert.equal(htmlCard.kind, 'html')
+  assert.match(htmlCard.body, /id="chart"/)
+})
+
+test('agent-created elements become attached subcards of the calling thread and can be promoted out', () => {
+  let { board: b, id } = addThread(emptyBoard('p'), { x: 100, y: 50 })
+  b = chat(b, id, 'Write a plan', 'Here it is.\n\n<<<ARTIFACT: Poop plan>>>\n# Poop plan\n\n## Goals\n\nAim better.\n<<<END_ARTIFACT>>>')
+  const doc = b.cards.find((c) => c.kind === 'doc')!
+  assert.equal(doc.title, 'Poop plan')
+  assert.equal(doc.format, 'html')
+  assert.equal(doc.body, '<h2>Goals</h2>\n<p>Aim better.</p>')
+  assert.equal(doc.parentId, id)
+
+  const t = cardOf(b, id)!
+  assert.equal(t.activeChildId, doc.id)
+  assert.equal(threadPropsOf(t).messages[1].wroteArtifact, true)
+
+  // Updating in place via MCP helper or reply updates the subcard without creating duplicates.
+  b = updateCardContent(b, doc.id, { content: '# Poop plan\n\n## Sound\n\nPlop.' }).board
+  assert.equal(b.cards.filter((c) => c.kind === 'doc').length, 1)
+  assert.match(cardOf(b, doc.id)!.body, /<h2>Sound<\/h2>/)
+
+  // MCP createThreadSubcard also attaches cleanly to the calling thread.
+  const sub = createThreadSubcard(b, id, { kind: 'html', title: 'Mini Dashboard', content: '<div>ok</div>' })
+  assert.equal(cardOf(sub.board, sub.id)!.parentId, id)
+  assert.equal(cardOf(sub.board, sub.id)!.kind, 'html')
+})
+
+test('any card can host subcards and lockedToParent cards (DevTools) cannot be promoted and delete with parent', () => {
+  let b = emptyBoard('p')
+  const br = addCard(b, { kind: 'browser', title: 'App', props: { url: 'localhost:5173' }, x: 100, y: 100 })
+  b = br.board
+  const dt = addCard(b, { kind: 'devtools', title: 'DevTools', parentId: br.id, lockedToParent: true, x: 0, y: 0 })
+  b = dt.board
+  const term = addCard(b, { kind: 'terminal', title: 'Dev server', parentId: br.id, props: { cwd: '/repo', command: 'npm run dev' }, x: 0, y: 0 })
+  b = term.board
+
+  assert.equal(cardNodeWidth(cardOf(b, dt.id)!), NODE_DEVTOOLS_W)
+  assert.equal(cardOf(b, br.id)!.sidebarOpen, true)
+  assert.equal(cardOf(b, br.id)!.activeChildId, term.id)
+  assert.deepEqual(childrenOf(b, br.id).map((c) => c.id), [dt.id, term.id])
+  assert.equal(rootOfCard(b, cardOf(b, term.id)!).id, br.id)
+
+  // Locked DevTools cannot be promoted out of its Browser parent.
+  const beforePromote = b
+  b = promoteCard(b, dt.id, { x: 600, y: 100 })
+  assert.equal(b, beforePromote)
+  assert.equal(cardOf(b, dt.id)!.parentId, br.id)
+
+  // Explicit sidebar toggle persists open/closed state.
+  b = toggleCardSidebar(b, br.id, false)
+  assert.equal(cardOf(b, br.id)!.sidebarOpen, false)
+  b = toggleCardSidebar(b, br.id)
+  assert.equal(cardOf(b, br.id)!.sidebarOpen, true)
+
+  // Switching/clearing active child pane keeps state clean.
+  b = selectCardChild(b, br.id, undefined)
+  assert.equal(cardOf(b, br.id)!.activeChildId, undefined)
+  b = selectCardChild(b, br.id, term.id)
+  assert.equal(cardOf(b, br.id)!.activeChildId, term.id)
+
+  // Attaching another standalone card works and guards against cycles.
+  const th = addThread(b, { x: 900, y: 100 })
+  b = attachCard(th.board, th.id, br.id)
+  assert.equal(cardOf(b, th.id)!.parentId, br.id)
+  const beforeCycle = b
+  b = attachCard(b, br.id, term.id)
+  assert.equal(b, beforeCycle)
+
+  // Deleting the parent promotes non-locked children and deletes locked DevTools.
+  b = removeCard(b, br.id)
+  assert.equal(cardOf(b, br.id), undefined)
+  assert.equal(cardOf(b, dt.id), undefined, 'locked DevTools deletes with parent')
+  assert.equal(cardOf(b, term.id)!.parentId, undefined)
+  assert.equal(cardOf(b, th.id)!.parentId, undefined)
+})
+
+test('moving and resizing cards', () => {
+  let { board: b, id } = addThread(emptyBoard('p'), { x: 0, y: 0 })
+  b = moveCard(b, id, 40.4, 60.6)
+  assert.deepEqual([cardOf(b, id)!.x, cardOf(b, id)!.y], [40, 61])
+  b = resizeCard(b, id, { x: 10, y: 20, w: 520, h: 480 })
+  assert.deepEqual([cardOf(b, id)!.x, cardOf(b, id)!.y, cardOf(b, id)!.cardW, cardOf(b, id)!.cardH], [10, 20, 520, 480])
+})
+
+test('migrating v4 boards into unified v5 cards preserves docs, HTML elements, threads, forks, and interrupted runs', () => {
+  const raw = {
+    version: 4,
+    projectId: 'p',
+    updatedAt: 1,
+    drawings: [],
+    artifacts: [
+      { id: 'a1', title: 'Plan', body: '# Plan\n\n## Goals\n\n- **Aim** better', x: 10, y: 20, createdAt: 1, updatedAt: 1 },
+      { id: 'el1', kind: 'html', title: 'Widget', body: '<div>hi</div>', x: 300, y: 20, createdAt: 2, updatedAt: 2 },
+    ],
+    threads: [
+      { id: 't1', title: 'Main', x: 0, y: 0, createdAt: 3, messages: [{ id: 'm1', role: 'agent', text: '', at: 3, status: 'running' }] },
+      { id: 't2', title: 'Fork', x: 0, y: 0, createdAt: 4, messages: [], forkOf: { threadId: 't1', messageId: 'm1', quote: 'hi' } },
+      { id: 't3', title: 'On Plan', x: 0, y: 0, createdAt: 5, messages: [], artifactId: 'a1' },
+      { id: 't4', title: 'Hidden', x: 0, y: 0, createdAt: 6, messages: [], hidden: true },
+    ],
+  }
+  const b = normalizeBoard(raw, 'p')
+  assert.equal(b.version, 5)
+  assert.equal(cardOf(b, 'a1')!.format, 'html')
+  assert.equal(cardOf(b, 'a1')!.body, '<h2>Goals</h2>\n<ul><li><p><strong>Aim</strong> better</p></li></ul>')
+  assert.equal(htmlCards(b).length, 1)
+  assert.equal(threadPropsOf(cardOf(b, 't1')!).messages[0].status, 'failed')
+  assert.equal(cardOf(b, 't2')!.parentId, 't1')
+  assert.equal(cardOf(b, 't3')!.parentId, 'a1')
+  assert.equal(cardOf(b, 't4')!.archived, true)
+  assert.equal(normalizeBoard({ version: 3 }, 'p').cards.length, 0)
+})
+
+test('archiving a card promotes non-locked children and restores cleanly', () => {
+  let { board: b, id } = addThread(emptyBoard('p'), { x: 100, y: 50 }, 1)
+  b = chat(b, id, 'Q', 'A')
+  const a1 = threadPropsOf(cardOf(b, id)!).messages[1].id
+  const f = forkThread(b, id, a1, 'A', 2)
+  b = f.board
+
+  b = archiveCards(b, [id], 3)
+  assert.equal(cardOf(b, id)!.archived, true)
+  assert.equal(archivedCards(b).length, 1)
+  assert.equal(cardOf(b, f.id!)!.parentId, undefined, 'child fork is promoted onto the board')
+
+  b = restoreCard(b, id, 4)
+  assert.equal(cardOf(b, id)!.archived, undefined)
+  assert.equal(archivedCards(b).length, 0)
+})
+
+test('convertForkToDoc turns a fork into an editable doc card with the fork thread attached', () => {
+  let { board: b, id } = addThread(emptyBoard('p'), { x: 100, y: 100 })
+  b = chat(b, id, 'Q', 'Key insight')
+  const a1 = threadPropsOf(cardOf(b, id)!).messages[1].id
+  const f = forkThread(b, id, a1, 'Key insight')
+  b = f.board
+  const res = convertForkToDoc(b, f.id!)
+  assert.ok(res.docId)
+  const doc = cardOf(res.board, res.docId!)!
+  assert.equal(doc.kind, 'doc')
+  assert.match(doc.body, /Key insight/)
+  assert.equal(cardOf(res.board, f.id!)!.parentId, doc.id)
+})
+
+test('HTML element replies create repo-backed HTML subcards and write HTML payload', () => {
+  let { board: b, id } = addThread(emptyBoard('p'), { x: 50, y: 60 })
+  const r = sendMessage(b, id, 'Build a counter')
+  const res = finishReplyDetailed(r.board, id, r.replyId, 'Built it.\n\n<<<HTML_ELEMENT: Counter>>>\n<button>0</button>\n<<<END_HTML_ELEMENT>>>')
+  assert.ok(res.writtenHtml)
+  assert.equal(res.writtenHtml!.html, '<button>0</button>')
+  const el = cardOf(res.board, res.writtenHtml!.id)!
+  assert.equal(el.kind, 'html')
+  assert.equal(el.parentId, id)
+  assert.equal(el.htmlFile, `.codeboard/elements/${el.id}/index.html`)
+})
+
+test('zero-prompt message formatting sends user text verbatim and appends lightweight MCP pointers for composer refs', () => {
+  assert.equal(formatUserTurnMessage({ message: 'Hello world' }), 'Hello world')
+  const withRef = formatUserTurnMessage({
+    message: 'Check logs',
+    refs: [{ kind: 'card', id: 'tm-1', title: 'Dev', cardKind: 'terminal' }],
+  })
+  assert.match(withRef, /^Check logs\n\n<codeboard_context version="1">/)
+  assert.match(withRef, /card_read\(\{"id":"tm-1"\}\)/)
+  assert.doesNotMatch(withRef, /<<<MESSAGE>>>/)
+})
+
+test('manifest parser, allowlists, and SHA-256 content hash', () => {
+  const html = `<script type="application/codeboard-manifest">
+  { "exec": [{ "command": "git", "argsPrefix": ["status"] }], "hosts": ["api.linear.app", "*.github.com"], "secrets": [{ "name": "LINEAR_KEY", "host": "api.linear.app" }] }
+  </script><div>panel</div>`
+  const manifest = parseElementManifest(html)
+  assert.equal(manifest.hasManifest, true)
+  assert.equal(isExecAllowedByManifest(manifest, 'git', ['status', '--short']), true)
+  assert.equal(isExecAllowedByManifest(manifest, 'rm', ['-rf', '/']), false)
+  assert.equal(isUrlAllowedByHosts(manifest.hosts, 'https://api.linear.app/graphql'), true)
+  assert.equal(isUrlAllowedByHosts(manifest.hosts, 'https://api.github.com/repos'), true)
+  assert.equal(isUrlAllowedByHosts(manifest.hosts, 'https://evil.example.com/steal'), false)
+  assert.notEqual(elementContentHash(html), elementContentHash(html + ' '))
+  assert.equal(elementContentHash(html).length, 64)
+})
+
+test('browser & terminal card specs, parseReply, drawings, and custom card registry plugin', () => {
+  assert.equal(normalizeBrowserUrl('localhost:5173'), 'http://localhost:5173')
+  assert.equal(normalizeBrowserUrl(':3000/app'), 'http://localhost:3000/app')
+  assert.equal(normalizeBrowserUrl('example.com'), 'https://example.com')
+  assert.equal(isLocalhostUrl('http://localhost:3000'), true)
+  assert.equal(isLocalhostUrl('https://example.com'), false)
+  assert.equal(browserTitleFromUrl('http://localhost:5173/dashboard'), 'localhost:5173/dashboard')
+
+  let b = emptyBoard('p')
+  const br = addCard(b, { kind: 'browser', title: 'Preview', props: { url: 'localhost:5173', viewportPreset: 'desktop' }, x: 0, y: 0 })
+  b = br.board
+  assert.equal(cardNodeWidth(cardOf(b, br.id)!), NODE_BROWSER_W)
+  assert.equal(browserPropsOf(cardOf(b, br.id)!).url, 'http://localhost:5173')
+  const mob = addCard(b, { kind: 'browser', title: 'Mobile', props: { url: 'localhost:5173', viewportPreset: 'mobile' }, x: 0, y: 0 })
+  assert.equal(cardNodeWidth(cardOf(mob.board, mob.id)!), NODE_BROWSER_MOBILE_W)
+
+  const term = addCard(b, { kind: 'terminal', title: 'Dev', props: { cwd: '/repo', command: 'npm run dev' }, x: 0, y: 0 })
+  const tc = cardOf(term.board, term.id)!
+  assert.equal(cardKind(tc), 'terminal')
+  assert.equal(cardNodeWidth(tc), NODE_TERMINAL_W)
+  assert.equal(terminalPropsOf(tc).cwd, '/repo')
+
+  assert.deepEqual(parseReply('Just text'), { text: 'Just text' })
+  const r = parseReply('Intro\n<<<ARTIFACT>>>\n```markdown\n# From heading\n\nBody\n```\n<<<END_ARTIFACT>>>\nOutro')
+  assert.equal(r.artifact!.title, 'From heading')
+  assert.equal(titleFrom('x'.repeat(80)).length, 58)
+  assert.ok(Object.keys(markdownBlocks('# H\n\nPara\n\n- A\n- B').blocks).length >= 3)
+
+  const d = addDrawing(b, { kind: 'rect', x: 10, y: 20, w: 100, h: 50, color: '#fff', strokeWidth: 4 })
+  b = moveDrawings(d.board, [d.id], 5, -5)
+  assert.deepEqual([b.drawings[0].x, b.drawings[0].y], [15, 15])
+  b = updateDrawing(b, d.id, { color: '#f00' })
+  assert.equal(b.drawings[0].color, '#f00')
+  b = undoDrawing(b)
+  assert.equal(b.drawings.length, 0)
+  b = removeDrawings(b, ['missing'])
+  assert.equal(b.drawings.length, 0)
+
+  registerCardCore({
+    kind: 'custom-note',
+    label: 'Custom Note',
+    idPrefix: 'cn',
+    defaultWidth: 420,
+    deleteLabel: 'Delete custom note…',
+    async resolveAttachedContext(_h, _p, c) {
+      return { kind: 'custom-note', title: c.title, body: c.body }
+    },
+    async resolveRefContext(_h, _p, c) {
+      return { kind: 'card', cardKind: 'custom-note', title: c.title, content: c.body }
+    },
+    formatAttachedPrompt(a) {
+      return [`Note ${a.title}: ${a.body}`]
+    },
+  })
+  const added = addCard(emptyBoard('p'), { kind: 'custom-note', title: 'Hi', body: 'World', x: 0, y: 0 })
+  assert.equal(cardNodeWidth(cardOf(added.board, added.id)!), 420)
+})

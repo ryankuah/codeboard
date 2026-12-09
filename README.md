@@ -46,7 +46,7 @@ Codeboard doesn't call a model API and has no account of its own. It runs the co
 | [Claude Code](https://docs.claude.com/en/docs/claude-code) | `npm install -g @anthropic-ai/claude-code` | Run `claude` once and sign in |
 | [Codex CLI](https://github.com/openai/codex) | `npm install -g @openai/codex` | Run `codex` once and sign in |
 
-Then choose **Add connection** at the bottom of the sidebar and pick a model. If you link a project to a code folder, the agent can read that code to ground its answers. It runs read-only, so it never changes your code.
+Then choose **Add connection** at the bottom of the sidebar and pick a model. If you link a project to a code folder, the agent works in that folder: it can read, edit and create files and run commands there. Projects without a linked folder run read-only.
 
 ## Your plan lives next to your code
 

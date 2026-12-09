@@ -7,6 +7,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { createClaudeRuntime, createCodexAppServerRuntime } = require('./runtimes.cjs')
 
 const EXTRA_PATHS = [
   path.join(os.homedir(), '.local', 'bin'),
@@ -443,11 +444,13 @@ function parseClaudeOutput(stdout) {
   return { sessionId: '', text: trimmed, error: '' }
 }
 
-function runCli({ provider, model, command, message, planDir, sessionId, children, readOnly = false, extraDirs = [] }) {
+function runCli({ provider, model, effort, command, message, planDir, sessionId, children, readOnly = false, extraDirs = [], mcpConfig = null }) {
   const workDir = planDir && fs.existsSync(planDir) ? planDir : os.tmpdir()
   if (!readOnly && (!planDir || !fs.existsSync(planDir))) return Promise.reject(new Error('Planner folder is unavailable'))
   const env = buildEnv()
+  if (mcpConfig?.token) env.CODEBOARD_MCP_TOKEN = mcpConfig.token
   const cleanModel = model && model.trim() && model.trim() !== 'default' ? model.trim() : ''
+  const cleanEffort = typeof effort === 'string' && /^(low|medium|high|xhigh|max)$/i.test(effort.trim()) ? effort.trim().toLowerCase() : ''
   const dirs = [...new Set([planDir, ...(Array.isArray(extraDirs) ? extraDirs : [])].filter((d) => typeof d === 'string' && d && fs.existsSync(d)))]
 
   return new Promise((resolve, reject) => {
@@ -462,6 +465,15 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
 
     if (provider === 'codex') {
       const sandbox = readOnly ? 'read-only' : 'workspace-write'
+      const codexEffort = cleanEffort === 'max' ? 'xhigh' : cleanEffort
+      const mcpArgs = mcpConfig?.url
+        ? [
+            '-c',
+            `mcp_servers.codeboard.url=${JSON.stringify(mcpConfig.url)}`,
+            '-c',
+            'mcp_servers.codeboard.bearer_token_env_var="CODEBOARD_MCP_TOKEN"',
+          ]
+        : []
       if (sessionId) {
         args = [
           'exec',
@@ -470,7 +482,9 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
           '--skip-git-repo-check',
           '-c',
           `sandbox_mode="${sandbox}"`,
+          ...(codexEffort ? ['-c', `model_reasoning_effort="${codexEffort}"`] : []),
           ...(!readOnly && planDir ? ['-c', `sandbox_workspace_write.writable_roots=${JSON.stringify([planDir])}`] : []),
+          ...mcpArgs,
           ...(cleanModel ? ['-m', cleanModel] : []),
           sessionId,
           '-',
@@ -482,21 +496,30 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
           '--skip-git-repo-check',
           '--sandbox',
           sandbox,
+          ...(codexEffort ? ['-c', `model_reasoning_effort="${codexEffort}"`] : []),
+          ...mcpArgs,
           ...dirs.flatMap((d) => ['--add-dir', d]),
           ...(cleanModel ? ['-m', cleanModel] : []),
           '-',
         ]
       }
     } else if (provider === 'claude') {
+      const claudeEffort = cleanEffort === 'xhigh' ? 'max' : cleanEffort
+      const mcpTools = mcpConfig ? ',mcp__codeboard__*' : ''
+      const allowed = readOnly ? `Read,Glob,Grep${mcpTools}` : `Read,Glob,Grep,Edit,Write,NotebookEdit,Bash${mcpTools}`
       args = [
         '-p',
         '--output-format',
         'json',
         '--permission-mode',
         readOnly ? 'dontAsk' : 'acceptEdits',
-        ...(readOnly ? ['--allowedTools', 'Read,Glob,Grep', '--disallowedTools', 'Edit,Write,Bash,NotebookEdit'] : []),
+        '--allowedTools',
+        allowed,
+        ...(readOnly ? ['--disallowedTools', 'Edit,Write,Bash,NotebookEdit'] : []),
+        ...(mcpConfig?.claudeMcpConfigJson ? ['--mcp-config', mcpConfig.claudeMcpConfigJson] : []),
         ...dirs.flatMap((d) => ['--add-dir', d]),
         ...(cleanModel ? ['--model', cleanModel] : []),
+        ...(claudeEffort ? ['--effort', claudeEffort] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
       ]
     } else {
@@ -554,50 +577,113 @@ function runCli({ provider, model, command, message, planDir, sessionId, childre
   })
 }
 
-function createAgentBridge() {
+function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
   const threads = new Map()
   let setup
+  const claudeRuntime = createClaudeRuntime({ resolveCommand, envForCli: buildEnv })
+  const codexRuntime = createCodexAppServerRuntime({ resolveCommand, envForCli: buildEnv })
+
+  const runtimeFor = (provider) => (provider === 'claude' ? claudeRuntime : codexRuntime)
+
+  // Finished threads are read once by the renderer; drop them after a while so the map stays small.
+  const evict = () => {
+    const cutoff = Date.now() - 20 * 60 * 1000
+    for (const [id, th] of threads) {
+      if (th.status !== 'running' && (th.finishedAt ?? 0) < cutoff) threads.delete(id)
+    }
+  }
 
   const startTurn = (th, message, connection, planDir, opts = {}) => {
     if (!PROVIDERS.some(p => p.id === connection?.provider)) throw new Error('Add an agent connection first.')
     const conn = connection
-    // Switching provider mid-planner starts a fresh CLI session on the new provider.
+    // Switching provider mid-thread starts a fresh session on the new provider.
     if (th.provider && th.provider !== conn.provider) th.sessionId = ''
     th.provider = conn.provider
     if (planDir !== undefined && planDir !== th.planDir) th.sessionId = ''
     if (planDir !== undefined) th.planDir = planDir
     if (opts.readOnly !== undefined) th.readOnly = Boolean(opts.readOnly)
-    if (opts.extraDirs !== undefined) th.extraDirs = Array.isArray(opts.extraDirs) ? opts.extraDirs : []
+    if (opts.projectId) th.projectId = opts.projectId
+    if (opts.cardThreadId) th.cardThreadId = opts.cardThreadId
 
     const ordinal = ++th.runs
     const runId = `run:thread:${th.id}:ordinal:${ordinal}`
     th.latestRunId = runId
     th.activeRunId = runId
     th.status = 'running'
+    th.cancelled = false
     th.messages.push({ role: 'user', runId, text: message })
 
-    th.children ??= new Set()
-    runCli({
-      provider: conn.provider,
-      model: conn.model || '',
-      command: conn.command || '',
-      message,
-      planDir: th.planDir,
-      sessionId: th.sessionId,
-      children: th.children,
-      readOnly: Boolean(th.readOnly),
-      extraDirs: th.extraDirs || [],
-    })
+    const abortController = new AbortController()
+    th.abortController = abortController
+    const mcpConfig = getMcpConfig?.({
+      projectId: th.projectId || '',
+      threadId: th.cardThreadId || '',
+      codebasePath: th.planDir || '',
+    }) ?? null
+
+    runtimeFor(conn.provider)
+      .runTurn({
+        message,
+        planDir: th.planDir,
+        sessionId: th.sessionId,
+        model: conn.model || '',
+        effort: conn.effort || '',
+        readOnly: Boolean(th.readOnly),
+        command: conn.command || '',
+        mcpConfig,
+        signal: abortController.signal,
+        onDelta: (delta) => {
+          if (th.activeRunId !== runId) return
+          emitAgentEvent?.({
+            type: 'delta',
+            threadId: th.id,
+            runId,
+            delta,
+          })
+        },
+        onFileChange: (file) => {
+          if (th.activeRunId !== runId) return
+          emitAgentEvent?.({
+            type: 'file_change',
+            threadId: th.id,
+            runId,
+            file,
+          })
+        },
+      })
       .then((res) => {
         if (res.sessionId) th.sessionId = res.sessionId
         th.messages.push({ role: 'assistant', runId, text: res.text })
         th.activeRunId = null
+        th.abortController = null
         th.status = 'completed'
+        th.finishedAt = Date.now()
+        emitAgentEvent?.({
+          type: 'completed',
+          threadId: th.id,
+          runId,
+          text: res.text,
+          sessionId: th.sessionId || undefined,
+          provider: conn.provider,
+          providerMessageId: res.providerMessageId,
+          providerTurnId: res.providerTurnId,
+          changedFiles: res.changedFiles || [],
+        })
       })
       .catch((err) => {
+        const cancelled = th.cancelled || err?.code === 'ABORTED'
         th.messages.push({ role: 'assistant', runId, text: err?.message || String(err) })
         th.activeRunId = null
-        th.status = 'failed'
+        th.abortController = null
+        th.status = cancelled ? 'interrupted' : 'failed'
+        th.finishedAt = Date.now()
+        emitAgentEvent?.({
+          type: cancelled ? 'cancelled' : 'failed',
+          threadId: th.id,
+          runId,
+          error: err?.message || String(err),
+          sessionId: th.sessionId || undefined,
+        })
       })
 
     return { threadId: th.id, runId }
@@ -623,23 +709,54 @@ function createAgentBridge() {
             setup = undefined
           }
         }
+        if (op === 'fork') {
+          const conn = args.connection
+          const provider = args.provider || conn?.provider
+          if (!PROVIDERS.some(p => p.id === provider)) throw new Error('Unknown provider for fork.')
+          const mcpConfig = getMcpConfig?.({
+            projectId: String(args.projectId || ''),
+            threadId: String(args.cardThreadId || ''),
+            codebasePath: String(args.planDir || ''),
+          }) ?? null
+          const res = await runtimeFor(provider).fork({
+            sessionId: String(args.sessionId || ''),
+            upToMessageId: args.upToMessageId ? String(args.upToMessageId) : undefined,
+            lastTurnId: args.lastTurnId ? String(args.lastTurnId) : undefined,
+            planDir: String(args.planDir || ''),
+            readOnly: Boolean(args.readOnly),
+            model: conn?.model || '',
+            command: conn?.command || '',
+            mcpConfig,
+          })
+          return { ok: true, value: { sessionId: res.sessionId, provider } }
+        }
         if (op === 'start') {
+          evict()
           const id = 'th-' + crypto.randomUUID().slice(0, 8)
           const th = {
             id,
             planDir: String(args.planDir || ''),
             readOnly: Boolean(args.readOnly),
-            extraDirs: Array.isArray(args.extraDirs) ? args.extraDirs : [],
-            provider: '',
-            sessionId: '',
+            projectId: String(args.projectId || ''),
+            cardThreadId: String(args.cardThreadId || ''),
+            provider: args.provider ? String(args.provider) : '',
+            sessionId: typeof args.sessionId === 'string' ? args.sessionId : '',
             runs: 0,
             messages: [],
             status: 'running',
             activeRunId: null,
             latestRunId: null,
+            abortController: null,
           }
           threads.set(id, th)
-          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, th.planDir, { readOnly: th.readOnly, extraDirs: th.extraDirs }) }
+          return {
+            ok: true,
+            value: startTurn(th, String(args.message || ''), args.connection, th.planDir, {
+              readOnly: th.readOnly,
+              projectId: th.projectId,
+              cardThreadId: th.cardThreadId,
+            }),
+          }
         }
         if (op === 'send') {
           let th = threads.get(String(args.thread))
@@ -650,21 +767,39 @@ function createAgentBridge() {
               id,
               planDir: String(args.planDir || ''),
               readOnly: Boolean(args.readOnly),
-              extraDirs: Array.isArray(args.extraDirs) ? args.extraDirs : [],
-              provider: '',
-              sessionId: '',
+              projectId: String(args.projectId || ''),
+              cardThreadId: String(args.cardThreadId || ''),
+              provider: args.provider ? String(args.provider) : '',
+              // The provider session saved with the thread, so the chat carries on after a restart.
+              sessionId: typeof args.sessionId === 'string' ? args.sessionId : '',
               runs: Number(args.runs || 0),
               messages: [],
               status: 'idle',
               activeRunId: null,
               latestRunId: null,
+              abortController: null,
             }
             threads.set(id, th)
           }
-          return { ok: true, value: startTurn(th, String(args.message || ''), args.connection, args.planDir, { readOnly: args.readOnly, extraDirs: args.extraDirs }) }
+          return {
+            ok: true,
+            value: startTurn(th, String(args.message || ''), args.connection, args.planDir, {
+              readOnly: args.readOnly,
+              projectId: args.projectId ? String(args.projectId) : th.projectId,
+              cardThreadId: args.cardThreadId ? String(args.cardThreadId) : th.cardThreadId,
+            }),
+          }
         }
         if (op === 'cancel') {
-          for (const child of threads.get(String(args.thread))?.children ?? []) child.kill('SIGTERM')
+          const th = threads.get(String(args.thread))
+          if (th) {
+            th.cancelled = true
+            try {
+              th.abortController?.abort()
+            } catch {
+              /* ignore */
+            }
+          }
           return { ok: true, value: true }
         }
         if (op === 'show') {
@@ -687,6 +822,7 @@ function createAgentBridge() {
                 latestRunId: th.latestRunId,
                 activeRunId: th.activeRunId,
                 runCount: th.runs,
+                sessionId: th.sessionId || undefined,
               },
               messages: th.messages.slice(-(args.messages || 12)),
             },
@@ -699,14 +835,16 @@ function createAgentBridge() {
     },
     close() {
       setup?.abort()
-      for (const th of threads.values()) for (const child of th.children ?? []) {
+      for (const th of threads.values()) {
         try {
-          child.kill('SIGTERM')
+          th.abortController?.abort()
         } catch {
-          /* already exited */
+          /* ignore */
         }
       }
       threads.clear()
+      claudeRuntime.close()
+      codexRuntime.close()
     },
   }
 }

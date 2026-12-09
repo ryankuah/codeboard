@@ -1,7 +1,7 @@
-// Open web links and reveal plan files in Finder.
+// Open web links and local repo file paths in the user's browser or editor.
 const { ipcMain, shell } = require('electron')
 const fs = require('node:fs')
-const { inside } = require('./plan.cjs')
+const path = require('node:path')
 
 function serveFiles() {
   ipcMain.handle('files', async (_event, op, args = {}) => {
@@ -12,11 +12,12 @@ function serveFiles() {
         if (process.env.CODEBOARD_AGENT !== 'fake') await shell.openExternal(url)
         return { ok: true }
       }
-      if (op === 'revealPlan') {
-        const target = inside(String(args.project), String(args.path || ''))
-        if (!fs.existsSync(target)) throw new Error('Not in the plan yet: ' + (args.path || '.'))
-        if (fs.statSync(target).isDirectory()) shell.openPath(target)
-        else shell.showItemInFolder(target)
+      if (op === 'openPath') {
+        const raw = String(args.filePath || '').trim()
+        if (!raw) throw new Error('Missing file path')
+        const resolved = path.resolve(raw)
+        if (!fs.existsSync(resolved)) throw new Error(`File not found: ${resolved}`)
+        if (process.env.CODEBOARD_AGENT !== 'fake') await shell.openPath(resolved)
         return { ok: true }
       }
       return { ok: false, error: 'Unknown operation ' + op }

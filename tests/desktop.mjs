@@ -1,557 +1,297 @@
+// End-to-end Electron Playwright test for the unified CardStage architecture:
+// - Zero board relationship lines/edges
+// - Thread as a first-class card type alongside Doc, HTML, Browser, Terminal, Media
+// - Standardized attached sidebar toggle on all card types (persists open on deselect)
+// - Zero unmount/remount across sidebar collapse/expand, child promotion, and viewport Pickup/Place
+// - Dragging a Doc card onto a Thread card creates a sidebar reference and snaps the Doc back
+// - Browser card with an attached Terminal child running real shell commands
+// - Persistence across app restart
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import http from 'node:http'
 import { tmpdir } from 'node:os'
-import { join, delimiter } from 'node:path'
+import { join } from 'node:path'
 import { _electron } from 'playwright-core'
 
 const data = await mkdtemp(join(tmpdir(), 'codeboard-desktop-'))
+const workspaceParent = await mkdtemp(join(tmpdir(), 'codeboard-repos-'))
+const repoPath = join(workspaceParent, 'life-repo')
 const shots = process.env.CODEBOARD_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 
-// In-memory fake agent runner stands in for codex / claude so the E2E never spawns external CLIs.
-const env = { ...process.env, CODEBOARD_DATA_DIR: data, CODEBOARD_AGENT: 'fake', CODEBOARD_AGENT_RUN_MS: '600' }
+const env = { ...process.env, CODEBOARD_DATA_DIR: data, CODEBOARD_AGENT: 'fake', CODEBOARD_AGENT_RUN_MS: '180' }
 delete env.ELECTRON_RUN_AS_NODE
+
 const errors = []
 let app
-async function launch(launchEnv = env) {
-  app = await _electron.launch({ args: ['.'], env: launchEnv })
-  const page = await app.firstWindow()
+let page
+let step = 0
+
+async function launch() {
+  app = await _electron.launch({ args: ['.'], env })
+  page = await app.firstWindow()
   page.on('pageerror', (e) => errors.push(e.message))
-  return page
+  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()))
+  await page.locator('.side').waitFor()
 }
-async function shot(page, name, settle = 0) {
+
+async function shot(name) {
+  step++
   if (!shots) return
-  if (settle) await page.waitForTimeout(settle)
-  await page.screenshot({ path: join(shots, name + '.png') })
+  await page.waitForTimeout(160)
+  await page.screenshot({ path: join(shots, `${String(step).padStart(2, '0')}-${name}.png`) })
 }
-const settle = (page) => page.waitForTimeout(450)
-const LONG = { timeout: 20_000 }
+
+const pane = () => page.locator('.react-flow__pane')
+const cardById = (id) => page.locator(`.rf-card[data-frame-id="${id}"]`)
+const idle = () => page.waitForFunction(() => !document.querySelector('.msg.running'), null, { timeout: 20_000 })
+const readBoard = async () => JSON.parse(await readFile(join(repoPath, '.codeboard', 'board.json'), 'utf8'))
+const settle = (ms = 350) => page.waitForTimeout(ms)
+
+async function boardWhere(pred, what) {
+  const until = Date.now() + 8000
+  for (;;) {
+    const b = await readBoard().catch(() => null)
+    if (b && pred(b)) return b
+    if (Date.now() > until) throw new Error(`board.json never showed: ${what}`)
+    await page.waitForTimeout(100)
+  }
+}
+
+async function send(scope, text) {
+  const box = scope.getByLabel('Message', { exact: true })
+  if (!(await box.count())) await scope.locator('.rf-card-title').first().click()
+  await box.fill(text)
+  await box.press('Enter')
+}
+
+async function rightClickNewThread(x, y, text) {
+  const before = await page.locator('.rf-thread-card').count()
+  await pane().click({ button: 'right', position: { x, y } })
+  await page.waitForFunction((n) => document.querySelectorAll('.rf-thread-card').length > n, before)
+  const card = page.locator('.rf-thread-card[data-active="true"]')
+  await card.waitFor()
+  if (text) {
+    const box = card.getByLabel('Message', { exact: true })
+    await box.fill(text)
+    await box.press('Enter')
+  }
+  return card
+}
 
 try {
-  let page = await launch()
+  await launch()
 
+  // 1. Create a repo-backed project folder.
+  await page.getByText('Open or create a project folder').waitFor()
+  await page.getByRole('button', { name: 'Add project' }).first().click()
+  await page.getByRole('tab', { name: 'Create folder' }).click()
+  await page.getByLabel('New folder name').fill('life-repo')
+  await page.getByLabel('Parent folder').fill(workspaceParent)
+  await page.getByRole('button', { name: 'Create project' }).click()
+  await page.getByText(/Right-click to start a thread/).waitFor()
+  await boardWhere((b) => b.version === 5, 'initial v5 board.json saved')
+  assert.equal(await page.locator('.react-flow__edge').count(), 0, 'no board relationship edges')
 
-  const nav = () => page.getByRole('navigation', { name: 'Projects' })
-  const button = (name) => page.getByRole('button', { name, exact: true })
-  const card = (name) => page.getByRole('article', { name, exact: true })
-  const open = (section, on) => page.getByRole('button', { name: 'Open ' + section + ' on ' + on, exact: true }).first().click()
-  const close = (section, on) => page.getByRole('button', { name: 'Close ' + section + ' on ' + on, exact: true }).first().click()
-  const select = (name) => card(name).first().getByRole('button', { name, exact: true }).click()
-  const writeNode = async (id, text) => {
-    await mkdir(join(dir, id), { recursive: true })
-    await writeFile(join(dir, id, 'README.md'), text)
-  }
-  // Right-click a card to ask about it, or the empty board to ask about everything.
-  const prompt = () => page.getByRole('dialog', { name: /^Ask about / })
-  const activity = () => page.getByRole('complementary', { name: 'Planner activity' })
-  const ask = async (on, text, { create = false } = {}) => {
-    await card(on).first().locator('.cardhead').click({ button: 'right' })
-    if (create) await prompt().getByRole('button', { name: 'New node' }).click()
-    const input = prompt().getByRole('textbox', { name: 'Message ' + on })
-    await input.fill(text)
-    await input.press('Enter')
-    await prompt().waitFor({ state: 'detached' })
-  }
-  // The canvas opens fitted to the window, where cards may show only their titles.
-  const fullSize = async () => { await page.getByRole('article').first().waitFor(); await settle(page); await button('Zoom to 100%').click() }
-  const suggestion = (name, kind = 'change') => card(name).first().getByRole('group', { name: 'Suggested ' + kind + ' on ' + name })
-  const applied = () => page.waitForFunction(() => {
-    const p = JSON.parse(localStorage.getItem('codeboard.workspace.v1')).projects.find(p => p.feed.at(-1)?.applies)
-    return p && p.feed.at(-1).text === 'Changes applied.' && p.feed.at(-1).pending === undefined
-  }, undefined, LONG)
-  async function apply() {
-    if (await button('Expand planner activity').count()) await button('Expand planner activity').click()
-    const btn = button('Accept all')
-    await btn.waitFor(LONG)
-    await btn.click()
-    await page.waitForFunction(() => {
-      const p = JSON.parse(localStorage.getItem('codeboard.workspace.v1')).projects.find(p => p.feed.at(-1)?.applies)
-      return p && p.feed.at(-1).text === 'Changes applied.' && p.feed.at(-1).pending === undefined
-    }, undefined, LONG)
-  }
-  await button('Create first node').waitFor()
-  assert.equal(await page.getByRole('article').count(), 0)
-  assert.equal(await button('Choose folder').count(), 0)
-  await nav().getByRole('button', { name: 'Project 1', exact: true }).dblclick()
-  await page.getByLabel('Project name').fill('Sample life')
-  await page.getByLabel('Project name').press('Enter')
+  // 2. Configure provider.
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('dialog', { name: 'Settings' }).waitFor()
+  await page.locator('.connform').getByRole('button', { name: 'Add connection' }).click()
+  await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'hidden' })
 
-  // Bottom-left connection & model controls, and adding a custom connection
-  const connSelect = page.getByRole('combobox', { name: 'Connection' })
-  const modelSelect = page.getByRole('combobox', { name: 'Model' })
-  const connDialog = () => page.getByRole('dialog', { name: 'Connections' })
-  assert.equal(await connSelect.count(), 0)
-  await button('Add connection').click()
-  assert.equal(await connDialog().getByRole('button', { name: 'Google Antigravity', exact: true }).count(), 0)
-  await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
-  assert.deepEqual((await page.evaluate(() => window.agent.call('detect'))).value.setups, [])
-  await connDialog().getByRole('button', { name: 'Codex', exact: true }).click()
-  await connDialog().getByRole('button', { name: 'Add connection' }).click()
-  await connSelect.waitFor()
-  await button('Manage connections').click()
-  await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
-  await connDialog().getByLabel('Model').selectOption('sonnet')
-  await connDialog().getByLabel('Model').selectOption('opus')
-  await connDialog().getByRole('button', { name: 'Add connection' }).click()
-  await connDialog().waitFor({ state: 'hidden' })
-  assert.equal(await modelSelect.inputValue(), 'opus')
-  await modelSelect.selectOption('sonnet')
-  await modelSelect.selectOption('opus')
-  await button('Manage connections').click()
-  await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
-  await connDialog().getByLabel('Label').fill('Claude Custom')
-  await connDialog().getByLabel('Model').selectOption('__custom__')
-  await connDialog().getByLabel('Model').fill('claude-opus-5')
-  await connDialog().getByRole('button', { name: 'Add connection' }).click()
-  await connDialog().waitFor({ state: 'hidden' })
-  assert.deepEqual((await page.evaluate(() => window.agent.call('detect'))).value.setups, ['codex', 'claude', 'claude'])
-  assert.equal(await modelSelect.inputValue(), 'claude-opus-5')
-  await connSelect.selectOption({ label: 'Codex' })
+  // 3. Create a thread card, send a message, and fork via right-click into its attached sidebar pane.
+  const mainThread = await rightClickNewThread(360, 220, 'How does the toss work?')
+  const mainId = await mainThread.getAttribute('data-frame-id')
+  await idle()
+  await settle()
 
-  await page.waitForFunction(() => JSON.parse(localStorage.getItem('codeboard.workspace.v1')).projects[0].live.planDir)
-  assert.equal((await page.evaluate(() => window.agent.call('detect'))).value.lastConnection, null, 'no agent runs before you say something')
-  const plansRoot = join(data, 'plans')
-  const [projDir] = await readdir(plansRoot)
-  const dir = join(plansRoot, projDir)
-  assert.deepEqual(await readdir(dir), ['.git'])
+  const replyEl = cardById(mainId).locator('.msg.agent .msg-body').first()
+  await replyEl.click({ button: 'right' })
+  const forkInput = page.getByLabel('Fork message')
+  await forkInput.waitFor()
+  await forkInput.fill('Explain the arc')
+  await forkInput.press('Enter')
+  await idle()
+  await settle()
 
-  await button('Create first node').click()
-  await page.getByLabel('Node name').fill('Story lore')
-  await button('Create node').click()
-  await card('Story lore').waitFor(LONG)
-  assert.equal(await readFile(join(dir, 'story-lore/README.md'), 'utf8'), '# Story lore\n')
-  // Scrolling pans the canvas in both directions, even when everything already fits on screen.
-  await settle(page)
-  const lone = await card('Story lore').boundingBox()
-  const scroller = await page.locator('.tree-viewport').boundingBox()
-  assert.ok(lone.x > scroller.x && lone.x + lone.width < scroller.x + scroller.width, 'the canvas opens with its card in view')
-  await page.mouse.move(scroller.x + scroller.width / 2, scroller.y + scroller.height / 2)
-  await page.mouse.wheel(250, 200)
-  await settle(page)
-  const panned = await card('Story lore').boundingBox()
-  assert.ok(lone.x - panned.x > 200 && lone.y - panned.y > 150, 'scrolling pans the canvas')
-  await page.mouse.wheel(-250, -200)
-  await ask('Story lore', 'Magic: Living things have magic.', { create: true })
-  // A suggestion is drawn where it would go, and the section it sits in opens.
-  await suggestion('Magic', 'node').waitFor(LONG)
-  assert.ok(await card('Magic').evaluate(el => el.classList.contains('suggest-add')))
-  await suggestion('Story lore').waitFor()
-  await suggestion('Magic', 'node').getByText('Goes with Story lore').waitFor()
-  await settle(page)
-  await shot(page, 'suggestions')
-  await button('Expand planner activity').click()
-  await activity().getByRole('region', { name: 'Magic: Living things have magic.' }).getByText('Ready to review').waitFor()
-  await button('Collapse planner activity').click()
-  await suggestion('Magic', 'node').waitFor()
-  assert.equal(await readFile(join(dir, 'story-lore/README.md'), 'utf8'), '# Story lore\n')
-  await suggestion('Magic', 'node').getByRole('button', { name: 'Accept the suggestion on Magic' }).click()
-  await applied()
-  await card('Magic').locator('.suggestion').waitFor({ state: 'detached', ...LONG })
-  assert.equal(await card('Story lore').locator('.suggestion').count(), 0, 'accepted together with the link to it')
-  assert.match(await readFile(join(dir, 'story-lore/README.md'), 'utf8'), /## Parts\n\n- \[\[Magic\]\]/)
-  await ask('Magic', 'Healing: Healing only works on the living.', { create: true })
-  await suggestion('Healing', 'node').getByText('Healing only works on the living.').waitFor(LONG)
-  await apply()
-  await card('Healing').locator('.suggestion').waitFor({ state: 'detached', ...LONG })
-  await close('Parts', 'Story lore')
-  assert.equal(await card('Magic').count(), 0)
-  assert.equal(await card('Healing').count(), 0)
-  await open('Parts', 'Story lore')
-  await card('Healing').waitFor()
-  await shot(page, 'lore')
+  let b = await boardWhere((x) => x.cards.some((c) => c.parentId === mainId), 'fork attached to parent sidebar')
+  const forkCardData = b.cards.find((c) => c.parentId === mainId)
+  assert.ok(forkCardData, 'fork exists as child card')
+  assert.equal(b.cards.find((c) => c.id === mainId).sidebarOpen, true, 'parent sidebar opened on fork')
+  assert.equal(await page.locator('.react-flow__edge').count(), 0, 'still zero relationship lines on the board')
 
-  // A node nothing links to starts its own tree.
-  await writeNode('quests', '# Quests\n')
-  await card('Quests').waitFor(LONG)
-  assert.equal(await page.getByRole('heading', { name: 'Sample life' }).count(), 1)
-  // Collapsed, the activity shows only the requests being worked on.
-  await button('Collapse planner activity').click()
-  await ask('Quests', 'The healer revives the dead king')
-  await activity().getByRole('status', { name: 'Working requests' }).getByText('Working…').first().waitFor()
-  await ask('Quests', 'Travel by river takes one day')
-  await activity().getByRole('status').getByText('Travel by river takes one day').waitFor()
-  await ask('Quests', 'How does healing work?')
-  await button('Expand planner activity').click()
-  const travel = activity().getByRole('region', { name: 'Travel by river takes one day' })
-  await travel.getByText('Ready to review').waitFor(LONG)
-  await suggestion('Quests').waitFor()
-  const conflict = () => page.getByRole('region', { name: 'Conflict with Healing' })
-  await conflict().getByText(/Story lore limits healing/).waitFor(LONG)
-  const healingQuestion = activity().getByRole('region', { name: 'How does healing work?' })
-  await healingQuestion.getByText('Healing can only be used on someone living.').waitFor(LONG)
-  await healingQuestion.getByText('Answered').waitFor()
-  const workers = await page.evaluate(() => JSON.parse(localStorage.getItem('codeboard.workspace.v1')).projects[0].feed
-    .filter(f => f.here === 'quests' && f.worker).map(f => f.worker))
-  assert.equal(new Set(workers).size, 3)
-  await shot(page, 'planner-panels')
-  await travel.getByRole('button', { name: 'Reject all' }).click()
-  await travel.getByText('Discarded').waitFor()
-  const ruleFile = join(dir, 'healing/README.md')
-  assert.doesNotMatch(await readFile(ruleFile, 'utf8'), /exception/i)
-  assert.ok(await button('Update proposal').isDisabled())
-  await close('Parts', 'Story lore')
-  await conflict().getByRole('button', { name: 'Healing', exact: true }).click()
-  await card('Healing').getByRole('button', { name: 'Healing' }).and(page.locator('[aria-pressed=true]')).waitFor()
-  await conflict().waitFor()
-  await page.keyboard.press('Escape')
-  assert.equal(await page.locator('article.selected').count(), 0)
-  await conflict().getByRole('button', { name: 'Make the king an exception' }).click()
-  await page.reload()
-  await fullSize()
-  assert.equal(await card('Healing').count(), 0, 'every section starts closed again')
-  assert.equal(await button('Make the king an exception').getAttribute('aria-pressed'), 'true')
-  assert.ok(await suggestion('Quests').getByRole('button', { name: 'Accept the suggestion on Quests' }).isDisabled(), 'conflicts come first')
-  await button('Update proposal').click()
-  // The answered conflicts go away while the proposal is updated.
-  await activity().getByText('Updating the proposal with your answers…').waitFor()
-  assert.equal(await conflict().count(), 0)
-  await suggestion('Healing').waitFor(LONG)
-  assert.doesNotMatch(await readFile(ruleFile, 'utf8'), /exception/i)
-  await apply()
-  await card('Quests').getByText('The healer revives the king as an exception.').waitFor(LONG)
-  await card('Healing').getByText('Exception: the healer can revive the king.').waitFor()
-  await card('Healing').getByText('Healing only works on the living.').waitFor()
-  assert.match(await readFile(ruleFile, 'utf8'), /Exception: the healer can revive the king/)
+  // Clicking empty board deselects, but the attached sidebar MUST stay open!
+  await pane().click({ position: { x: 40, y: 40 } })
+  await settle(200)
+  assert.equal(await cardById(mainId).locator('.card-sidebar-rail').isVisible(), true, 'sidebar does not auto-close on deselect')
 
-  const model = await modelSelect.inputValue()
-  await app.close()
-  page = await launch()
-  await fullSize()
-  assert.equal(await card('Magic').count(), 0)
-  await open('Parts', 'Story lore')
-  await open('Parts', 'Magic')
-  await card('Healing').getByText('Exception: the healer can revive the king.').waitFor()
-  assert.equal(await page.getByRole('combobox', { name: 'Model' }).inputValue(), model)
-  await activity().getByRole('region', { name: 'How does healing work?' }).getByText('Healing can only be used on someone living.').waitFor()
-  await activity().getByRole('region', { name: 'The healer revives the dead king' }).first().waitFor()
-  await activity().locator('summary', { hasText: 'Conflicts' }).first().click()
-  await activity().getByText('Make the king an exception', { exact: true }).first().waitFor()
+  // Stamp DOM identity on the fork card before toggling sidebar closed & back open, and before promoting.
+  await page.evaluate((fid) => {
+    const el = document.querySelector(`.rf-card[data-frame-id="${fid}"]`)
+    window.__forkDomRef = el
+  }, forkCardData.id)
 
-  // External edits to an app-owned plan reload through the normal watcher.
-  const questFile = join(dir, 'quests/README.md')
-  await writeFile(questFile, (await readFile(questFile, 'utf8')) + '- The quest ends at dawn.\n')
-  await card('Quests').getByText('The quest ends at dawn.').waitFor(LONG)
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(820, 620))
-  await settle(page)
-  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-  const paneBounds = await page.locator('.tree-viewport').boundingBox()
-  const activityBounds = await activity().boundingBox()
-  assert.ok(activityBounds.x >= paneBounds.x && activityBounds.y >= paneBounds.y && activityBounds.y + activityBounds.height <= paneBounds.y + paneBounds.height + 1, 'the activity floats inside the board')
+  // Toggle sidebar closed → child stays mounted (hidden), zero unmount!
+  const toggleBtn = cardById(mainId).getByRole('button', { name: /^Toggle sidebar for/ })
+  await toggleBtn.click()
+  await settle(150)
+  const hiddenPreserved = await page.evaluate((fid) => {
+    const el = document.querySelector(`.rf-card[data-frame-id="${fid}"]`)
+    return el === window.__forkDomRef && getComputedStyle(el).visibility === 'hidden'
+  }, forkCardData.id)
+  assert.equal(hiddenPreserved, true, 'collapsing sidebar hides child without unmounting')
 
-  // A proposal goes stale when a file it edits changes, and applies once refreshed.
-  const editorFile = join(dir, 'event-editor/README.md')
-  await writeNode('event-editor', '# Event editor\n')
-  await card('Event editor').waitFor(LONG)
-  await ask('Event editor', 'Draft: Autosaves on the local network', { create: true })
-  await suggestion('Draft', 'node').waitFor(LONG)
-  await writeFile(editorFile, (await readFile(editorFile, 'utf8')) + '\n- Preserve this concurrent edit.\n')
-  await button('Accept all').click()
-  await button('Refresh proposal').waitFor(LONG)
-  assert.equal(await card('Draft').count(), 0, 'a stale proposal leaves the board')
-  await button('Refresh proposal').click()
-  await apply()
-  assert.match(await readFile(editorFile, 'utf8'), /Preserve this concurrent edit/)
-  await card('Draft').waitFor(LONG)
-  await button('New project').click()
-  await button('Create first node').waitFor()
-  assert.equal(await page.getByRole('article').count(), 0)
-  await nav().getByRole('button', { name: 'Sample life', exact: true }).click()
-  await card('Quests').getByText('The quest ends at dawn.').waitFor()
+  // Toggle sidebar back open → exact same DOM node!
+  await toggleBtn.click()
+  await settle(150)
+  const reopenPreserved = await page.evaluate((fid) => {
+    const el = document.querySelector(`.rf-card[data-frame-id="${fid}"]`)
+    return el === window.__forkDomRef && getComputedStyle(el).visibility === 'visible'
+  }, forkCardData.id)
+  assert.equal(reopenPreserved, true, 'reopening sidebar keeps exact same DOM node')
 
-  // Relationships are categories. A category node shows every node that uses it, and a node can appear in several places.
-  for (const [id, text] of [
-    ['life', '# Life\n\nA life simulation game.\n\n## Phases of life\nDifferent phases a player goes through.\n- [[Toddler stage]]\n\n## Game systems\nDifferent game mechanics.\n- [[Board]]'],
-    ['phases-of-life', '# Phases of life\n\nThe stages of a life.'],
-    ['game-systems', '# Game systems\n\nThe mechanics of the game.'],
-    ['story-arcs', '# Story arcs\n\nStory moments in a phase of life.'],
-    ['inventory', '# Inventory\n\nItems the player has.'],
-    ['toddler-stage', '# Toddler stage\n\n## Story arcs\nWhat happens as a toddler.\n- [[Favourite colour]]'],
-    ['favourite-colour', '# Favourite colour\n\nChoose a blankie.\n\n## Inventory\n- [[Blankie]] — added to your items'],
-    ['board', '# Board\n\nWhere players choose what to do.\n\n## Inventory\nItems you own.\n- [[Blankie]]'],
-    ['blankie', '# Blankie\n\nIn your favourite colour.'],
-  ]) await writeNode(id, text)
-  await card('Life').waitFor(LONG)
-  await button('Collapse planner activity').click()
-  for (const category of ['Phases of life', 'Game systems', 'Story arcs', 'Inventory', 'Toddler stage', 'Blankie']) assert.equal(await card(category).count(), 0, category + ' is not a tree of its own')
-  await card('Life').getByText('Different phases a player goes through.').waitFor()
-  await open('Phases of life', 'Life')
-  await open('Story arcs', 'Toddler stage')
-  await open('Inventory', 'Favourite colour')
-  await card('Blankie').getByText('added to your items').waitFor()
-  await open('Game systems', 'Life')
-  await open('Inventory', 'Board')
-  assert.equal(await card('Blankie').count(), 2)
-  await select('Blankie')
-  assert.equal(await page.locator('article.selected[data-node="blankie"]').count(), 2, 'every copy of the selected node is marked')
-  await card('Board').getByRole('button', { name: 'Show the Inventory node' }).click()
-  const inventory = card('Inventory')
-  await inventory.getByText('Items the player has.').waitFor()
-  assert.deepEqual(await inventory.locator('.flipped .relation-title span').allTextContents(), ['Board', 'Favourite colour'], 'nodes using a category follow canvas order')
-  await inventory.getByText('Items you own.').waitFor()
-  await open('Favourite colour', 'Inventory')
-  assert.equal(await card('Blankie').count(), 3)
-  await shot(page, 'relationships')
-  await page.keyboard.press('Escape')
-  const beforeZoom = await card('Life').boundingBox()
-  await button('Zoom out').click()
-  assert.equal(await button('Zoom to 100%').innerText(), '80%')
-  const afterZoom = await card('Life').boundingBox()
-  assert.ok(Math.abs(afterZoom.width / beforeZoom.width - 0.8) < 0.01)
-  await button('Zoom in').click()
-  assert.equal(await button('Zoom to 100%').innerText(), '100%')
-  const pane = await page.locator('.tree-viewport').boundingBox()
-  await page.mouse.move(pane.x + pane.width / 2, pane.y + pane.height / 2)
-  await page.keyboard.down('Control')
-  await page.mouse.wheel(0, -20)
-  await page.keyboard.up('Control')
-  await button('Zoom to 100%').filter({ hasText: '122%' }).waitFor({ timeout: 5000 })
-  await button('Fit the canvas').click()
-  assert.ok(parseInt(await button('Zoom to 100%').innerText()) <= 100)
-  await shot(page, 'relationships-overview', 300)
-  await button('Zoom to 100%').click()
-  // Nodes are made and changed by hand too.
-  const editorDialog = (name) => page.getByRole('dialog', { name })
-  await button('New node').click()
-  await editorDialog('New node').getByLabel('Node').fill('Seasons')
-  await editorDialog('New node').getByLabel('Description').fill('Weather through the year.')
-  await editorDialog('New node').getByRole('button', { name: 'Create node' }).click()
-  await card('Seasons').getByText('Weather through the year.').waitFor(LONG)
-  assert.equal(await readFile(join(dir, 'seasons/README.md'), 'utf8'), '# Seasons\n\nWeather through the year.\n')
-  await button('Add a relationship to Seasons').click()
-  const relation = editorDialog('New relationship on Seasons')
-  await relation.getByLabel('Relationship').fill('Times of year')
-  await relation.getByLabel('What it means here').fill('How the year is split.')
-  await relation.getByLabel('First node').fill('Winter')
-  await relation.getByLabel('Link note').fill('cold')
-  await relation.getByRole('button', { name: 'Add node' }).click()
-  await card('Winter').getByText('cold').waitFor(LONG)
-  assert.match(await readFile(join(dir, 'seasons/README.md'), 'utf8'), /## Times of year\nHow the year is split\.\n- \[\[Winter\]\] — cold\n/)
-  assert.equal(await readFile(join(dir, 'times-of-year/README.md'), 'utf8'), '# Times of year\n', 'a new relationship gets its category node')
-  await card('Seasons').getByRole('button', { name: 'Add to Times of year on Seasons' }).click()
-  await editorDialog('Add to Times of year on Seasons').getByLabel('Node').fill('blankie')
-  await editorDialog('Add to Times of year on Seasons').getByText('Links the existing node Blankie.').waitFor()
-  await editorDialog('Add to Times of year on Seasons').getByRole('button', { name: 'Link node' }).click()
-  await page.locator('[data-node="blankie"].selected').first().waitFor(LONG)
-  assert.equal(await card('Blankie').count(), 4)
-  await select('Winter')
-  await button('Edit Winter').click()
-  const text = editorDialog('Edit Winter').getByRole('textbox', { name: 'Node file' })
-  await text.and(page.locator(':enabled')).waitFor()
-  assert.equal(await text.inputValue(), '# Winter\n')
-  await text.fill('# Midwinter\n\nThe coldest time.\n')
-  await editorDialog('Edit Winter').getByRole('button', { name: 'Save' }).click()
-  await card('Midwinter').getByText('The coldest time.').waitFor(LONG)
-  assert.match(await readFile(join(dir, 'seasons/README.md'), 'utf8'), /- \[\[Midwinter\]\] — cold/, 'a new title is carried into links')
-  await button('Edit Midwinter').click()
-  await editorDialog('Edit Midwinter').getByRole('button', { name: 'Delete node' }).click()
-  await editorDialog('Edit Midwinter').getByRole('button', { name: 'Delete Midwinter and its links' }).click()
-  await card('Midwinter').waitFor({ state: 'detached', ...LONG })
-  assert.doesNotMatch(await readFile(join(dir, 'seasons/README.md'), 'utf8'), /Midwinter/)
-  assert.deepEqual(await readdir(join(dir, 'winter')), [])
-  await shot(page, 'manual-editing')
+  // Promote fork to standalone card → exact same DOM node!
+  await cardById(forkCardData.id).getByRole('button', { name: /^Promote .* to board$/ }).click()
+  await settle(250)
+  const promotePreserved = await page.evaluate((fid) => {
+    return document.querySelector(`.rf-card[data-frame-id="${fid}"]`) === window.__forkDomRef
+  }, forkCardData.id)
+  assert.equal(promotePreserved, true, 'promoting fork onto board does not unmount/remount it')
+  await shot('promoted-fork')
 
-  await page.reload()
-  await fullSize()
-  assert.equal(await card('Blankie').count(), 0, 'opened sections are not kept between visits')
+  // 4. A fresh thread writes a Doc card → Doc spawns standalone and is referenced in the thread sidebar.
+  await page.getByRole('button', { name: 'Add thread card' }).click()
+  await settle(200)
+  const docThread = page.locator('.rf-thread-card[data-active="true"]')
+  await send(docThread, 'Write a plan document for the toss')
+  await idle()
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'doc'), 'doc created from thread')
+  const docData = b.cards.find((c) => c.kind === 'doc')
+  assert.ok(docData, 'doc card created')
+  assert.equal(docData.parentId, undefined, 'doc is standalone on board')
 
-  // Two proposals from the same snapshot both apply when they touch different nodes.
-  await open('Parts', 'Story lore')
-  await open('Parts', 'Magic')
-  await ask('Healing', 'Potion: Heals slowly', { create: true })
-  await suggestion('Potion', 'node').waitFor(LONG)
-  await close('Parts', 'Story lore')
-  assert.equal(await card('Story lore').locator('.suggest-dot').count(), 1, 'a closed section holding a suggestion is marked')
-  await open('Parts', 'Story lore')
-  await suggestion('Potion', 'node').waitFor()
-  await ask('Quests', 'Cat: Sleeps all day', { create: true })
-  await suggestion('Cat', 'node').waitFor(LONG)
-  await button('Expand planner activity').click()
-  const potionRequest = activity().getByRole('region', { name: /^Potion:/ })
-  await potionRequest.getByRole('button', { name: 'Accept all' }).click()
-  await potionRequest.getByText('Applied', { exact: true }).waitFor(LONG)
-  await card('Potion').locator('.suggestion').waitFor({ state: 'detached', ...LONG })
-  // Rejecting a suggestion drops it, and the link that went with it.
-  await suggestion('Cat', 'node').getByRole('button', { name: 'Reject the suggestion on Cat' }).click()
-  await card('Cat').waitFor({ state: 'detached' })
-  assert.equal(await card('Quests').locator('.suggestion').count(), 0)
-  await activity().getByRole('region', { name: /^Cat:/ }).getByText('Discarded').waitFor()
-  assert.doesNotMatch(await readFile(join(dir, 'quests/README.md'), 'utf8'), /Cat/)
-  // Selecting a request marks everything it changed on the board, opening the way to it.
-  await close('Parts', 'Story lore')
-  const potion = activity().getByRole('region', { name: /^Potion:/ })
-  await potion.getByRole('button', { name: /^Highlight Potion:/ }).click()
-  await page.locator('[data-node="potion"].highlighted').first().waitFor()
-  await page.locator('[data-node="healing"].highlighted').first().waitFor()
-  assert.equal(await page.locator('[data-node="quests"].highlighted').count(), 0)
-  await shot(page, 'highlight')
-  await page.keyboard.press('Escape')
-  assert.equal(await page.locator('.treecard.highlighted').count(), 0)
-  // A node link in a request opens the way to it.
-  await close('Parts', 'Story lore')
-  await potion.locator('summary', { hasText: 'Changes' }).click()
-  await potion.getByRole('button', { name: 'Accepted Potion' }).click()
-  await card('Potion').waitFor()
-  await page.locator('[data-node="potion"].selected').waitFor()
+  // 5. Pickup the main thread to the viewport (zero unmount), focus the Doc card on the board,
+  //    drag the Doc onto the picked-up thread to reference it in its sidebar (Doc snaps back), then Place the thread!
+  // Focus main thread from project sidebar so it's cleanly in view before picking it up.
+  await page.locator('.side-items').getByRole('button', { name: 'How does the toss work?', exact: true }).click()
+  await settle(300)
+  await page.evaluate((id) => {
+    window.__mainDomRef = document.querySelector(`.rf-card[data-frame-id="${id}"]`)
+  }, mainId)
+  await cardById(mainId).getByRole('button', { name: /^Pick up / }).click()
+  await settle(200)
+  const pickedSameDom = await page.evaluate((id) => {
+    const el = document.querySelector(`.rf-card[data-frame-id="${id}"]`)
+    return el === window.__mainDomRef && el?.getAttribute('data-picked-up') === 'true'
+  }, mainId)
+  assert.equal(pickedSameDom, true, 'picking up a card does not unmount/remount its DOM node')
+  await shot('picked-up')
 
-  // Images and visuals.
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1500, 950))
-  await settle(page)
-  const gallery = join(dir, 'gallery')
-  await mkdir(gallery, { recursive: true })
-  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
-  await writeFile(join(gallery, 'dot.png'), png)
-  await writeFile(join(gallery, 'chart.html'), `<div style="height:333px"><button onclick="this.textContent='Clicked'">Press</button><p id="out">-</p></div><script>
-    const out = {}
-    const note = (k, v) => { out[k] = v; document.getElementById('out').textContent = JSON.stringify(out) }
-    note('app', typeof window.plan + typeof window.agent + typeof window.files)
-    try { parent.document.title; note('parent', 'open') } catch { note('parent', 'closed') }
-    try { localStorage.x = 1; note('storage', 'open') } catch { note('storage', 'closed') }
-    fetch('https://example.com').then(() => note('fetch', 'open'), () => note('fetch', 'closed'))
-  </script>`)
-  await writeFile(join(gallery, 'README.md'), '# Gallery\n\nPictures.\n\n![Dot](dot.png)\n\n![Chart](chart.html)\n\n![Gone](gone.png)\n\n![Web](https://example.com/a.png)\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n<script>window.pwned = 1</script>\n')
-  await card('Gallery').waitFor(LONG)
-  await select('Gallery')
-  await button('Fit the canvas').click()
-  await button('Zoom to 100%').click()
-  await card('Gallery').getByRole('img', { name: 'Dot' }).waitFor(LONG)
-  await page.waitForFunction(() => document.querySelector('.image img')?.naturalWidth === 1)
-  const chartFrame = card('Gallery').locator('iframe')
-  const chartView = card('Gallery').frameLocator('iframe')
-  await chartView.locator('#out').filter({ hasText: 'fetch' }).waitFor(LONG)
-  assert.deepEqual(JSON.parse(await chartView.locator('#out').innerText()), { app: 'undefinedundefinedundefined', parent: 'closed', storage: 'closed', fetch: 'closed' })
-  await page.waitForFunction(() => document.querySelector('.visual iframe')?.style.height === '349px', undefined, LONG).catch(async () => assert.fail('frame height ' + await chartFrame.evaluate(e => e.style.height)))
-  await card('Gallery').getByText('Not in the plan: Gone').waitFor()
-  await card('Gallery').getByText('Web images are not loaded: Web').waitFor()
-  assert.equal(await card('Gallery').getByRole('table').count(), 1)
-  assert.equal(await page.evaluate(() => window.pwned), undefined)
-  const pointer = () => chartFrame.evaluate(e => getComputedStyle(e).pointerEvents)
-  await page.keyboard.press('Escape')
-  assert.equal(await pointer(), 'none')
-  await select('Gallery')
-  assert.equal(await pointer(), 'auto')
-  await chartView.getByRole('button', { name: 'Press' }).click()
-  await chartView.getByRole('button', { name: 'Clicked' }).waitFor()
-  await settle(page)
-  await shot(page, 'embeds')
-  const box = await chartFrame.boundingBox()
-  await page.mouse.move(box.x + 60, box.y + 60)
-  await page.keyboard.down('Control')
-  await page.mouse.wheel(0, -20)
-  await page.keyboard.up('Control')
-  await button('Zoom to 100%').filter({ hasText: '122%' }).waitFor({ timeout: 5000 })
-  await button('Zoom to 100%').click()
-  // Navigating a visual away from the plan is refused.
-  await chartView.locator('body').evaluate(() => { location.href = 'https://example.com/' }).catch(() => {})
-  await settle(page)
-  assert.ok(!page.frames().some(f => f.url().includes('example.com')))
-  await card('Gallery').getByRole('button', { name: 'Enlarge Chart' }).click()
-  const large = page.getByRole('dialog', { name: 'Chart' })
-  await large.frameLocator('iframe').getByRole('button', { name: 'Press' }).click()
-  await settle(page)
-  await shot(page, 'embed-large')
-  await page.keyboard.press('Escape')
-  await large.waitFor({ state: 'hidden' })
-  // Dropping and choosing files add them under the description.
-  const editor = join(dir, 'event-editor')
-  const target = card('Event editor')
-  await target.evaluate((el, bytes) => {
-    const data = new DataTransfer()
-    data.items.add(new File([new Uint8Array(bytes)], 'My Dot.png', { type: 'image/png' }))
-    el.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: data }))
-    el.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }))
-  }, [...png])
-  await target.getByRole('img', { name: 'My Dot' }).waitFor(LONG)
-  assert.deepEqual(await readFile(join(editor, 'my-dot.png')), png)
-  await select('Event editor')
-  await page.locator('input[type=file]').setInputFiles({ name: 'my dot.png', mimeType: 'image/png', buffer: png })
-  await page.waitForFunction(() => document.querySelectorAll('[data-node="event-editor"] .image').length === 2)
-  assert.ok((await readdir(editor)).includes('my-dot-2.png'))
-  // A proposed visual can be seen before it is applied, including after a restart.
-  await ask('Event editor', 'Draw the flow')
-  await suggestion('Event editor').waitFor(LONG)
-  await page.reload()
-  await fullSize()
-  assert.equal((await readdir(editor)).includes('flow.html'), false)
-  await suggestion('Event editor').waitFor()
-  await target.frameLocator('iframe').getByText('Draft flow').waitFor(LONG)
-  await settle(page)
-  await shot(page, 'embed-preview')
-  await apply()
-  await target.frameLocator('iframe').getByText('Draft flow').waitFor(LONG)
-  assert.match(await readFile(join(editor, 'flow.html'), 'utf8'), /Draft flow/)
-  await button('Fit the canvas').click()
-  await settle(page)
-  await shot(page, 'embeds-overview')
-  // A plan linked to a project folder is saved in its .codeboard folder, and each node shows whether it was built.
-  await button('New project').click()
-  await button('Create first node').waitFor()
-  const linked = await page.evaluate(() => JSON.parse(localStorage.getItem('codeboard.workspace.v1')).active)
-  await page.waitForFunction(id => JSON.parse(localStorage.getItem('codeboard.workspace.v1')).projects.find(p => p.id === id).live.planDir, linked)
-  await app.close()
-  const repo = join(data, 'repo')
-  await mkdir(repo)
-  await writeFile(join(data, 'projects.json'), JSON.stringify({ [linked]: repo }))
-  page = await launch()
-  await button('Create first node').click()
-  await page.getByLabel('Node name').fill('Engine')
-  await button('Create node').click()
-  await card('Engine').waitFor(LONG)
-  assert.equal(await readFile(join(repo, '.codeboard/engine/README.md'), 'utf8'), '# Engine\n')
-  assert.deepEqual(await readdir(join(plansRoot, linked)), ['.git'], 'only the history stays in the app')
-  assert.equal(await page.locator('.linked-folder').innerText(), 'repo')
-  const builtState = (state) => page.waitForFunction(s => document.querySelector('[data-node="engine"]')?.classList.contains('built-' + s), state, LONG)
-  await builtState('new')
-  await select('Engine')
-  await button('Mark Engine implemented').click()
-  await builtState('implemented')
-  assert.match(await readFile(join(repo, '.codeboard/implemented.json'), 'utf8'), /"engine": "[0-9a-f]{40}"/)
-  await writeFile(join(repo, '.codeboard/engine/README.md'), '# Engine\n\nRuns the simulation.\n')
-  await card('Engine').getByText('Runs the simulation.').waitFor(LONG)
-  await builtState('changed')
-  await page.getByLabel('Implementation').getByText('1 changed').waitFor()
-  // Right-clicking the empty board asks about the whole plan.
-  const board = await page.locator('.tree-viewport').boundingBox()
-  await page.mouse.click(board.x + board.width - 40, board.y + board.height - 40, { button: 'right' })
-  await prompt().getByRole('textbox', { name: /^Message / }).waitFor()
-  assert.equal(await prompt().getByRole('button', { name: 'New node' }).count(), 0)
-  await shot(page, 'implementation')
-  await page.keyboard.press('Escape')
-  await prompt().waitFor({ state: 'detached' })
-  // "/" asks about the selected card.
-  await select('Engine')
-  await page.keyboard.press('/')
-  await prompt().getByRole('textbox', { name: 'Message Engine' }).waitFor()
-  await page.keyboard.press('Escape')
+  // Focus the Doc card from the project sidebar while the picked-up thread stays floating in the viewport.
+  await page.locator('.side-items').getByRole('button', { name: docData.title }).click()
+  await settle(350)
 
-  // Relaunch the real agent bridge against instrumented executables with a saved, unsent request.
-  await page.evaluate(() => {
-    const key = 'codeboard.workspace.v1'
-    const ws = JSON.parse(localStorage.getItem(key))
-    const project = ws.projects.find(p => p.id === ws.active)
-    project.feed.push({ id: 'waiting-on-restart', role: 'lead', text: 'Working…', message: 'Pending idea', pending: Date.now(), at: Date.now() })
-    localStorage.setItem(key, JSON.stringify(ws))
+  const docBefore = { x: docData.x, y: docData.y }
+  const docHeadBox = await cardById(docData.id).locator('.rf-card-head').boundingBox()
+  const mainThreadBox = await cardById(mainId).locator('.card-main-col').boundingBox()
+  assert.ok(docHeadBox && mainThreadBox, 'both doc card and picked-up thread are visible on screen')
+
+  await page.mouse.move(docHeadBox.x + 60, docHeadBox.y + 14)
+  await page.mouse.down()
+  await page.mouse.move(mainThreadBox.x + mainThreadBox.width / 2, mainThreadBox.y + mainThreadBox.height / 2, { steps: 12 })
+  await settle(150)
+  await page.mouse.up()
+  await settle(250)
+
+  b = await boardWhere(
+    (x) => (x.cards.find((c) => c.id === mainId)?.props?.pinnedRefs ?? []).some((r) => r.id === docData.id),
+    'doc referenced in target thread sidebar',
+  )
+  const docAfter = b.cards.find((c) => c.id === docData.id)
+  assert.deepEqual({ x: docAfter.x, y: docAfter.y }, docBefore, 'dragged doc snapped back to its board spot')
+  assert.equal(b.cards.find((c) => c.id === mainId).sidebarOpen, true, 'target thread sidebar opened to show reference')
+  await shot('drag-to-reference')
+
+  // 6. Place the picked-up thread onto the board here (still zero unmount!).
+  await cardById(mainId).getByRole('button', { name: /^Place .* here$/ }).click()
+  await settle(200)
+  const placedSameDom = await page.evaluate((id) => {
+    const el = document.querySelector(`.rf-card[data-frame-id="${id}"]`)
+    return el === window.__mainDomRef && el?.getAttribute('data-picked-up') === null
+  }, mainId)
+  assert.equal(placedSameDom, true, 'placing a picked-up card keeps exact same DOM node')
+
+  // 7. Browser card + attached Terminal child: run a real shell command & verify zero unmount on sidebar toggle!
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end('<html><head><title>Dev Preview</title></head><body><h1>Hello Localhost</h1></body></html>')
   })
-  await app.close()
-  app = undefined
-  const bin = join(data, 'provider-stubs')
-  const calls = join(data, 'provider-calls')
-  await mkdir(bin)
-  await writeFile(calls, '')
-  for (const name of ['codex', 'claude']) {
-    await writeFile(join(bin, name), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(calls)}, '${name}\\n')\n`, { mode: 0o755 })
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+  const port = srv.address().port
+
+  try {
+    await page.getByRole('button', { name: 'Add browser card' }).click()
+    const urlField = page.getByLabel('URL (localhost or any website)')
+    await urlField.fill(`http://127.0.0.1:${port}`)
+    await page.getByRole('button', { name: 'Open', exact: true }).click()
+    b = await boardWhere((x) => x.cards.some((c) => c.kind === 'browser'), 'browser card created')
+    const brData = b.cards.find((c) => c.kind === 'browser')
+    await settle(400)
+
+    // Toggle browser sidebar open and attach a Terminal child!
+    await cardById(brData.id).getByRole('button', { name: /^Toggle sidebar for/ }).click()
+    await settle(150)
+    await cardById(brData.id).getByRole('button', { name: /^Attach terminal to/ }).click()
+    b = await boardWhere((x) => x.cards.some((c) => c.kind === 'terminal' && c.parentId === brData.id), 'terminal attached to browser')
+    const termData = b.cards.find((c) => c.kind === 'terminal')
+    await settle(250)
+
+    // Stamp DOM identity on both Browser <webview> and Terminal card.
+    await page.evaluate(
+      ({ bid, tid }) => {
+        window.__wvRef = document.querySelector(`.rf-card[data-frame-id="${bid}"] webview`)
+        window.__termRef = document.querySelector(`.rf-card[data-frame-id="${tid}"]`)
+      },
+      { bid: brData.id, tid: termData.id },
+    )
+
+    // Run a real command inside the attached terminal!
+    const termInput = cardById(termData.id).getByLabel('Terminal command')
+    await termInput.click()
+    await termInput.fill('echo browser-child-terminal-works')
+    await termInput.press('Enter')
+    await cardById(termData.id).getByText('browser-child-terminal-works').waitFor({ timeout: 5000 })
+    await shot('browser-with-terminal')
+
+    // Toggle browser sidebar closed & open again: verify webview AND terminal never unmounted!
+    const brToggle = cardById(brData.id).getByRole('button', { name: /^Toggle sidebar for/ })
+    await brToggle.click()
+    await settle(150)
+    await brToggle.click()
+    await settle(150)
+    const zeroReload = await page.evaluate(
+      ({ bid, tid }) => {
+        const wv = document.querySelector(`.rf-card[data-frame-id="${bid}"] webview`)
+        const term = document.querySelector(`.rf-card[data-frame-id="${tid}"]`)
+        return wv === window.__wvRef && term === window.__termRef
+      },
+      { bid: brData.id, tid: termData.id },
+    )
+    assert.equal(zeroReload, true, 'neither browser webview nor attached terminal unmounted')
+    assert.equal(await cardById(termData.id).getByText('browser-child-terminal-works').isVisible(), true)
+  } finally {
+    srv.close()
   }
-  page = await launch({ ...env, CODEBOARD_AGENT: 'live', PATH: bin + delimiter + env.PATH })
-  await button('Resume planning').waitFor()
-  await button('Manage connections').click()
-  await connDialog().getByRole('button', { name: 'Claude Code', exact: true }).click()
-  await page.waitForTimeout(2200) // Include two planner scheduler ticks.
-  assert.equal(await readFile(calls, 'utf8'), '', 'startup and opening Connections must never launch a provider')
-  assert.deepEqual(errors, [])
-  console.log('Passed Electron node and relationship flow, right-click requests, activity and highlights, conflict and exception, linked folders and build states, provider controls, folder watch and restart persistence.')
-} catch (e) {
-  if (shots && app) await (await app.firstWindow()).screenshot({ path: join(shots, 'zz-failure.png') }).catch(() => {})
-  throw e
+
+  // 8. Restart Electron and verify board persistence.
+  await app.close()
+  await launch()
+  await cardById(mainId).waitFor({ timeout: 10_000 })
+  assert.equal(await page.locator('.react-flow__edge').count(), 0, 'zero edges after restart')
+  assert.deepEqual(errors, [], `unexpected console/page errors: ${errors.join('; ')}`)
+  console.log('ALL DESKTOP CHECKS PASSED')
 } finally {
-  if (app) await app.close()
-  await rm(data, { recursive: true, force: true })
+  if (app) await app.close().catch(() => {})
+  await rm(data, { recursive: true, force: true }).catch(() => {})
+  await rm(workspaceParent, { recursive: true, force: true }).catch(() => {})
 }

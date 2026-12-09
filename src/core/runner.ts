@@ -1,0 +1,483 @@
+// Runs replies through native agent runtimes (Claude Agent SDK & Codex app-server).
+// Each thread card is one agent session. Event-driven streaming with one-active-writer-per-project serialization.
+import {
+  appendReplyDelta,
+  cancelReply,
+  failReply,
+  finishReplyDetailed,
+  patchThreadProps,
+  recordReplyFileChange,
+  retryReply,
+  sendMessage,
+  settled,
+} from './board.ts'
+import type { BrowserContextSnapshot, TerminalContextSnapshot } from './cards.ts'
+import type { Connection, ProviderKind, Show, Started } from './connections.ts'
+import type { Board, MessageRef } from './model.ts'
+import { cardOf, isThreadCard, refCardKind, threadPropsOf } from './model.ts'
+import { formatUserTurnMessage, transcript } from './prompts.ts'
+
+export type AgentEvent =
+  | { type: 'delta'; threadId: string; runId?: string; delta: string }
+  | { type: 'file_change'; threadId: string; runId?: string; file: string }
+  | {
+      type: 'completed'
+      threadId: string
+      runId?: string
+      text: string
+      sessionId?: string
+      provider?: ProviderKind
+      providerMessageId?: string
+      providerTurnId?: string
+      changedFiles?: string[]
+    }
+  | { type: 'failed'; threadId: string; runId?: string; error: string; sessionId?: string }
+  | { type: 'cancelled'; threadId: string; runId?: string }
+
+export type AgentApi = {
+  start(a: {
+    requestId: string
+    planDir: string
+    readOnly: boolean
+    title: string
+    message: string
+    connection: Connection
+    projectId?: string
+    cardThreadId?: string
+    sessionId?: string
+    provider?: ProviderKind
+  }): Promise<Started>
+  send(a: {
+    thread: string
+    sessionId?: string
+    planDir: string
+    readOnly: boolean
+    message: string
+    connection: Connection
+    projectId?: string
+    cardThreadId?: string
+    provider?: ProviderKind
+  }): Promise<Started>
+  fork?(a: {
+    provider: ProviderKind
+    sessionId: string
+    upToMessageId?: string
+    lastTurnId?: string
+    planDir: string
+    readOnly: boolean
+    connection: Connection
+    projectId?: string
+    cardThreadId?: string
+  }): Promise<{ sessionId: string; threadId?: string }>
+  show(a: { thread: string; messages?: number }): Promise<Show>
+  cancel(thread: string): Promise<unknown>
+  onEvent?(cb: (event: AgentEvent) => void): () => void
+}
+
+export type RunnerHost = {
+  agent(): AgentApi | undefined
+  connection(): Connection | undefined
+  board(projectId: string): Board | undefined
+  codebasePath(projectId: string): string | undefined
+  /** Replace a board in memory (synchronously) and schedule a save. */
+  commit(projectId: string, fn: (b: Board) => Board): void
+  /** Optional host hooks for repo-backed element files, assets, live browser cards & terminals. */
+  readElementContext?(projectId: string, elementId: string): Promise<{ html?: string; state?: unknown; absPath?: string }>
+  assetAbsPath?(projectId: string, name: string): Promise<string | undefined>
+  writeElementHtml?(projectId: string, elementId: string, html: string): Promise<void>
+  captureBrowserContext?(projectId: string, cardId: string): Promise<BrowserContextSnapshot | undefined>
+  readTerminalContext?(cardId: string): Promise<TerminalContextSnapshot | undefined>
+}
+
+const POLL_MS = 400
+const WATCHDOG_MS = 5000
+const TIMEOUT_MS = 10 * 60 * 1000
+
+type Active = {
+  projectId: string
+  threadId: string
+  replyId: string
+  agentThread: string
+  runId?: string
+  provider: ProviderKind
+  isWriter: boolean
+  startedAt: number
+  changedFiles: Set<string>
+}
+
+type PendingWriter = {
+  replyId: string
+  run: () => void
+}
+
+export class Runner {
+  private active = new Map<string, Active>()
+  private activeWriters = new Map<string, string>()
+  private writeQueue = new Map<string, PendingWriter[]>()
+  private timer?: ReturnType<typeof setInterval>
+  private polling = false
+  private unsubEvents?: () => void
+  private subscribedAgent?: AgentApi
+  private host: RunnerHost
+
+  constructor(host: RunnerHost) {
+    this.host = host
+  }
+
+  dispose(): void {
+    if (this.timer) {
+      clearInterval(this.timer)
+      this.timer = undefined
+    }
+    this.unsubEvents?.()
+    this.unsubEvents = undefined
+    this.subscribedAgent = undefined
+  }
+
+  send(projectId: string, threadId: string, text: string, quote?: string, refs?: MessageRef[]): void {
+    if (!text.trim()) return
+    let replyId = ''
+    this.host.commit(projectId, (b) => {
+      const r = sendMessage(b, threadId, text, quote, refs)
+      replyId = r.replyId
+      return r.board
+    })
+    if (replyId) void this.enqueueStart(projectId, threadId, replyId)
+  }
+
+  retry(projectId: string, threadId: string, replyId: string): void {
+    this.host.commit(projectId, (b) => retryReply(b, threadId, replyId))
+    void this.enqueueStart(projectId, threadId, replyId)
+  }
+
+  cancel(projectId: string, threadId: string, replyId: string): void {
+    // Remove from write queue if waiting for a sibling writer in the same project.
+    const q = this.writeQueue.get(projectId)
+    if (q) {
+      const nextQ = q.filter((w) => w.replyId !== replyId)
+      if (nextQ.length) this.writeQueue.set(projectId, nextQ)
+      else this.writeQueue.delete(projectId)
+    }
+    const a = this.active.get(replyId)
+    this.active.delete(replyId)
+    if (a?.isWriter) this.releaseWriter(a.projectId, a.replyId)
+    if (a?.agentThread) void this.host.agent()?.cancel(a.agentThread).catch(() => {})
+    this.host.commit(projectId, (b) => cancelReply(b, threadId, replyId))
+  }
+
+  private ensureEventSubscription(agent: AgentApi): boolean {
+    if (!agent.onEvent) return false
+    if (this.subscribedAgent === agent && this.unsubEvents) return true
+    this.unsubEvents?.()
+    this.subscribedAgent = agent
+    this.unsubEvents = agent.onEvent((ev) => this.handleEvent(ev))
+    return true
+  }
+
+  private handleEvent(ev: AgentEvent): void {
+    const a = [...this.active.values()].find(
+      (entry) => entry.agentThread === ev.threadId && (!ev.runId || !entry.runId || entry.runId === ev.runId),
+    )
+    if (!a) return
+    if (ev.type === 'delta') {
+      if (ev.delta) {
+        this.host.commit(a.projectId, (b) => appendReplyDelta(b, a.threadId, a.replyId, ev.delta))
+      }
+      return
+    }
+    if (ev.type === 'file_change') {
+      if (ev.file) {
+        a.changedFiles.add(ev.file)
+        this.host.commit(a.projectId, (b) => recordReplyFileChange(b, a.threadId, a.replyId, ev.file))
+      }
+      return
+    }
+    if (ev.type === 'completed') {
+      const files = [...new Set([...a.changedFiles, ...(ev.changedFiles ?? [])])]
+      this.finish(a, ev.text, undefined, ev.sessionId, ev.provider ?? a.provider, {
+        providerMessageId: ev.providerMessageId,
+        providerTurnId: ev.providerTurnId,
+        changedFiles: files,
+      })
+      return
+    }
+    if (ev.type === 'failed') {
+      this.finish(a, undefined, ev.error || 'The agent run failed.', ev.sessionId, a.provider)
+      return
+    }
+    if (ev.type === 'cancelled') {
+      this.active.delete(a.replyId)
+      if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
+      this.host.commit(a.projectId, (b) => cancelReply(b, a.threadId, a.replyId))
+    }
+  }
+
+  private releaseWriter(projectId: string, replyId: string): void {
+    if (this.activeWriters.get(projectId) !== replyId) return
+    this.activeWriters.delete(projectId)
+    const q = this.writeQueue.get(projectId)
+    const next = q?.shift()
+    if (q && !q.length) this.writeQueue.delete(projectId)
+    next?.run()
+  }
+
+  private async enqueueStart(projectId: string, threadId: string, replyId: string): Promise<void> {
+    const planDir = this.host.codebasePath(projectId) ?? ''
+    const isWriter = Boolean(planDir)
+    if (isWriter && this.activeWriters.has(projectId)) {
+      const q = this.writeQueue.get(projectId) ?? []
+      q.push({ replyId, run: () => void this.start(projectId, threadId, replyId) })
+      this.writeQueue.set(projectId, q)
+      return
+    }
+    await this.start(projectId, threadId, replyId)
+  }
+
+  private async resolveRefPaths(
+    projectId: string,
+    board: Board,
+    refs: MessageRef[] | undefined,
+  ): Promise<Array<MessageRef & { absPath?: string }> | undefined> {
+    if (!refs?.length) return undefined
+    const out: Array<MessageRef & { absPath?: string }> = []
+    for (const ref of refs) {
+      if (ref.kind === 'drawing') {
+        const absPath = ref.asset ? await this.host.assetAbsPath?.(projectId, ref.asset).catch(() => undefined) : undefined
+        out.push({ ...ref, ...(absPath ? { absPath } : {}) })
+      } else {
+        const card = cardOf(board, ref.id)
+        const ck = card ? card.kind : refCardKind(ref)
+        let absPath: string | undefined
+        if (card?.asset) {
+          absPath = await this.host.assetAbsPath?.(projectId, card.asset).catch(() => undefined)
+        } else if (card && ck === 'html') {
+          const ctx = await this.host.readElementContext?.(projectId, card.id).catch(() => undefined)
+          absPath = ctx?.absPath
+        }
+        out.push({ ...ref, ...(absPath ? { absPath } : {}) })
+      }
+    }
+    return out
+  }
+
+  private async start(projectId: string, threadId: string, replyId: string): Promise<void> {
+    const agent = this.host.agent()
+    const connection = this.host.connection()
+    const board = this.host.board(projectId)
+    const t = board && cardOf(board, threadId)
+    if (!board || !t || !isThreadCard(t)) return
+    const tp = threadPropsOf(t)
+    const idx = tp.messages.findIndex((m) => m.id === replyId)
+    const ask = tp.messages[idx - 1]
+    if (idx < 0 || !ask || ask.role !== 'user') return
+    if (!agent || !connection) {
+      this.host.commit(projectId, (b) => failReply(b, threadId, replyId, 'Add an agent connection first, then retry.'))
+      return
+    }
+
+    const planDir = this.host.codebasePath(projectId) ?? ''
+    const readOnly = !planDir
+    const isWriter = !readOnly
+    if (isWriter) this.activeWriters.set(projectId, replyId)
+
+    const hasEvents = this.ensureEventSubscription(agent)
+    const fresh = !tp.agentThread
+
+    // Attempt native provider fork on the first turn of a forked thread.
+    let forkedSessionId: string | undefined = tp.agentSession
+    let legacyForkContext: string | undefined
+    if (fresh && tp.forkOf && !forkedSessionId) {
+      const parentCard = cardOf(board, tp.forkOf.threadId)
+      const parentTp = parentCard && isThreadCard(parentCard) ? threadPropsOf(parentCard) : undefined
+      const parentSession = parentTp?.agentSession
+      const parentProvider = parentTp?.agentProvider
+      const canNativeFork =
+        Boolean(agent.fork && parentSession) && (!parentProvider || parentProvider === connection.provider)
+      if (canNativeFork && parentSession) {
+        try {
+          const res = await agent.fork!({
+            provider: connection.provider,
+            sessionId: parentSession,
+            upToMessageId: tp.forkOf.providerMessageId,
+            lastTurnId: tp.forkOf.providerTurnId,
+            planDir,
+            readOnly,
+            connection,
+            projectId,
+            cardThreadId: threadId,
+          })
+          if (res?.sessionId) {
+            forkedSessionId = res.sessionId
+            this.host.commit(projectId, (b) =>
+              patchThreadProps(b, threadId, (cur) => ({
+                ...cur,
+                agentSession: res.sessionId,
+                agentProvider: connection.provider,
+              })),
+            )
+          }
+        } catch {
+          // Fall back to legacy context snippet if native fork is unsupported or session was pruned.
+        }
+      }
+      if (!forkedSessionId) {
+        const earlier = settled(tp.messages.slice(0, idx - 1))
+        const fallback = [tp.context, earlier.length ? transcript(earlier) : ''].filter(Boolean).join('\n\n')
+        if (fallback) legacyForkContext = fallback
+      }
+    } else if (fresh && !forkedSessionId) {
+      // If a non-forked thread has pre-existing settled messages (e.g. imported), keep minimal fallback only if needed.
+      const earlier = settled(tp.messages.slice(0, idx - 1))
+      if (earlier.length) legacyForkContext = transcript(earlier)
+    }
+
+    // Explicit composer references only (subcards are never injected into the prompt).
+    const resolvedRefs = await this.resolveRefPaths(projectId, board, ask.refs)
+    const message = formatUserTurnMessage({
+      message: ask.text,
+      refs: resolvedRefs,
+      quote: ask.quote,
+      legacyForkContext,
+    })
+
+    const entry: Active = {
+      projectId,
+      threadId,
+      replyId,
+      agentThread: '',
+      provider: connection.provider,
+      isWriter,
+      startedAt: Date.now(),
+      changedFiles: new Set(),
+    }
+    this.active.set(replyId, entry)
+    try {
+      const started = tp.agentThread
+        ? await agent.send({
+            thread: tp.agentThread,
+            sessionId: forkedSessionId,
+            provider: tp.agentProvider ?? connection.provider,
+            planDir,
+            readOnly,
+            message,
+            connection,
+            projectId,
+            cardThreadId: threadId,
+          })
+        : await agent.start({
+            requestId: replyId,
+            planDir,
+            readOnly,
+            title: t.title,
+            message,
+            connection,
+            projectId,
+            cardThreadId: threadId,
+            sessionId: forkedSessionId,
+            provider: connection.provider,
+          })
+      if (!this.active.has(replyId)) {
+        void agent.cancel(started.threadId).catch(() => {})
+        if (isWriter) this.releaseWriter(projectId, replyId)
+        return
+      }
+      entry.agentThread = started.threadId
+      entry.runId = started.runId
+      if (started.threadId !== tp.agentThread || tp.agentProvider !== connection.provider) {
+        this.host.commit(projectId, (b) =>
+          patchThreadProps(b, threadId, (cur) => ({
+            ...cur,
+            agentThread: started.threadId,
+            agentProvider: connection.provider,
+          })),
+        )
+      }
+      this.ensurePolling(hasEvents ? WATCHDOG_MS : POLL_MS)
+    } catch (e) {
+      this.active.delete(replyId)
+      if (isWriter) this.releaseWriter(projectId, replyId)
+      this.host.commit(projectId, (b) => failReply(b, threadId, replyId, e instanceof Error ? e.message : String(e)))
+    }
+  }
+
+  private ensurePolling(intervalMs: number) {
+    if (this.timer) return
+    this.timer = setInterval(() => void this.poll(), intervalMs)
+  }
+
+  private async poll() {
+    if (this.polling) return
+    this.polling = true
+    try {
+      const agent = this.host.agent()
+      for (const a of [...this.active.values()]) {
+        if (!a.agentThread || !agent) continue
+        if (Date.now() - a.startedAt > TIMEOUT_MS) {
+          void agent.cancel(a.agentThread).catch(() => {})
+          this.finish(a, undefined, 'The agent took longer than 10 minutes, so it was stopped.')
+          continue
+        }
+        let show: Show
+        try {
+          show = await agent.show({ thread: a.agentThread, messages: 4 })
+        } catch {
+          continue
+        }
+        if (!this.active.has(a.replyId)) continue
+        const th = show.thread
+        const mine = a.runId ? th.latestRunId === a.runId : true
+        if ((th.status === 'completed' || th.status === 'idle') && mine) {
+          const reply = [...show.messages].reverse().find((m) => m.role === 'assistant' && (!a.runId || !m.runId || m.runId === a.runId))
+          this.finish(a, reply?.text ?? '', undefined, th.sessionId, a.provider)
+        } else if (th.status === 'failed' && mine) {
+          this.finish(a, undefined, 'The agent run failed.', th.sessionId, a.provider)
+        } else if ((th.status === 'interrupted' || th.status === 'cancelled') && mine) {
+          this.active.delete(a.replyId)
+          if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
+          this.host.commit(a.projectId, (b) => cancelReply(b, a.threadId, a.replyId))
+        }
+      }
+      if (!this.active.size && this.timer) {
+        clearInterval(this.timer)
+        this.timer = undefined
+      }
+    } finally {
+      this.polling = false
+    }
+  }
+
+  private finish(
+    a: Active,
+    raw?: string,
+    error?: string,
+    sessionId?: string,
+    provider?: ProviderKind,
+    meta?: { providerMessageId?: string; providerTurnId?: string; changedFiles?: string[] },
+  ) {
+    if (!this.active.has(a.replyId)) return
+    this.active.delete(a.replyId)
+    if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
+    let writtenHtml: { id: string; html: string } | undefined
+    this.host.commit(a.projectId, (b) => {
+      let next: Board
+      if (error) {
+        next = failReply(b, a.threadId, a.replyId, error)
+      } else {
+        const res = finishReplyDetailed(b, a.threadId, a.replyId, raw ?? '', Date.now(), meta)
+        next = res.board
+        writtenHtml = res.writtenHtml
+      }
+      if (sessionId || provider) {
+        return patchThreadProps(next, a.threadId, (cur) => ({
+          ...cur,
+          ...(sessionId ? { agentSession: sessionId } : {}),
+          ...(provider ? { agentProvider: provider } : {}),
+        }))
+      }
+      return next
+    })
+    if (writtenHtml) {
+      void this.host.writeElementHtml?.(a.projectId, writtenHtml.id, writtenHtml.html).catch(() => {})
+    }
+  }
+}

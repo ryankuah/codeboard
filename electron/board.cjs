@@ -1,17 +1,21 @@
-// Local file store for free-placement canvas boards.
-// Saves each board to <userData>/boards/<boardId>/board.json (separate from legacy Codeboard plans).
-const { app, dialog, ipcMain, shell } = require('electron')
+// Local file store. Projects are listed in <userData>/canvas-projects.json; each project's board lives
+// inside its repository folder at <codebasePath>/.codeboard/ (board.json, assets/, elements/<id>/),
+// falling back to <userData>/boards/<projectId>/ for legacy projects without a folder.
+const { app, dialog, ipcMain } = require('electron')
+const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 
 const SAFE_ID = /^[\w-]{1,80}$/
 const ASSET = /\.(png|jpe?g|gif|webp|avif|svg|html|mp4|webm|mov|m4v|ogv)$/i
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|svg)$/i
 const VIDEO_EXT = /\.(mp4|webm|mov|m4v|ogv)$/i
-const MAX_IMAGE = 10 * 1024 * 1024
-const MAX_VIDEO = 50 * 1024 * 1024
-const MAX_VISUAL = 512 * 1024
 const MAX_PROXY_BYTES = 2 * 1024 * 1024
+const MAX_FS_BYTES = 2 * 1024 * 1024
+const MAX_EXEC_BYTES = 512 * 1024
+const EXEC_TIMEOUT_MS = 60_000
 
 const boardsDir = () => path.join(app.getPath('userData'), 'boards')
 const projectsFile = () => path.join(app.getPath('userData'), 'canvas-projects.json')
@@ -19,141 +23,31 @@ const projectsFile = () => path.join(app.getPath('userData'), 'canvas-projects.j
 function readProjects() {
   try {
     const parsed = JSON.parse(fs.readFileSync(projectsFile(), 'utf8'))
-    return Array.isArray(parsed) ? parsed.filter((p) => p && typeof p === 'object' && typeof p.id === 'string') : []
+    return Array.isArray(parsed) ? parsed.filter((p) => p && typeof p === 'object' && SAFE_ID.test(String(p.id))) : []
   } catch {
     return []
   }
 }
 
-// ─── Where boards live ───────────────────────────────────────────────────────
-// A board whose project has a code folder is stored inside that folder at
-// <folder>/.codeboard/boards/<id>/, which carries its own `.gitignore` of `*` so Git never tracks it.
-// Boards of projects without a folder stay in <userData>/boards/<id>/.
+function projectById(projectId) {
+  const clean = String(projectId || '')
+  if (!SAFE_ID.test(clean)) throw new Error('Bad project id')
+  return readProjects().find((p) => p.id === clean)
+}
 
-const REPO_DIR = '.codeboard'
-const dirIndex = new Map()
-
-function isDir(p) {
-  try {
-    return fs.statSync(p).isDirectory()
-  } catch {
-    return false
+function boardDirOf(projectId, codebasePathOverride) {
+  const clean = String(projectId || '')
+  if (!SAFE_ID.test(clean)) throw new Error('Bad project id')
+  const folder = codebasePathOverride || projectById(clean)?.codebasePath
+  if (typeof folder === 'string' && folder.trim()) {
+    return path.join(path.resolve(folder.trim()), '.codeboard')
   }
-}
-
-/** `<folder>/.codeboard/boards`, or undefined when the folder is unset or missing. */
-function repoBoardsDir(codebasePath) {
-  if (typeof codebasePath !== 'string' || !codebasePath.trim()) return undefined
-  const root = path.resolve(codebasePath)
-  return isDir(root) ? path.join(root, REPO_DIR, 'boards') : undefined
-}
-
-/** Create `<folder>/.codeboard` with a self-ignoring `.gitignore`, so nothing in it is ever tracked. */
-function ensureUntracked(boardsRoot) {
-  const store = path.dirname(boardsRoot)
-  fs.mkdirSync(boardsRoot, { recursive: true })
-  const ignore = path.join(store, '.gitignore')
-  if (!fs.existsSync(ignore)) {
-    fs.writeFileSync(ignore, '# Codeboard planning boards: kept beside the code, never committed.\n*\n')
-  }
-}
-
-function projectBoardsRoot(projectId, projects = readProjects()) {
-  const proj = projects.find((p) => p.id === projectId)
-  return proj ? repoBoardsDir(proj.codebasePath) : undefined
-}
-
-/** Every folder that may hold boards: the app's own plus each project's code folder. */
-function boardRoots(projects = readProjects(), previous = []) {
-  const roots = [boardsDir()]
-  for (const p of [...projects, ...previous]) {
-    const r = repoBoardsDir(p.codebasePath)
-    if (r && !roots.includes(r)) roots.push(r)
-  }
-  return roots
-}
-
-function scanBoardDirs(projects, previous) {
-  dirIndex.clear()
-  for (const root of boardRoots(projects, previous)) {
-    if (!isDir(root)) continue
-    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name.startsWith('.') || !SAFE_ID.test(entry.name)) continue
-      if (!fs.existsSync(path.join(root, entry.name, 'board.json'))) continue
-      if (!dirIndex.has(entry.name)) dirIndex.set(entry.name, path.join(root, entry.name))
-    }
-  }
-}
-
-function boardDirOf(id) {
-  const clean = String(id || '')
-  if (!SAFE_ID.test(clean)) throw new Error('Bad board id')
-  const known = dirIndex.get(clean)
-  if (known && isDir(known)) return known
-  scanBoardDirs()
-  return dirIndex.get(clean) ?? path.join(boardsDir(), clean)
-}
-
-function moveDir(from, to) {
-  if (path.resolve(from) === path.resolve(to)) return
-  fs.mkdirSync(path.dirname(to), { recursive: true })
-  if (fs.existsSync(to)) fs.rmSync(to, { recursive: true, force: true })
-  try {
-    fs.renameSync(from, to)
-  } catch (e) {
-    if (e?.code !== 'EXDEV') throw e
-    fs.cpSync(from, to, { recursive: true })
-    fs.rmSync(from, { recursive: true, force: true })
-  }
-}
-
-/** Put a board where its project says it belongs, moving its folder (assets included) if needed. */
-function placeBoard(id, projectId, projects) {
-  const current = boardDirOf(id)
-  const repoRoot = projectBoardsRoot(projectId, projects)
-  if (repoRoot) ensureUntracked(repoRoot)
-  const target = path.join(repoRoot ?? boardsDir(), id)
-  if (fs.existsSync(current) && path.resolve(current) !== path.resolve(target)) moveDir(current, target)
-  dirIndex.set(id, target)
-  return target
-}
-
-function readBoardProjectId(dir) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8'))
-    return typeof parsed?.projectId === 'string' ? parsed.projectId : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/** Move every board to the folder its project currently points at (after a folder is set or changed). */
-function relocateBoards(projects = readProjects(), previous = []) {
-  scanBoardDirs(projects, previous)
-  for (const [id, dir] of [...dirIndex]) {
-    const projectId = readBoardProjectId(dir)
-    if (!projectId) continue
-    const repoRoot = projectBoardsRoot(projectId, projects)
-    const expected = path.join(repoRoot ?? boardsDir(), id)
-    if (path.resolve(expected) !== path.resolve(dir)) placeBoard(id, projectId, projects)
-  }
-}
-
-function boardFileOf(id) {
-  return path.join(boardDirOf(id), 'board.json')
-}
-
-function assetsDirOf(id) {
-  return path.join(boardDirOf(id), 'assets')
-}
-
-function isBoardAsset(name) {
-  return typeof name === 'string' && path.basename(name) === name && !name.startsWith('.') && ASSET.test(name) && !/[\n"]/.test(name)
+  return path.join(boardsDir(), clean)
 }
 
 function writeAtomic(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temp = path.join(path.dirname(file), '.board-' + crypto.randomUUID())
+  const temp = path.join(path.dirname(file), '.tmp-' + crypto.randomUUID())
   try {
     fs.writeFileSync(temp, data)
     fs.renameSync(temp, file)
@@ -162,144 +56,326 @@ function writeAtomic(file, data) {
   }
 }
 
-function safeSlug(raw) {
-  return String(raw || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 60) || 'asset'
+function isBoardAsset(name) {
+  return typeof name === 'string' && path.basename(name) === name && !name.startsWith('.') && ASSET.test(name) && !/[\n"]/.test(name)
 }
 
-function readBoardAsset(boardId, filename) {
+function readBoardAsset(projectId, filename) {
   if (!isBoardAsset(filename)) throw new Error('Bad asset name')
-  const full = path.join(assetsDirOf(boardId), filename)
-  const root = assetsDirOf(boardId)
+  const root = path.join(boardDirOf(projectId), 'assets')
+  const full = path.join(root, filename)
   if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) throw new Error('Asset not found')
   return fs.readFileSync(full)
 }
 
+function readBoardElementFile(projectId, elementId, filename = 'index.html') {
+  const cleanEl = String(elementId || '')
+  if (!SAFE_ID.test(cleanEl)) throw new Error('Bad element id')
+  const cleanFile = String(filename || 'index.html')
+  if (path.basename(cleanFile) !== cleanFile || cleanFile.startsWith('.') || /[\n"]/.test(cleanFile)) {
+    throw new Error('Bad element file')
+  }
+  const root = path.join(boardDirOf(projectId), 'elements', cleanEl)
+  const full = path.join(root, cleanFile)
+  if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) throw new Error('Element file not found')
+  return fs.readFileSync(full)
+}
+
+function safeResolveInside(rootDir, relPath = '.') {
+  const root = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : path.resolve(rootDir)
+  const target = path.resolve(root, String(relPath || '.'))
+  if (target !== root && !target.startsWith(root + path.sep)) {
+    throw new Error('Path escapes the project folder')
+  }
+  // Check nearest existing ancestor for symlink escape.
+  let probe = target
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe)
+    if (parent === probe) break
+    probe = parent
+  }
+  if (fs.existsSync(probe)) {
+    const real = fs.realpathSync(probe)
+    if (real !== root && !real.startsWith(root + path.sep)) {
+      throw new Error('Path escapes the project folder via symlink')
+    }
+  }
+  return { root, target }
+}
+
+function buildExecEnv() {
+  const extra = [path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin']
+  const parts = (process.env.PATH || '').split(path.delimiter).filter(Boolean)
+  for (const dir of extra) if (!parts.includes(dir)) parts.push(dir)
+  return { ...process.env, PATH: parts.join(path.delimiter) }
+}
+
+function sanitizeAssetFilename(original, fallbackExt = '.png') {
+  const ext = (path.extname(original || '').toLowerCase() || fallbackExt).replace(/[^a-z0-9.]/g, '')
+  const validExt = ASSET.test('x' + ext) ? ext : fallbackExt
+  const base = path
+    .basename(original || 'asset', path.extname(original || ''))
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40) || 'asset'
+  return `${base}-${crypto.randomUUID().slice(0, 8)}${validExt}`
+}
+
+const MIME_TO_EXT = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/avif': '.avif',
+  'image/svg+xml': '.svg',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'video/x-m4v': '.m4v',
+  'video/ogg': '.ogv',
+}
+
 const ops = {
-  info() {
-    const dir = boardsDir()
-    fs.mkdirSync(dir, { recursive: true })
-    return {
-      userData: app.getPath('userData'),
-      boardsDir: dir,
-      noSeed: process.env.CODEBOARD_NO_SEED === '1',
-    }
-  },
   list() {
-    const dir = boardsDir()
-    fs.mkdirSync(dir, { recursive: true })
-    const projects = readProjects()
-    relocateBoards(projects)
-    const items = []
-    for (const [name, boardDir] of dirIndex) {
-      const entry = { name }
-      const file = path.join(boardDir, 'board.json')
-      try {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
-        if (!parsed || typeof parsed !== 'object') continue
-        items.push({
-          id: typeof parsed.id === 'string' ? parsed.id : entry.name,
-          projectId: typeof parsed.projectId === 'string' ? parsed.projectId : undefined,
-          name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : entry.name,
-          updatedAt: Number(parsed.updatedAt) || 0,
-          elementCount: Array.isArray(parsed.elements) ? parsed.elements.filter((e) => !e?.archived).length : 0,
-          codebasePath: typeof parsed.codebasePath === 'string' ? parsed.codebasePath : undefined,
-          dir: boardDir,
-        })
-      } catch {
-        /* ignore malformed board json */
-      }
-    }
-    items.sort((a, b) => b.updatedAt - a.updatedAt || a.name.localeCompare(b.name))
-    return {
-      userData: app.getPath('userData'),
-      boardsDir: dir,
-      noSeed: process.env.CODEBOARD_NO_SEED === '1',
-      lifeCodebase: process.env.CODEBOARD_LIFE_CODEBASE || undefined,
-      projects,
-      boards: items,
-    }
+    return { projects: readProjects() }
   },
   saveProjects({ projects }) {
     if (!Array.isArray(projects)) throw new Error('Invalid projects payload')
-    const previous = readProjects()
     writeAtomic(projectsFile(), JSON.stringify(projects, null, 2) + '\n')
-    relocateBoards(projects, previous)
     return { savedAt: Date.now() }
   },
-  read({ id }) {
-    const file = boardFileOf(id)
+  defaultParentDir() {
+    const home = os.homedir()
+    const projects = path.join(home, 'Projects')
+    return fs.existsSync(projects) ? projects : home
+  },
+  createFolder({ folderPath }) {
+    const clean = String(folderPath || '').trim()
+    if (!clean) throw new Error('Folder path is required')
+    const abs = path.resolve(clean.startsWith('~') ? path.join(os.homedir(), clean.slice(1)) : clean)
+    fs.mkdirSync(abs, { recursive: true })
+    fs.mkdirSync(path.join(abs, '.codeboard'), { recursive: true })
+    return { path: abs, name: path.basename(abs) }
+  },
+  ensureProjectFolder({ folderPath }) {
+    const clean = String(folderPath || '').trim()
+    if (!clean) throw new Error('Folder path is required')
+    const abs = path.resolve(clean.startsWith('~') ? path.join(os.homedir(), clean.slice(1)) : clean)
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+      throw new Error('Folder does not exist')
+    }
+    fs.mkdirSync(path.join(abs, '.codeboard'), { recursive: true })
+    return { path: abs, name: path.basename(abs) }
+  },
+  read({ projectId, codebasePath }) {
+    const file = path.join(boardDirOf(projectId, codebasePath), 'board.json')
     if (!fs.existsSync(file)) return null
     return JSON.parse(fs.readFileSync(file, 'utf8'))
   },
-  save({ board }) {
-    if (!board || typeof board !== 'object' || !SAFE_ID.test(String(board.id || ''))) {
-      throw new Error('Invalid board payload')
-    }
-    const dir = placeBoard(board.id, typeof board.projectId === 'string' ? board.projectId : undefined)
+  save({ board, codebasePath }) {
+    if (!board || typeof board !== 'object') throw new Error('Invalid board payload')
+    const dir = boardDirOf(board.projectId, codebasePath)
     const file = path.join(dir, 'board.json')
-    fs.mkdirSync(dir, { recursive: true })
     writeAtomic(file, JSON.stringify(board, null, 2) + '\n')
-    return { dir, file, savedAt: Date.now() }
+    return { file, savedAt: Date.now() }
   },
-  delete({ id }) {
-    const dir = boardDirOf(id)
-    fs.rmSync(dir, { recursive: true, force: true })
-    return true
-  },
-  reveal({ id } = {}) {
-    const target = id && SAFE_ID.test(String(id)) && fs.existsSync(boardDirOf(id)) ? boardDirOf(id) : boardsDir()
-    fs.mkdirSync(target, { recursive: true })
-    if (process.env.CODEBOARD_AGENT !== 'fake') shell.openPath(target)
-    return { path: target }
-  },
-  async openFolder({ target } = {}) {
-    const dir = typeof target === 'string' ? path.resolve(target) : ''
-    if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error('Folder not found: ' + (target || ''))
-    if (process.env.CODEBOARD_AGENT !== 'fake') {
-      const err = await shell.openPath(dir)
-      if (err) throw new Error(err)
+  delete({ projectId }) {
+    const proj = projectById(projectId)
+    // Never delete files inside a user's repository folder; only remove legacy userData board storage.
+    if (!proj?.codebasePath) {
+      fs.rmSync(path.join(boardsDir(), String(projectId)), { recursive: true, force: true })
     }
-    return { path: dir }
+    return true
   },
   async pickCodebase() {
     const result = await dialog.showOpenDialog({
-      title: 'Choose codebase folder',
-      properties: ['openDirectory'],
+      title: 'Choose project folder',
+      properties: ['openDirectory', 'createDirectory'],
     })
     if (result.canceled || !result.filePaths.length) return null
     return result.filePaths[0]
   },
+  async pickMedia() {
+    const result = await dialog.showOpenDialog({
+      title: 'Add images or videos',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Images & Videos', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'mp4', 'webm', 'mov', 'm4v', 'ogv'] },
+      ],
+    })
+    if (result.canceled || !result.filePaths.length) return []
+    return result.filePaths
+  },
   pathExists({ target }) {
     return typeof target === 'string' && target.length > 0 && fs.existsSync(target)
   },
-  attachAsset({ boardId, name, bytes }) {
-    const rawName = String(name || '')
-    const ext = path.extname(rawName).toLowerCase()
-    const base = safeSlug(path.basename(rawName, ext))
-    if (!ASSET.test(base + ext)) throw new Error('Only images, videos, and HTML files can be attached')
-    const buf = Buffer.from(bytes)
-    const isVideo = VIDEO_EXT.test(ext)
-    const max = ext === '.html' ? MAX_VISUAL : isVideo ? MAX_VIDEO : MAX_IMAGE
-    if (buf.byteLength === 0 || buf.byteLength > max) {
-      throw new Error(
-        ext === '.html'
-          ? 'HTML files can be up to 512 KB'
-          : isVideo
-            ? 'Videos can be up to 50 MB'
-            : 'Images can be up to 10 MB',
-      )
+  importAsset({ projectId, filePath, dataUrl, filename }) {
+    const assetsDir = path.join(boardDirOf(projectId), 'assets')
+    fs.mkdirSync(assetsDir, { recursive: true })
+    let buf
+    let outName
+    if (typeof filePath === 'string' && filePath.trim()) {
+      const abs = path.resolve(filePath.trim())
+      if (!fs.existsSync(abs)) throw new Error('Source file not found')
+      buf = fs.readFileSync(abs)
+      outName = sanitizeAssetFilename(filename || path.basename(abs))
+    } else if (typeof dataUrl === 'string' && dataUrl.startsWith('data:')) {
+      const m = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/i.exec(dataUrl)
+      if (!m) throw new Error('Invalid data URL')
+      const mime = (m[1] || 'image/png').toLowerCase()
+      const ext = MIME_TO_EXT[mime] || '.png'
+      buf = m[2] ? Buffer.from(m[3], 'base64') : Buffer.from(decodeURIComponent(m[3]), 'utf8')
+      outName = sanitizeAssetFilename(filename || `media${ext}`, ext)
+    } else {
+      throw new Error('Provide filePath or dataUrl')
     }
-    const dir = assetsDirOf(boardId)
-    fs.mkdirSync(dir, { recursive: true })
-    let filename = base + ext
-    for (let n = 2; fs.existsSync(path.join(dir, filename)); n++) filename = `${base}-${n}${ext}`
-    fs.writeFileSync(path.join(dir, filename), buf, { flag: 'wx' })
-    return { filename }
+    const dest = path.join(assetsDir, outName)
+    writeAtomic(dest, buf)
+    const kind = VIDEO_EXT.test(outName) ? 'video' : IMAGE_EXT.test(outName) ? 'image' : 'image'
+    return { name: outName, absPath: dest, relPath: path.join('.codeboard', 'assets', outName), kind }
   },
+  assetAbsPath({ projectId, name }) {
+    if (!isBoardAsset(name)) throw new Error('Bad asset name')
+    return path.join(boardDirOf(projectId), 'assets', name)
+  },
+  writeElementHtml({ projectId, elementId, html }) {
+    const cleanEl = String(elementId || '')
+    if (!SAFE_ID.test(cleanEl)) throw new Error('Bad element id')
+    const dir = path.join(boardDirOf(projectId), 'elements', cleanEl)
+    const file = path.join(dir, 'index.html')
+    writeAtomic(file, String(html ?? ''))
+    return { absPath: file, relPath: path.join('.codeboard', 'elements', cleanEl, 'index.html') }
+  },
+  readElementHtml({ projectId, elementId }) {
+    const cleanEl = String(elementId || '')
+    if (!SAFE_ID.test(cleanEl)) throw new Error('Bad element id')
+    const file = path.join(boardDirOf(projectId), 'elements', cleanEl, 'index.html')
+    if (!fs.existsSync(file)) return null
+    return fs.readFileSync(file, 'utf8')
+  },
+  elementAbsPath({ projectId, elementId }) {
+    const cleanEl = String(elementId || '')
+    if (!SAFE_ID.test(cleanEl)) throw new Error('Bad element id')
+    return path.join(boardDirOf(projectId), 'elements', cleanEl, 'index.html')
+  },
+  deleteElementFiles({ projectId, elementId }) {
+    const cleanEl = String(elementId || '')
+    if (!SAFE_ID.test(cleanEl)) throw new Error('Bad element id')
+    const dir = path.join(boardDirOf(projectId), 'elements', cleanEl)
+    fs.rmSync(dir, { recursive: true, force: true })
+    return true
+  },
+  readElementState({ projectId, elementId }) {
+    const cleanEl = String(elementId || '')
+    if (!SAFE_ID.test(cleanEl)) throw new Error('Bad element id')
+    const file = path.join(boardDirOf(projectId), 'elements', cleanEl, 'state.json')
+    if (!fs.existsSync(file)) return null
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8'))
+    } catch {
+      return null
+    }
+  },
+  writeElementState({ projectId, elementId, state }) {
+    const cleanEl = String(elementId || '')
+    if (!SAFE_ID.test(cleanEl)) throw new Error('Bad element id')
+    const file = path.join(boardDirOf(projectId), 'elements', cleanEl, 'state.json')
+    writeAtomic(file, JSON.stringify(state ?? null, null, 2) + '\n')
+    return { savedAt: Date.now() }
+  },
+  elementFs({ projectId, op, relPath = '.', content }) {
+    const proj = projectById(projectId)
+    if (!proj?.codebasePath) throw new Error('Project has no linked folder')
+    const { root, target } = safeResolveInside(proj.codebasePath, relPath)
+    if (op === 'list') {
+      if (!fs.existsSync(target)) return []
+      const entries = fs.readdirSync(target, { withFileTypes: true })
+      return entries
+        .filter((e) => e.name !== '.git' && e.name !== 'node_modules')
+        .map((e) => {
+          const full = path.join(target, e.name)
+          const st = fs.statSync(full)
+          return {
+            name: e.name,
+            path: path.relative(root, full).split(path.sep).join('/'),
+            kind: e.isDirectory() ? 'dir' : 'file',
+            size: e.isDirectory() ? 0 : st.size,
+          }
+        })
+        .sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'dir' ? -1 : 1))
+    }
+    if (op === 'read') {
+      if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) throw new Error('File not found')
+      const st = fs.statSync(target)
+      if (st.size > MAX_FS_BYTES) throw new Error('File exceeds 2 MB limit')
+      return fs.readFileSync(target, 'utf8')
+    }
+    if (op === 'write') {
+      if (target === root) throw new Error('Cannot overwrite project root')
+      const rel = path.relative(root, target)
+      if (rel === '.git' || rel.startsWith('.git' + path.sep)) throw new Error('Cannot write inside .git')
+      const text = String(content ?? '')
+      if (Buffer.byteLength(text, 'utf8') > MAX_FS_BYTES) throw new Error('Content exceeds 2 MB limit')
+      writeAtomic(target, text)
+      return { path: rel.split(path.sep).join('/'), bytes: Buffer.byteLength(text, 'utf8') }
+    }
+    if (op === 'mkdir') {
+      fs.mkdirSync(target, { recursive: true })
+      return { path: path.relative(root, target).split(path.sep).join('/') }
+    }
+    if (op === 'delete') {
+      const rel = path.relative(root, target)
+      if (!rel || rel === '.git' || rel.startsWith('.git' + path.sep)) throw new Error('Refused to delete protected path')
+      fs.rmSync(target, { recursive: true, force: true })
+      return true
+    }
+    throw new Error('Unknown elementFs op: ' + op)
+  },
+  elementExec({ projectId, command, args }) {
+    const proj = projectById(projectId)
+    if (!proj?.codebasePath || !fs.existsSync(proj.codebasePath)) {
+      throw new Error('Project has no linked folder')
+    }
+    const cmd = String(command || '').trim()
+    if (!cmd) throw new Error('Command is required')
+    const useArgs = Array.isArray(args) ? args.map(String) : null
+    const started = Date.now()
+    return new Promise((resolve, reject) => {
+      const child = useArgs
+        ? spawn(cmd, useArgs, { cwd: proj.codebasePath, env: buildExecEnv(), shell: false })
+        : spawn(cmd, { cwd: proj.codebasePath, env: buildExecEnv(), shell: true })
+      let stdout = ''
+      let stderr = ''
+      let killed = false
+      const timer = setTimeout(() => {
+        killed = true
+        child.kill('SIGTERM')
+      }, EXEC_TIMEOUT_MS)
+      const append = (cur, chunk) => (cur.length >= MAX_EXEC_BYTES ? cur : (cur + chunk.toString('utf8')).slice(0, MAX_EXEC_BYTES))
+      child.stdout?.on('data', (d) => {
+        stdout = append(stdout, d)
+      })
+      child.stderr?.on('data', (d) => {
+        stderr = append(stderr, d)
+      })
+      child.on('error', (err) => {
+        clearTimeout(timer)
+        reject(err)
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        resolve({
+          code: typeof code === 'number' ? code : -1,
+          stdout,
+          stderr: killed ? (stderr ? stderr + '\n' : '') + 'Command timed out after 60s.' : stderr,
+          durationMs: Date.now() - started,
+        })
+      })
+    })
+  },
+  /** Live widgets in replies fetch through here. */
   async proxyFetch({ url, method = 'GET', headers = {}, body } = {}) {
     let parsed
     try {
@@ -307,15 +383,11 @@ const ops = {
     } catch {
       throw new Error('Invalid URL')
     }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('Live API fetch only supports http:// and https:// URLs')
-    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Only http:// and https:// URLs can be fetched')
     const cleanMethod = String(method || 'GET').toUpperCase()
     const cleanHeaders = {}
-    if (headers && typeof headers === 'object') {
-      for (const [k, v] of Object.entries(headers)) {
-        if (typeof k === 'string' && typeof v === 'string') cleanHeaders[k] = v
-      }
+    for (const [k, v] of Object.entries(headers && typeof headers === 'object' ? headers : {})) {
+      if (typeof v === 'string') cleanHeaders[k] = v
     }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 15_000)
@@ -327,20 +399,12 @@ const ops = {
         signal: controller.signal,
       })
       const buf = Buffer.from(await res.arrayBuffer())
-      if (buf.byteLength > MAX_PROXY_BYTES) {
-        throw new Error('API response exceeded 2 MB limit')
-      }
+      if (buf.byteLength > MAX_PROXY_BYTES) throw new Error('Response exceeded 2 MB')
       const outHeaders = {}
       res.headers.forEach((v, k) => {
         outHeaders[k] = v
       })
-      return {
-        ok: res.ok,
-        status: res.status,
-        statusText: res.statusText,
-        headers: outHeaders,
-        text: buf.toString('utf8'),
-      }
+      return { ok: res.ok, status: res.status, statusText: res.statusText, headers: outHeaders, text: buf.toString('utf8') }
     } finally {
       clearTimeout(timer)
     }
@@ -350,14 +414,12 @@ const ops = {
 function serveBoard() {
   ipcMain.handle('board', async (_event, op, args = {}) => {
     try {
-      const fn = ops[op]
       if (!Object.hasOwn(ops, op)) return { ok: false, error: 'Unknown board operation ' + op }
-      const value = await fn(args)
-      return { ok: true, value }
+      return { ok: true, value: await ops[op](args) }
     } catch (e) {
       return { ok: false, error: e?.message || String(e) }
     }
   })
 }
 
-module.exports = { serveBoard, boardsDir, boardDirOf, readBoardAsset, isBoardAsset, ops }
+module.exports = { serveBoard, boardsDir, boardDirOf, readBoardAsset, readBoardElementFile, isBoardAsset, ops }

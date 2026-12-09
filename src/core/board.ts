@@ -1,0 +1,690 @@
+// Pure operations on a board: unified cards (threads, docs, HTML elements, browsers, terminals,
+// locked DevTools sidecards, media), attached subcards, forks, chat drag-out cards, and drawings.
+import { getCardCore } from './cards.ts'
+import type { CardCreateSpec } from './cards.ts'
+import type { Board, Card, DrawingShape, Message, MessageRef, ThreadProps } from './model.ts'
+import {
+  cardKind,
+  cardNodeWidth,
+  cardOf,
+  childrenOf,
+  descendantsOf,
+  FRAME_H,
+  freeSpotNear,
+  isThreadCard,
+  newId,
+  normalizeRef,
+  promoteCardRecord,
+  rootOfCard,
+  ROW_GAP,
+  threadPropsOf,
+} from './model.ts'
+import { escapeHtml, htmlToPlainText, markdownToHtml, toDocHtml } from './html.ts'
+import { parseReply, titleFrom } from './parse.ts'
+import { transcript } from './prompts.ts'
+
+const NEW = 'New thread'
+
+const touch = (b: Board, now: number): Board => ({ ...b, updatedAt: now })
+
+export function patchCard(b: Board, id: string, fn: (c: Card) => Card, now = Date.now()): Board {
+  let changed = false
+  const cards = b.cards.map((c) => {
+    if (c.id !== id) return c
+    const next = fn(c)
+    if (next !== c) changed = true
+    return next
+  })
+  return changed ? touch({ ...b, cards }, now) : b
+}
+
+export function patchThreadProps(b: Board, id: string, fn: (tp: ThreadProps, card: Card) => ThreadProps, now = Date.now()): Board {
+  return patchCard(
+    b,
+    id,
+    (c) => {
+      if (!isThreadCard(c)) return c
+      const nextProps = fn(threadPropsOf(c), c)
+      return { ...c, props: nextProps as unknown as Record<string, unknown>, updatedAt: now }
+    },
+    now,
+  )
+}
+
+export function patchMessage(b: Board, threadId: string, messageId: string, patch: Partial<Message>, now = Date.now()): Board {
+  return patchThreadProps(
+    b,
+    threadId,
+    (tp) => ({
+      ...tp,
+      messages: tp.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)),
+    }),
+    now,
+  )
+}
+
+export function addCard(b: Board, spec: CardCreateSpec, now = Date.now()): { board: Board; id: string } {
+  const cardSpec = getCardCore(spec.kind)
+  const id = spec.id ?? newId(cardSpec.idPrefix)
+  const title = spec.title.trim() || (spec.kind === 'thread' ? NEW : cardSpec.label)
+  const prepared = cardSpec.prepareCreate ? cardSpec.prepareCreate(spec, id, title) : {}
+  const card: Card = {
+    id,
+    kind: spec.kind,
+    title,
+    body: spec.body ?? '',
+    ...(spec.asset ? { asset: spec.asset } : {}),
+    ...(spec.htmlFile ? { htmlFile: spec.htmlFile } : {}),
+    ...(spec.props ? { props: spec.props } : {}),
+    ...prepared,
+    ...(spec.parentId ? { parentId: spec.parentId } : {}),
+    ...(spec.lockedToParent ? { lockedToParent: true } : {}),
+    x: Math.round(spec.x),
+    y: Math.round(spec.y),
+    createdAt: now,
+    updatedAt: now,
+  }
+  let cards = [...b.cards, card]
+  if (spec.parentId) {
+    cards = cards.map((c) =>
+      c.id === spec.parentId ? { ...c, sidebarOpen: true, activeChildId: id, updatedAt: now } : c,
+    )
+  }
+  return { board: touch({ ...b, cards }, now), id }
+}
+
+export function addThread(
+  b: Board,
+  at: { x: number; y: number } | { parentId: string },
+  now = Date.now(),
+): { board: Board; id: string } {
+  if ('parentId' in at) {
+    return addCard(b, { kind: 'thread', title: NEW, parentId: at.parentId, x: 0, y: 0 }, now)
+  }
+  return addCard(b, { kind: 'thread', title: NEW, x: at.x, y: at.y }, now)
+}
+
+/** Delete a card. Locked subcards (e.g. Browser DevTools) are removed with their parent; normal subcards promote onto the board. */
+export function removeCard(b: Board, id: string, now = Date.now()): Board {
+  const target = cardOf(b, id)
+  if (!target) return b
+  const root = rootOfCard(b, target)
+  const baseX = target.parentId ? root.x + cardNodeWidth(root) + 40 : target.x
+  const baseY = target.parentId ? root.y : target.y
+  const lockedChildIds = new Set(b.cards.filter((c) => c.parentId === id && c.lockedToParent).map((c) => c.id))
+  let row = 0
+  const remaining = b.cards
+    .filter((c) => c.id !== id && !lockedChildIds.has(c.id))
+    .map((c) => {
+      if (c.parentId === id) {
+        return promoteCardRecord(c, { x: baseX, y: baseY + row++ * (FRAME_H / 2 + ROW_GAP / 2) })
+      }
+      return c
+    })
+  const finalCards = remaining.map((c) => {
+    if (target.parentId && c.id === target.parentId && c.activeChildId === id) {
+      const nextKid = remaining.find((k) => k.parentId === c.id && !k.archived)?.id
+      if (nextKid) return { ...c, activeChildId: nextKid }
+      const { activeChildId: _drop, ...rest } = c
+      return rest
+    }
+    return c
+  })
+  return touch({ ...b, cards: finalCards }, now)
+}
+
+export function moveCard(b: Board, id: string, x: number, y: number, now = Date.now()): Board {
+  const pos = { x: Math.round(x), y: Math.round(y) }
+  return patchCard(b, id, (c) => ({ ...c, ...pos, updatedAt: now }), now)
+}
+
+export function resizeCard(b: Board, id: string, rect: { x?: number; y?: number; w?: number; h?: number }, now = Date.now()): Board {
+  return patchCard(
+    b,
+    id,
+    (c) => ({
+      ...c,
+      ...(rect.x !== undefined ? { x: Math.round(rect.x) } : {}),
+      ...(rect.y !== undefined ? { y: Math.round(rect.y) } : {}),
+      ...(rect.w !== undefined ? { cardW: Math.round(rect.w) } : {}),
+      ...(rect.h !== undefined ? { cardH: Math.round(rect.h) } : {}),
+      updatedAt: now,
+    }),
+    now,
+  )
+}
+
+export function renameCard(b: Board, id: string, title: string, now = Date.now()): Board {
+  const clean = title.trim() || 'Untitled'
+  return patchCard(b, id, (c) => ({ ...c, title: clean, updatedAt: now }), now)
+}
+
+/** Explicitly toggle a card's floating top-right subcard bar (never auto-closed on deselect). */
+export function toggleCardSidebar(b: Board, id: string, open?: boolean, now = Date.now()): Board {
+  return patchCard(
+    b,
+    id,
+    (c) => {
+      const nextOpen = open ?? !c.sidebarOpen
+      return {
+        ...c,
+        sidebarOpen: nextOpen,
+      }
+    },
+    now,
+  )
+}
+
+/** Select which subcard is open in a parent's attached side panel (pass undefined to hide the panel). */
+export function selectCardChild(b: Board, parentId: string, childId: string | undefined, now = Date.now()): Board {
+  return patchCard(
+    b,
+    parentId,
+    (c) => {
+      if (!childId) {
+        const { activeChildId: _drop, ...rest } = c
+        return rest
+      }
+      return { ...c, activeChildId: childId }
+    },
+    now,
+  )
+}
+
+/** Attach an existing card as a subcard of `parentId` (e.g. dragged next to its right edge). */
+export function attachCard(b: Board, cardId: string, parentId: string, now = Date.now()): Board {
+  if (cardId === parentId) return b
+  const card = cardOf(b, cardId)
+  const parent = cardOf(b, parentId)
+  if (!card || !parent || parent.archived || card.lockedToParent) return b
+  if (descendantsOf(b, cardId).some((d) => d.id === parentId)) return b
+  const targetParentId = parent.parentId ? rootOfCard(b, parent).id : parentId
+  if (targetParentId === cardId) return b
+  const oldParentId = card.parentId
+  const cards = b.cards.map((c) => {
+    if (c.id === cardId) {
+      const { archived: _dropArch, ...rest } = c
+      return { ...rest, parentId: targetParentId, sidebarOpen: false, updatedAt: now }
+    }
+    if (c.id === targetParentId) {
+      return { ...c, activeChildId: cardId, updatedAt: now }
+    }
+    if (oldParentId && oldParentId !== targetParentId && c.id === oldParentId && c.activeChildId === cardId) {
+      const nextKid = b.cards.find((k) => k.parentId === oldParentId && k.id !== cardId && !k.archived)?.id
+      if (nextKid) return { ...c, activeChildId: nextKid }
+      const { activeChildId: _drop, ...rest } = c
+      return rest
+    }
+    return c
+  })
+  return touch({ ...b, cards }, now)
+}
+
+/** Promote a non-locked subcard out of its parent onto the board at `at`. */
+export function promoteCard(b: Board, cardId: string, at: { x: number; y: number }, now = Date.now()): Board {
+  const card = cardOf(b, cardId)
+  if (!card || card.lockedToParent) return b
+  const oldParentId = card.parentId
+  const cards = b.cards.map((c) => {
+    if (c.id === cardId) return { ...promoteCardRecord(c, at), updatedAt: now }
+    if (oldParentId && c.id === oldParentId && c.activeChildId === cardId) {
+      const nextKid = b.cards.find((k) => k.parentId === oldParentId && k.id !== cardId && !k.archived)?.id
+      if (nextKid) return { ...c, activeChildId: nextKid }
+      const { activeChildId: _drop, ...rest } = c
+      return rest
+    }
+    return c
+  })
+  return touch({ ...b, cards }, now)
+}
+
+/** Archive cards: they leave the board for the project sidebar's Archived list. Non-locked subcards are promoted. */
+export function archiveCards(b: Board, ids: Iterable<string>, now = Date.now()): Board {
+  const set = new Set([...ids].filter((id) => cardOf(b, id) && !cardOf(b, id)!.archived))
+  if (!set.size) return b
+  const cards = b.cards.map((c) => {
+    if (set.has(c.id)) return { ...c, archived: true, sidebarOpen: false, activeChildId: undefined, updatedAt: now }
+    if (!c.archived && c.parentId && set.has(c.parentId)) {
+      if (c.lockedToParent) return { ...c, archived: true, updatedAt: now }
+      const parent = cardOf(b, c.parentId)!
+      return promoteCardRecord(c, { x: parent.x + 40, y: parent.y + 40 })
+    }
+    return c
+  })
+  const finalCards = cards.map((c) => {
+    if (c.activeChildId && set.has(c.activeChildId)) {
+      const nextKid = cards.find((k) => k.parentId === c.id && !k.archived)?.id
+      if (nextKid) return { ...c, activeChildId: nextKid }
+      const { activeChildId: _drop, ...rest } = c
+      return rest
+    }
+    return c
+  })
+  return touch({ ...b, cards: finalCards }, now)
+}
+
+/** Restore an archived card back onto the board. */
+export function restoreCard(b: Board, id: string, now = Date.now()): Board {
+  const c = cardOf(b, id)
+  if (!c?.archived) return b
+  const { archived: _dropArch, ...rest } = c
+  const parent = rest.parentId ? cardOf(b, rest.parentId) : undefined
+  if (rest.parentId && (!parent || parent.archived)) {
+    const promoted = promoteCardRecord(rest, freeSpotNear(b, rest.x || 120, rest.y || 120, cardNodeWidth(rest)))
+    return patchCard(b, id, () => ({ ...promoted, updatedAt: now }), now)
+  }
+  const next = patchCard(b, id, () => ({ ...rest, updatedAt: now }), now)
+  if (rest.parentId) {
+    return patchCard(next, rest.parentId, (p) => ({ ...p, activeChildId: id }), now)
+  }
+  return next
+}
+
+// ─── Drawings ────────────────────────────────────────────────────────────────
+
+export function addDrawing(
+  b: Board,
+  shape: Omit<DrawingShape, 'id' | 'createdAt'> & { id?: string },
+  now = Date.now(),
+): { board: Board; id: string } {
+  const id = shape.id ?? newId('d')
+  const next: DrawingShape = { ...shape, id, createdAt: now }
+  return { board: touch({ ...b, drawings: [...b.drawings, next] }, now), id }
+}
+
+export function removeDrawings(b: Board, ids: Iterable<string>, now = Date.now()): Board {
+  const gone = new Set(ids)
+  if (!gone.size) return b
+  return touch({ ...b, drawings: b.drawings.filter((d) => !gone.has(d.id)) }, now)
+}
+
+export function updateDrawing(b: Board, id: string, patch: Partial<Omit<DrawingShape, 'id' | 'createdAt'>>, now = Date.now()): Board {
+  const d = b.drawings.find((x) => x.id === id)
+  if (!d) return b
+  const next = { ...d, ...patch }
+  if (next.kind === 'text' && !(next.text ?? '').trim()) return removeDrawings(b, [id], now)
+  return touch({ ...b, drawings: b.drawings.map((x) => (x.id === id ? next : x)) }, now)
+}
+
+export function undoDrawing(b: Board, now = Date.now()): Board {
+  if (!b.drawings.length) return b
+  return touch({ ...b, drawings: b.drawings.slice(0, -1) }, now)
+}
+
+export function moveDrawings(b: Board, ids: Iterable<string>, dx: number, dy: number, now = Date.now()): Board {
+  const set = new Set(ids)
+  if (!set.size) return b
+  const rdx = Math.round(dx)
+  const rdy = Math.round(dy)
+  return touch(
+    {
+      ...b,
+      drawings: b.drawings.map((d) => {
+        if (!set.has(d.id)) return d
+        return {
+          ...d,
+          x: d.x + rdx,
+          y: d.y + rdy,
+          ...(d.points ? { points: d.points.map((p) => ({ x: p.x + rdx, y: p.y + rdy })) } : {}),
+        }
+      }),
+    },
+    now,
+  )
+}
+
+// ─── Chat Drag-Out → Standalone Doc / HTML / Chart Card ──────────────────────
+
+function renderChartHtml(kind: 'bar' | 'timeline', body: string, title: string): string {
+  const lines = body
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (kind === 'bar') {
+    const items = lines
+      .map((l) => {
+        const idx = l.indexOf(':')
+        if (idx < 0) return null
+        const label = l.slice(0, idx).trim()
+        const rawVal = l.slice(idx + 1).trim()
+        const num = Number.parseFloat(rawVal.replace(/[^0-9.-]/g, ''))
+        return Number.isFinite(num) ? { label, num, rawVal } : null
+      })
+      .filter((x): x is { label: string; num: number; rawVal: string } => Boolean(x))
+    const max = Math.max(1, ...items.map((i) => Math.abs(i.num)))
+    const rows = items
+      .map(
+        (it, idx) =>
+          `<div class="row"><div class="lbl">${escapeHtml(it.label)}</div><div class="track"><div class="fill" style="width:${Math.max(4, Math.round((Math.abs(it.num) / max) * 100))}%;background:var(--chart-${(idx % 6) + 1}, #f2ab74)"></div></div><div class="val">${escapeHtml(it.rawVal)}</div></div>`,
+      )
+      .join('')
+    return `<style>body{padding:16px;font:13px/1.45 var(--font-sans)}.title{font-size:15px;font-weight:600;margin:0 0 14px}.row{display:grid;grid-template-columns:minmax(90px,150px) 1fr auto;gap:10px;align-items:center;margin:8px 0}.lbl{color:var(--foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.track{height:12px;border-radius:999px;background:var(--muted);overflow:hidden}.fill{height:100%;border-radius:999px}.val{font-family:var(--font-mono);color:var(--muted-foreground);font-size:12px}</style><h2 class="title">${escapeHtml(title)}</h2>${rows}`
+  }
+  const rows = lines
+    .map((l) => {
+      const idx = l.indexOf(':')
+      const when = idx >= 0 ? l.slice(0, idx).trim() : ''
+      const what = idx >= 0 ? l.slice(idx + 1).trim() : l
+      return `<div class="step"><div class="dot"></div><div>${when ? `<div class="when">${escapeHtml(when)}</div>` : ''}<div class="what">${escapeHtml(what)}</div></div></div>`
+    })
+    .join('')
+  return `<style>body{padding:16px;font:13px/1.5 var(--font-sans)}.title{font-size:15px;font-weight:600;margin:0 0 14px}.step{display:flex;gap:12px;align-items:flex-start;padding:8px 0;border-left:2px solid var(--border);margin-left:6px;padding-left:14px;position:relative}.dot{position:absolute;left:-6px;top:13px;width:10px;height:10px;border-radius:50%;background:var(--primary)}.when{font-size:11.5px;font-weight:600;color:var(--primary);text-transform:uppercase;letter-spacing:.04em}.what{color:var(--foreground)}</style><h2 class="title">${escapeHtml(title)}</h2>${rows}`
+}
+
+/**
+ * Create a standalone board card from content dragged out of a chat reply (never creates a fork):
+ * - Fenced `html` or raw HTML snippet → `html` card
+ * - Fenced `bar` / `timeline` chart block → rendered `html` chart card
+ * - Markdown/plain text → `doc` card
+ */
+export function createCardFromChatDrop(
+  b: Board,
+  rawContent: string,
+  at: { x: number; y: number },
+  now = Date.now(),
+): { board: Board; id: string; kind: 'doc' | 'html'; html?: string } {
+  const trimmed = rawContent.trim()
+  const fence = /^```([a-zA-Z0-9_-]*)\n([\s\S]*?)\n```$/.exec(trimmed)
+  if (fence) {
+    const lang = fence[1].toLowerCase()
+    const inner = fence[2].trim()
+    if (lang === 'html' || lang === 'svg') {
+      const title = lang === 'svg' ? 'SVG Graphic' : 'HTML Element'
+      const res = addCard(b, { kind: 'html', title, body: inner, x: at.x, y: at.y }, now)
+      return { board: res.board, id: res.id, kind: 'html', html: inner }
+    }
+    if (lang === 'bar' || lang === 'timeline') {
+      const title = lang === 'bar' ? 'Bar Chart' : 'Timeline'
+      const html = renderChartHtml(lang, inner, title)
+      const res = addCard(b, { kind: 'html', title, body: html, x: at.x, y: at.y }, now)
+      return { board: res.board, id: res.id, kind: 'html', html }
+    }
+  }
+  if (/^<!doctype\s+html|^<html\b|^<svg\b/i.test(trimmed)) {
+    const res = addCard(b, { kind: 'html', title: 'HTML Element', body: trimmed, x: at.x, y: at.y }, now)
+    return { board: res.board, id: res.id, kind: 'html', html: trimmed }
+  }
+  const plain = htmlToPlainText(markdownToHtml(trimmed)).replace(/\s+/g, ' ').trim()
+  const title = plain.length > 48 ? plain.slice(0, 45).trimEnd() + '…' : plain || 'Note'
+  const res = addCard(b, { kind: 'doc', title, body: trimmed, x: at.x, y: at.y }, now)
+  return { board: res.board, id: res.id, kind: 'doc' }
+}
+
+// ─── Thread Messages & Forks ─────────────────────────────────────────────────
+
+export function sendMessage(
+  b: Board,
+  threadId: string,
+  text: string,
+  quote?: string,
+  refs?: MessageRef[],
+  now = Date.now(),
+): { board: Board; replyId: string } {
+  const replyId = newId('m')
+  const cleanRefs = refs?.length ? refs.map(normalizeRef) : undefined
+  const board = patchCard(
+    b,
+    threadId,
+    (c) => {
+      if (!isThreadCard(c)) return c
+      const tp = threadPropsOf(c)
+      const nextTitle = c.title === NEW && !tp.messages.length ? titleFrom(text) : c.title
+      const nextProps: ThreadProps = {
+        ...tp,
+        messages: [
+          ...tp.messages,
+          { id: newId('m'), role: 'user', text: text.trim(), at: now, ...(quote ? { quote } : {}), ...(cleanRefs ? { refs: cleanRefs } : {}) },
+          { id: replyId, role: 'agent', text: '', at: now, status: 'running' },
+        ],
+      }
+      return { ...c, title: nextTitle, props: nextProps as unknown as Record<string, unknown>, updatedAt: now }
+    },
+    now,
+  )
+  return { board, replyId }
+}
+
+export function settled(messages: Message[]): Message[] {
+  const out: Message[] = []
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m.role === 'user' && messages[i + 1]?.role === 'agent' && messages[i + 1].status) continue
+    if (m.role === 'agent' && m.status) continue
+    out.push(m)
+  }
+  return out
+}
+
+/**
+ * Fork a thread at one of its replies.
+ * Always attaches as a subcard in the parent thread's attached panel (and records provider message/turn IDs
+ * for native exact-message session forking). Dragging the fork panel out promotes it into a standalone thread card.
+ */
+export function forkThread(
+  b: Board,
+  threadId: string,
+  messageId: string,
+  quote: string,
+  now = Date.now(),
+): { board: Board; id?: string } {
+  const parent = cardOf(b, threadId)
+  if (!parent || !isThreadCard(parent)) return { board: b }
+  const tp = threadPropsOf(parent)
+  const idx = tp.messages.findIndex((m) => m.id === messageId)
+  if (idx < 0) return { board: b }
+  const targetMsg = tp.messages[idx]
+  const upTo = settled(tp.messages.slice(0, idx + 1))
+  const context = [tp.context, transcript(upTo)].filter(Boolean).join('\n\n')
+  const short = htmlToPlainText(markdownToHtml(quote)).replace(/\s+/g, ' ').trim()
+  const title = short.length > 50 ? short.slice(0, 47).trimEnd() + '…' : short || 'Fork'
+  const hostParentId = parent.parentId ? rootOfCard(b, parent).id : parent.id
+  const forkProps: ThreadProps = {
+    messages: [],
+    forkOf: {
+      threadId,
+      messageId,
+      quote,
+      ...(targetMsg.providerMessageId ? { providerMessageId: targetMsg.providerMessageId } : {}),
+      ...(targetMsg.providerTurnId ? { providerTurnId: targetMsg.providerTurnId } : {}),
+    },
+    ...(tp.agentProvider ? { agentProvider: tp.agentProvider } : {}),
+    context,
+  }
+  return addCard(
+    b,
+    {
+      kind: 'thread',
+      title,
+      props: forkProps as unknown as Record<string, unknown>,
+      parentId: hostParentId,
+      x: 0,
+      y: 0,
+    },
+    now,
+  )
+}
+
+/** Promote a fork card into an editable Doc card. */
+export function convertForkToDoc(b: Board, forkId: string, now = Date.now()): { board: Board; docId?: string } {
+  const fork = cardOf(b, forkId)
+  if (!fork || !isThreadCard(fork)) return { board: b }
+  const tp = threadPropsOf(fork)
+  if (!tp.forkOf) return { board: b }
+  const root = rootOfCard(b, fork)
+  const spot = fork.parentId
+    ? freeSpotNear(b, root.x + cardNodeWidth(root) + 60, root.y)
+    : { x: fork.x, y: fork.y }
+  const created = addCard(
+    b,
+    {
+      kind: 'doc',
+      title: fork.title || 'Untitled note',
+      body: tp.forkOf.quote,
+      x: spot.x,
+      y: spot.y,
+    },
+    now,
+  )
+  const next = attachCard(created.board, forkId, created.id, now)
+  return { board: next, docId: created.id }
+}
+
+/**
+ * Create a new doc or HTML element card as an attached subcard of `threadId` (used by MCP `card_create`).
+ */
+export function createThreadSubcard(
+  b: Board,
+  threadId: string,
+  spec: { kind: 'doc' | 'html'; title: string; content: string },
+  now = Date.now(),
+): { board: Board; id: string; html?: string } {
+  const t = cardOf(b, threadId)
+  const hostParentId = t ? (t.parentId ? rootOfCard(b, t).id : t.id) : undefined
+  const isDoc = spec.kind === 'doc'
+  const body = isDoc ? toDocHtml(spec.content, spec.title) : spec.content
+  const res = addCard(
+    b,
+    {
+      kind: spec.kind,
+      title: spec.title,
+      body,
+      ...(hostParentId ? { parentId: hostParentId } : {}),
+      x: hostParentId ? 0 : 120,
+      y: hostParentId ? 0 : 120,
+    },
+    now,
+  )
+  return { board: res.board, id: res.id, ...(spec.kind === 'html' ? { html: spec.content } : {}) }
+}
+
+/** Update an existing doc or HTML card in place (used by MCP `card_update`). */
+export function updateCardContent(
+  b: Board,
+  cardId: string,
+  patch: { title?: string; content?: string },
+  now = Date.now(),
+): { board: Board; html?: string } {
+  const existing = cardOf(b, cardId)
+  if (!existing || (existing.kind !== 'doc' && existing.kind !== 'html')) return { board: b }
+  const nextTitle = patch.title?.trim() || existing.title
+  const nextBody =
+    patch.content !== undefined
+      ? existing.kind === 'doc'
+        ? toDocHtml(patch.content, nextTitle)
+        : patch.content
+      : existing.body
+  const htmlFile = existing.kind === 'html' ? existing.htmlFile || `.codeboard/elements/${existing.id}/index.html` : existing.htmlFile
+  const board = patchCard(
+    b,
+    cardId,
+    (c) => ({
+      ...c,
+      title: nextTitle,
+      body: nextBody,
+      ...(c.kind === 'doc' ? { format: 'html' as const } : {}),
+      ...(htmlFile ? { htmlFile } : {}),
+      updatedAt: now,
+    }),
+    now,
+  )
+  return { board, ...(existing.kind === 'html' && patch.content !== undefined ? { html: patch.content } : {}) }
+}
+
+/**
+ * Put the agent's reply in.
+ * Handles both plain replies (Phase 2+ MCP flow) and legacy marker replies gracefully:
+ * if a reply creates a doc/HTML element, it becomes an attached subcard of the thread.
+ */
+export function finishReply(b: Board, threadId: string, replyId: string, raw: string, now = Date.now()): Board {
+  return finishReplyDetailed(b, threadId, replyId, raw, now).board
+}
+
+export function finishReplyDetailed(
+  b: Board,
+  threadId: string,
+  replyId: string,
+  raw: string,
+  now = Date.now(),
+  meta?: { providerMessageId?: string; providerTurnId?: string; changedFiles?: string[] },
+): { board: Board; writtenHtml?: { id: string; html: string }; writtenCardId?: string } {
+  const t = cardOf(b, threadId)
+  if (!t || !isThreadCard(t)) return { board: b }
+  const reply = parseReply(raw)
+  let board = b
+  let wrote = false
+  let wroteKind: 'doc' | 'html' | undefined
+  let writtenHtml: { id: string; html: string } | undefined
+  let writtenCardId: string | undefined
+
+  if (reply.artifact) {
+    wrote = true
+    wroteKind = reply.artifact.kind
+    // Check if thread already has a matching subcard with same kind+title, else create as a new subcard of this thread!
+    const kids = childrenOf(board, t.parentId ? rootOfCard(board, t).id : t.id).filter((k) => cardKind(k) === reply.artifact!.kind)
+    const wantTitle = reply.artifact.title.trim().toLowerCase()
+    const existing = kids.find((k) => k.title.trim().toLowerCase() === wantTitle) ?? (kids.length === 1 ? kids[0] : undefined)
+    if (existing) {
+      const upd = updateCardContent(board, existing.id, { title: reply.artifact.title, content: reply.artifact.body }, now)
+      board = upd.board
+      writtenCardId = existing.id
+      if (upd.html !== undefined) writtenHtml = { id: existing.id, html: upd.html }
+    } else {
+      const created = createThreadSubcard(board, threadId, { kind: reply.artifact.kind, title: reply.artifact.title, content: reply.artifact.body }, now)
+      board = created.board
+      writtenCardId = created.id
+      if (created.html !== undefined) writtenHtml = { id: created.id, html: created.html }
+    }
+  }
+
+  const text = reply.text || (wrote ? `Wrote **${reply.artifact!.title}**.` : 'The agent returned nothing.')
+  board = patchMessage(
+    board,
+    threadId,
+    replyId,
+    {
+      text,
+      status: undefined,
+      error: undefined,
+      at: now,
+      ...(wrote ? { wroteArtifact: true, wroteArtifactKind: wroteKind } : {}),
+      ...(meta?.providerMessageId ? { providerMessageId: meta.providerMessageId } : {}),
+      ...(meta?.providerTurnId ? { providerTurnId: meta.providerTurnId } : {}),
+      ...(meta?.changedFiles?.length ? { changedFiles: meta.changedFiles } : {}),
+    },
+    now,
+  )
+  return { board, writtenHtml, writtenCardId }
+}
+
+/** Append a streamed text delta to an in-flight reply. */
+export function appendReplyDelta(b: Board, threadId: string, replyId: string, delta: string): Board {
+  if (!delta) return b
+  const t = cardOf(b, threadId)
+  if (!t || !isThreadCard(t)) return b
+  const tp = threadPropsOf(t)
+  const msg = tp.messages.find((m) => m.id === replyId)
+  if (!msg || msg.status !== 'running') return b
+  return patchMessage(b, threadId, replyId, { text: (msg.text || '') + delta }, b.updatedAt)
+}
+
+/** Record an edited file path on an in-flight reply. */
+export function recordReplyFileChange(b: Board, threadId: string, replyId: string, file: string): Board {
+  if (!file) return b
+  const t = cardOf(b, threadId)
+  if (!t || !isThreadCard(t)) return b
+  const tp = threadPropsOf(t)
+  const msg = tp.messages.find((m) => m.id === replyId)
+  if (!msg || msg.status !== 'running') return b
+  const existing = msg.changedFiles ?? []
+  if (existing.includes(file)) return b
+  return patchMessage(b, threadId, replyId, { changedFiles: [...existing, file] }, b.updatedAt)
+}
+
+export const failReply = (b: Board, threadId: string, replyId: string, error: string, now = Date.now()) =>
+  patchMessage(b, threadId, replyId, { status: 'failed', error }, now)
+
+export const cancelReply = (b: Board, threadId: string, replyId: string, now = Date.now()) =>
+  patchMessage(b, threadId, replyId, { status: 'cancelled' }, now)
+
+export const retryReply = (b: Board, threadId: string, replyId: string, now = Date.now()) =>
+  patchMessage(b, threadId, replyId, { status: 'running', error: undefined, text: '' }, now)

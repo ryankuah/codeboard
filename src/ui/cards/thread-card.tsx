@@ -1,0 +1,103 @@
+// Built-in Thread (Chat) card: full conversation, composer with dragged reference chips,
+// fork prompt (attaches fork as subcard), and drag-out blocks creating standalone Doc/HTML/Chart cards.
+import React, { useCallback, useMemo, useState } from 'react'
+import { FileText, MessageSquare } from 'lucide-react'
+import type { Message } from '../../core/model'
+import { forksOfThread, threadPropsOf } from '../../core/model'
+import { registerCardUI } from '../card-registry'
+import type { CardBodyProps, CardHeaderProps } from '../card-registry'
+import { Chat, ForkPrompt, Markdown } from '../chat'
+import type { ChatActions, ForkPromptState } from '../chat'
+
+function ThreadHeaderActions({ card, actions }: CardHeaderProps) {
+  const tp = threadPropsOf(card)
+  if (!tp.forkOf) return null
+  return (
+    <button
+      type="button"
+      className="iconbtn"
+      aria-label="Edit as document"
+      title="Turn into an editable document"
+      onClick={() => actions.convertForkToDoc(card.id)}
+    >
+      <FileText size={13} />
+    </button>
+  )
+}
+
+function ThreadCardBody({
+  board,
+  card,
+  codebasePath,
+  active,
+  autoFocus,
+  initialRefs,
+  onConsumedInitialRefs,
+  agentControls,
+  onOpenFork,
+  actions,
+}: CardBodyProps) {
+  const tp = threadPropsOf(card)
+  const isFork = Boolean(tp.forkOf)
+  const [prompt, setPrompt] = useState<ForkPromptState | null>(null)
+  const closePrompt = useCallback(() => setPrompt(null), [])
+
+  const directForks = useMemo(() => forksOfThread(board, card.id), [board, card.id])
+
+  const submitPrompt = (text: string) => {
+    if (!prompt) return
+    const forkId = actions.fork(prompt.threadId, prompt.messageId, prompt.quote)
+    setPrompt(null)
+    if (forkId) actions.send(forkId, text)
+  }
+
+  const chatActions: ChatActions = {
+    send: (text, q, refs) => actions.send(card.id, text, q, refs),
+    retry: (rid) => actions.retry(card.id, rid),
+    cancel: (rid) => actions.cancel(card.id, rid),
+    onRightClickFork: (m: Message, passage: string, point) =>
+      setPrompt({ threadId: card.id, messageId: m.id, quote: passage, x: point.x, y: point.y }),
+    dropBlock: (_m, quote, point) => actions.dropChatBlock?.(quote, point),
+    openFork: onOpenFork,
+    openRef: actions.openRef,
+  }
+
+  return (
+    <div className="rf-card-chat">
+      <Chat
+        thread={card}
+        board={board}
+        boardId={board.projectId}
+        codebasePath={codebasePath}
+        forks={directForks}
+        actions={chatActions}
+        agentControls={agentControls}
+        head={
+          isFork && tp.forkOf?.quote ? (
+            <div className="rf-fork-quote">
+              <blockquote>
+                <Markdown text={tp.forkOf.quote} boardId={board.projectId} codebasePath={codebasePath} />
+              </blockquote>
+            </div>
+          ) : undefined
+        }
+        initialRefs={initialRefs}
+        onConsumedInitialRefs={onConsumedInitialRefs}
+        onEscapeEmpty={card.parentId ? () => actions.deleteCard(card.id) : undefined}
+        autoFocus={autoFocus}
+        composer={active}
+        label={isFork ? `Fork: ${card.title}` : card.title}
+        scrollClassName={`nodrag${active ? ' nowheel' : ''}`}
+      />
+      {prompt && <ForkPrompt x={prompt.x} y={prompt.y} quote={prompt.quote} onSubmit={submitPrompt} onClose={closePrompt} />}
+    </div>
+  )
+}
+
+registerCardUI({
+  kind: 'thread',
+  iconClass: 'thread',
+  icon: (size = 13) => <MessageSquare size={size} className="item-icon thread" />,
+  HeaderActions: ThreadHeaderActions,
+  Body: ThreadCardBody,
+})

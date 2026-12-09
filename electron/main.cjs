@@ -2,9 +2,11 @@ const { app, BrowserWindow, Menu, ipcMain, dialog } = require('electron')
 const path = require('node:path')
 const { createAgentBridge } = require('./agent.cjs')
 const { serveBoard } = require('./board.cjs')
+const { attachBrowserWindowSecurity, ops: browserOps, serveBrowser } = require('./browser.cjs')
+const { createBrowserMcpServer } = require('./browser-mcp.cjs')
 const { serveFiles } = require('./files.cjs')
-const { servePlan } = require('./plan.cjs')
-const { registerAssets, serveAssets, SCHEME, BOARD_SCHEME } = require('./assets.cjs')
+const { registerAssets, serveAssets, BOARD_SCHEME } = require('./assets.cjs')
+const { serveTerminal, terminalOps } = require('./terminal.cjs')
 
 registerAssets()
 
@@ -13,23 +15,6 @@ if (process.env.CODEBOARD_DATA_DIR) {
   app.setPath('userData', process.env.CODEBOARD_DATA_DIR)
 } else {
   app.setPath('userData', path.join(app.getPath('appData'), 'Codeboard'))
-  adoptPreviewData(path.join(app.getPath('appData'), 'Codeboard-Canvas-Test'), app.getPath('userData'))
-}
-
-// Builds before 0.3 kept canvas boards in a separate preview folder. Copy them over once.
-function adoptPreviewData(from, to) {
-  const fs = require('node:fs')
-  try {
-    if (fs.existsSync(path.join(to, 'canvas-projects.json'))) return
-    if (!fs.existsSync(path.join(from, 'canvas-projects.json'))) return
-    fs.mkdirSync(to, { recursive: true })
-    fs.copyFileSync(path.join(from, 'canvas-projects.json'), path.join(to, 'canvas-projects.json'))
-    if (fs.existsSync(path.join(from, 'boards'))) {
-      fs.cpSync(path.join(from, 'boards'), path.join(to, 'boards'), { recursive: true, force: false, errorOnExist: false })
-    }
-  } catch (e) {
-    console.error('Could not copy preview boards:', e)
-  }
 }
 
 function openWindow() {
@@ -48,14 +33,15 @@ function openWindow() {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      webviewTag: true,
       preload: path.join(__dirname, 'preload.cjs'),
     },
   })
+  attachBrowserWindowSecurity(window)
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
-  // Subframes can show plan/board files, sandboxed srcdoc widgets, or trusted video embeds.
+  // Subframes can show board files, sandboxed srcdoc widgets, or trusted video embeds.
   const ALLOWED_EMBED_PREFIXES = [
-    SCHEME + ':',
     BOARD_SCHEME + ':',
     'about:srcdoc',
     'https://www.youtube.com/embed/',
@@ -71,9 +57,46 @@ function openWindow() {
   window.loadFile(path.join(__dirname, '../dist/index.html'))
 }
 
+const pendingMcpBoardCalls = new Map()
+ipcMain.handle('board:mcp-reply', (_event, { requestId, ok, value, error }) => {
+  const waiter = pendingMcpBoardCalls.get(String(requestId || ''))
+  if (!waiter) return { ok: false }
+  clearTimeout(waiter.timer)
+  pendingMcpBoardCalls.delete(waiter.id)
+  if (ok) waiter.resolve(value)
+  else waiter.reject(new Error(error || 'Board MCP call failed'))
+  return { ok: true }
+})
+
+const mcpBoardBridge = {
+  call({ op, projectId, threadId, args }) {
+    const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+    if (!win) return Promise.reject(new Error('No Codeboard window is open'))
+    const id = 'bmcp-' + require('node:crypto').randomBytes(8).toString('hex')
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingMcpBoardCalls.delete(id)
+        reject(new Error(`Board MCP call "${op}" timed out`))
+      }, 15_000)
+      pendingMcpBoardCalls.set(id, { id, resolve, reject, timer })
+      win.webContents.send('board:mcp-request', { requestId: id, op, projectId, threadId, args })
+    })
+  },
+}
+
+const browserMcp = createBrowserMcpServer(browserOps, { boardBridge: mcpBoardBridge })
+const mcpDeps = {
+  getMcpConfig: (ctx) => browserMcp.getConfig(ctx),
+  emitAgentEvent: (payload) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('agent:event', payload)
+    }
+  },
+}
+
 const agent = !app.isPackaged && process.env.CODEBOARD_AGENT === 'fake'
-  ? require('../tests/fake-agent.cjs').createFakeRunner()
-  : createAgentBridge()
+  ? require('../tests/fake-agent.cjs').createFakeRunner(mcpDeps)
+  : createAgentBridge(mcpDeps)
 // A renderer reload can replay a dispatch before its thread ID was saved.
 const dispatches = new Map()
 ipcMain.handle('agent', async (_event, op, args) => {
@@ -85,6 +108,7 @@ ipcMain.handle('agent', async (_event, op, args) => {
   try {
     const result = await pending
     if (!result.ok) dispatches.delete(key)
+    else setTimeout(() => dispatches.delete(key), 120_000).unref?.()
     return result
   } catch (error) {
     dispatches.delete(key)
@@ -92,13 +116,19 @@ ipcMain.handle('agent', async (_event, op, args) => {
   }
 })
 
-app.on('before-quit', () => agent.close())
+app.on('before-quit', () => {
+  agent.close()
+  terminalOps.disposeAll()
+  void browserMcp.stop()
+})
 
 app.whenReady().then(() => {
   serveFiles()
   serveBoard()
-  servePlan()
+  serveBrowser()
+  serveTerminal()
   serveAssets()
+  void browserMcp.start().catch(() => {})
   const canUpdate = app.isPackaged && process.platform === 'darwin'
   const check = canUpdate && require('./updates.cjs').createUpdates(
     require('electron-updater').autoUpdater, options => dialog.showMessageBox(options), app.getVersion(),
