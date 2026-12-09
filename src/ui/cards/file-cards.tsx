@@ -2,7 +2,7 @@
 // PDFs in a pdf.js viewer, spreadsheets in Univer, Word documents in SuperDoc, and slides as a preview.
 // Formats are picked by extension through the card registry (src/core/cards.ts), one entry per format.
 import React, { Suspense, useEffect, useMemo, useState } from 'react'
-import { FileCode2, FileSpreadsheet, FileText, FileType2, FolderOpen, Loader2, Presentation } from 'lucide-react'
+import { Braces, FileSpreadsheet, FileText, FileType2, FolderOpen, Loader2, Presentation } from 'lucide-react'
 import { getCardCore } from '../../core/cards'
 import { baseName, cardAbsPath, extOf, fileLockOf } from '../../core/files'
 import type { Board, Card } from '../../core/model'
@@ -211,7 +211,7 @@ function DocxCardBody({ board, card, codebasePath, active, isCanvasDragging, act
 registerCardUI({
   kind: 'code',
   iconClass: 'code',
-  icon: (size = 13) => <FileCode2 size={size} className="item-icon code" />,
+  icon: (size = 13) => <Braces size={size} className="item-icon code" />,
   HeaderActions: FileHeaderActions,
   Body: CodeCardBody,
 })

@@ -653,7 +653,7 @@ export function Chat({
             rows={1}
             aria-label="Message"
             value={text}
-            placeholder={busy ? 'Waiting for the reply…' : 'Message'}
+            placeholder={busy ? 'Waiting for the reply…' : 'Reply…'}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape' && !text.trim() && count === 0 && onEscapeEmpty) {

@@ -19,13 +19,15 @@ import {
   ArrowUpRight,
   Circle,
   Eraser,
+  FilePlus2,
+  FolderOpen,
   Hand,
+  Layers,
   MessageSquarePlus,
   MousePointer2,
   Pencil,
   Square,
   Trash2,
-  Type,
   Undo2,
   X,
 } from 'lucide-react'
@@ -320,7 +322,7 @@ function BoardFlow(props: CanvasProps) {
 
   // Board camera for scripted recordings (scripts/demo) and tests: frame cards or set the viewport, with animation.
   useEffect(() => {
-    type Opts = { padding?: number; duration?: number; maxZoom?: number; top?: number }
+    type Opts = { padding?: number; duration?: number; maxZoom?: number; top?: number; bottom?: number }
     const cam = {
       get: () => rf.getViewport(),
       set: (vp: Viewport, duration = 0) => void rf.setViewport(vp, { duration }),
@@ -351,9 +353,12 @@ function BoardFlow(props: CanvasProps) {
         }
         if (!b) return
         const pad = opts.padding ?? 48
-        const zoom = Math.max(MIN_ZOOM, Math.min(opts.maxZoom ?? 1, (r.width - pad * 2) / (b.x2 - b.x1), (r.height - pad * 2) / (b.y2 - b.y1)))
+        const topPad = opts.top ?? pad
+        const bottomPad = opts.bottom ?? 76
+        const availH = Math.max(120, r.height - topPad - bottomPad)
+        const zoom = Math.max(MIN_ZOOM, Math.min(opts.maxZoom ?? 1, (r.width - pad * 2) / (b.x2 - b.x1), availH / (b.y2 - b.y1)))
         const x = r.width / 2 - ((b.x1 + b.x2) / 2) * zoom
-        const y = opts.top !== undefined ? opts.top - b.y1 * zoom : r.height / 2 - ((b.y1 + b.y2) / 2) * zoom
+        const y = opts.top !== undefined ? opts.top - b.y1 * zoom : topPad + availH / 2 - ((b.y1 + b.y2) / 2) * zoom
         cam.set({ x, y, zoom }, opts.duration ?? 0)
       },
     }
@@ -1144,18 +1149,25 @@ function BoardFlow(props: CanvasProps) {
       {isDrawingTool && <div className={`draw-capture tool-${tool}`} onPointerDown={onDrawPointerDown} aria-label={`Drawing canvas (${tool})`} />}
 
       <div className="board-toolbar" role="toolbar" aria-label="Board tools" onMouseDown={(e) => e.stopPropagation()}>
-        {toolButton('select', 'Select tool', 'Select — V', <MousePointer2 size={15} />)}
-        {toolButton('pan', 'Pan tool', 'Move the board — H (or hold Space)', <Hand size={15} />)}
+        {toolButton('select', 'Select tool', 'Select — V', <MousePointer2 size={15} strokeWidth={1.55} />)}
+        {toolButton('pan', 'Pan tool', 'Move the board — H (or hold Space)', <Hand size={15} strokeWidth={1.55} />)}
         <span className="tb-sep" />
-        {toolButton('freehand', 'Pen tool', 'Draw — P', <Pencil size={15} />)}
-        {toolButton('rect', 'Draw rectangle', 'Rectangle — R', <Square size={15} />)}
-        {toolButton('ellipse', 'Draw ellipse', 'Ellipse — O', <Circle size={15} />)}
-        {toolButton('arrow', 'Draw arrow', 'Arrow — A', <ArrowUpRight size={15} />)}
-        {toolButton('text', 'Text tool', 'Text — T (or double-click the board)', <Type size={15} />)}
-        {toolButton('eraser', 'Eraser tool', 'Eraser — E', <Eraser size={15} />)}
+        {toolButton('freehand', 'Pen tool', 'Draw — P', <Pencil size={15} strokeWidth={1.55} />)}
+        {toolButton('rect', 'Draw rectangle', 'Rectangle — R', <Square size={15} strokeWidth={1.55} />)}
+        {toolButton('ellipse', 'Draw ellipse', 'Ellipse — O', <Circle size={15} strokeWidth={1.55} />)}
+        {toolButton('arrow', 'Draw arrow', 'Arrow — A', <ArrowUpRight size={15} strokeWidth={1.55} />)}
+        {toolButton(
+          'text',
+          'Text tool',
+          'Text — T (or double-click the board)',
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M3.5 3.5h9M8 3.5v9" />
+          </svg>,
+        )}
+        {toolButton('eraser', 'Eraser tool', 'Eraser — E', <Eraser size={15} strokeWidth={1.55} />)}
         {board.drawings.length > 0 && (
           <button type="button" title="Undo last drawing — ⌘Z" aria-label="Undo drawing" onClick={props.undoDrawing}>
-            <Undo2 size={15} />
+            <Undo2 size={15} strokeWidth={1.55} />
           </button>
         )}
         {showStyle && (
@@ -1251,7 +1263,33 @@ function BoardFlow(props: CanvasProps) {
       )}
 
       {isEmpty && (
-        <p className="hint">Right-click to add a card · drag any card into a thread to reference it · pin any card to the viewport</p>
+        <div className="canvas-empty-cta">
+          <div className="empty-board-mark" aria-hidden="true">
+            <Layers size={20} />
+          </div>
+          <p className="empty-board-title">Start building on your board</p>
+          <p className="hint">
+            <span className="hint-seg">Right-click to add a card</span>
+            <span className="hint-dot" aria-hidden="true">·</span>
+            <span className="hint-seg">drag any card into a thread to reference it</span>
+            <span className="hint-dot" aria-hidden="true">·</span>
+            <span className="hint-seg">pin any card to the viewport</span>
+          </p>
+          <div className="empty-board-actions">
+            <button type="button" className="empty-cta-btn primary" onClick={() => props.addCardAt('thread', { x: 160, y: 120 })}>
+              <MessageSquarePlus size={14} />
+              <span>New thread</span>
+            </button>
+            <button type="button" className="empty-cta-btn" onClick={() => props.addCardAt('doc', { x: 160, y: 120 })}>
+              <FilePlus2 size={14} />
+              <span>New doc</span>
+            </button>
+            <button type="button" className="empty-cta-btn" onClick={() => props.openFileDialog({ x: 160, y: 120 })}>
+              <FolderOpen size={14} />
+              <span>Open file…</span>
+            </button>
+          </div>
+        </div>
       )}
       {dropActive && <div className="drop-overlay">Drop onto the board</div>}
     </div>

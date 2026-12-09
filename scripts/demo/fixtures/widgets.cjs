@@ -47,14 +47,21 @@ setInterval(load, 1200)
 
 // Deploy status, read from the file the project's deploy script writes; the button runs that script.
 const DEPLOY_WIDGET = `<style>${BASE_CSS}
-.state { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 700; margin: 2px 0 6px; }
-.dot { width: 12px; height: 12px; border-radius: 50%; background: var(--success); box-shadow: 0 0 0 4px color-mix(in srgb, var(--success) 25%, transparent); }
-.building .dot { background: var(--warning); box-shadow: 0 0 0 4px color-mix(in srgb, var(--warning) 25%, transparent); animation: pulse 1s infinite; }
+html { padding: 14px 16px; }
+.head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.head-left { display: flex; align-items: baseline; gap: 8px; }
+.head b { font-size: 13.5px; font-weight: 600; color: #f1f3f7; }
+.meta-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: #d7dbe4; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 20%, transparent); flex: none; }
+.building .dot { background: var(--warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 22%, transparent); animation: pulse 1s infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
-.row { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; }
+.sha { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; color: #a7adb9; font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,0.06); }
+.row { display: flex; align-items: center; justify-content: space-between; margin-top: 16px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.07); }
+button { padding: 6px 13px; border: 1px solid rgba(255,255,255,0.16); border-radius: 7px; font-size: 12.5px; font-weight: 560; color: #f3f5f9; background: #252732; cursor: pointer; transition: background 120ms ease, border-color 120ms ease; }
+button:hover:not(:disabled) { background: #2e3140; border-color: rgba(255,255,255,0.24); }
 </style>
-<div class="head"><b>Production</b><span class="muted">orbit.app</span></div>
-<div id="box"><div class="state"><span class="dot"></span><span id="state">Ready</span></div><div class="muted" id="detail"></div></div>
+<div class="head"><div class="head-left"><b>Production</b><span class="muted">orbit.app</span></div></div>
+<div id="box"><div class="meta-row"><span class="dot"></span><span id="state">Live on main</span><span class="sha" id="detail">a1c9e02</span></div></div>
 <div class="row"><span class="muted" id="when"></span><button id="go">Deploy</button></div>
 <script>
 async function poll() {
@@ -62,10 +69,10 @@ async function poll() {
   try { s = JSON.parse(await codeboard.fs.read('.deploy/status.json')) } catch {}
   const building = s.state === 'building'
   document.getElementById('box').className = building ? 'building' : ''
-  document.getElementById('state').textContent = building ? 'Building…' : 'Ready'
-  document.getElementById('detail').textContent = (building ? 'Deploying ' : 'Live · ') + s.commit
+  document.getElementById('state').textContent = building ? 'Building release…' : 'Live on main'
+  document.getElementById('detail').textContent = s.commit
   const mins = Math.round((Date.now() - s.at) / 60000)
-  document.getElementById('when').textContent = building ? 'started just now' : mins < 1 ? 'deployed just now' : 'deployed ' + mins + 'm ago'
+  document.getElementById('when').textContent = building ? 'Started just now' : mins < 1 ? 'Deployed just now' : 'Deployed ' + mins + 'm ago'
   codeboard.setStatus({ label: building ? 'Building' : 'Ready', tone: building ? 'warn' : 'ok' })
 }
 document.getElementById('go').onclick = async (e) => {

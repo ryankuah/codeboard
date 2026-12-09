@@ -51,12 +51,65 @@ function languageFor(ext: string): Extension {
   }
 }
 
-const theme = EditorView.theme({
-  '&': { height: '100%', fontSize: '12.5px', backgroundColor: 'var(--bg)' },
-  '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.55' },
-  '.cm-gutters': { backgroundColor: 'var(--bg)', borderRight: '1px solid var(--line)' },
-  '&.cm-focused': { outline: 'none' },
-})
+const theme = EditorView.theme(
+  {
+    '&': {
+      height: '100%',
+      fontSize: '12px',
+      backgroundColor: '#17181f !important',
+      color: '#e6e9f2',
+    },
+    '.cm-scroller': {
+      fontFamily: 'var(--mono)',
+      lineHeight: '1.66',
+      backgroundColor: '#17181f',
+      paddingBottom: '12px',
+      overflow: 'auto',
+    },
+    '.cm-content': {
+      padding: '10px 24px 12px 10px',
+      caretColor: 'var(--orange)',
+      filter: 'brightness(1.14) saturate(1.1)',
+    },
+    '.cm-gutters': {
+      backgroundColor: '#16171e !important',
+      color: 'rgba(255, 255, 255, 0.34)',
+      borderRight: '1px solid rgba(255, 255, 255, 0.065)',
+      paddingLeft: '2px',
+      paddingRight: '4px',
+    },
+    '.cm-lineNumbers .cm-gutterElement': {
+      padding: '0 8px 0 10px',
+      minWidth: '24px',
+    },
+    '.cm-foldGutter': {
+      width: '0px',
+      minWidth: '0',
+      overflow: 'hidden',
+      transition: 'width 120ms ease',
+    },
+    '.cm-gutters:hover .cm-foldGutter': {
+      width: '12px',
+    },
+    '.cm-foldGutter .cm-gutterElement': {
+      padding: '0',
+      opacity: '0',
+      transition: 'opacity 120ms ease',
+    },
+    '.cm-gutters:hover .cm-foldGutter .cm-gutterElement': {
+      opacity: '0.85',
+    },
+    '.cm-activeLine': {
+      backgroundColor: 'rgba(255, 255, 255, 0.035)',
+    },
+    '.cm-activeLineGutter': {
+      backgroundColor: 'rgba(255, 255, 255, 0.045)',
+      color: '#aeb2c0',
+    },
+    '&.cm-focused': { outline: 'none' },
+  },
+  { dark: true },
+)
 
 export function CodeEditor({
   value,

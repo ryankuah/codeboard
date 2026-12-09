@@ -119,7 +119,7 @@ export function Sidebar(props: {
       <div className="rail drag" />
       <div className="brand">
         <span className="brandicon">
-          <Network size={16} />
+          <Network size={13} />
         </span>
         <span>Codeboard</span>
       </div>

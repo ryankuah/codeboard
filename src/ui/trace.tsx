@@ -78,7 +78,7 @@ function ReasoningRow({ item, boardId, codebasePath }: { item: Extract<TraceItem
   const preview = item.text.replace(/\s+/g, ' ').trim()
   const html = useMemo(() => (open ? markdownToHtml(item.text) : ''), [open, item.text])
   return (
-    <div className="trace-row">
+    <div className="trace-row reasoning">
       <button type="button" className="trace-line" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <span className="trace-icon">
           <Brain size={13} />
@@ -95,6 +95,25 @@ function ReasoningRow({ item, boardId, codebasePath }: { item: Extract<TraceItem
       )}
     </div>
   )
+}
+
+function renderToolSummary(category: ToolCategory, summary: string) {
+  if (category === 'command') {
+    return (
+      <>
+        <span className="trace-verb">Run</span> <span className="trace-target mono">{summary}</span>
+      </>
+    )
+  }
+  const m = summary.match(/^(Read|Search|Edit|Write|Open|List|Delete|Create|Fetch|Browse|Inspect)\s+(.+)$/)
+  if (m) {
+    return (
+      <>
+        <span className="trace-verb">{m[1]}</span> <span className="trace-target mono">{m[2]}</span>
+      </>
+    )
+  }
+  return summary
 }
 
 function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
@@ -114,10 +133,10 @@ function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
         onClick={() => expandable && setOpen((v) => !v)}
       >
         <span className="trace-icon">{isBusy ? <Loader2 size={13} className="spin" /> : categoryIcon(item.category)}</span>
-        <span className="trace-label">{summary}</span>
+        <span className="trace-label">{renderToolSummary(item.category, summary)}</span>
         {showExitBadge && <span className="trace-exit-badge">exit {item.exitCode}</span>}
         {isError && !showExitBadge && <XCircle size={12} className="trace-err-icon" />}
-        {expandable && <span className="trace-chevron">{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>}
+        <span className="trace-chevron">{expandable ? (open ? <ChevronDown size={12} /> : <ChevronRight size={12} />) : null}</span>
       </button>
       {open && expandable && (
         <div className="trace-details trace-tool-body nodrag nowheel">
@@ -145,7 +164,9 @@ function FileChangeRow({ item }: { item: Extract<TraceItem, { kind: 'fileChange'
         onClick={() => expandable && setOpen((v) => !v)}
       >
         <span className="trace-icon">{isBusy ? <Loader2 size={13} className="spin" /> : <SquarePen size={13} />}</span>
-        <span className="trace-label mono">{item.path}</span>
+        <span className="trace-label">
+          <span className="trace-verb">Edit</span> <span className="trace-target mono">{item.path}</span>
+        </span>
         {(item.additions || item.deletions) ? (
           <span className="trace-diff-stats">
             {item.additions ? <span className="add">+{item.additions}</span> : null}
@@ -541,7 +562,7 @@ export function MessageTrace({
           <span className="trace-turn-left">
             {workItems.length > 0 && (expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
             <span>{foldLabel}</span>
-            {workItems.length > 0 && !expanded && (
+            {workItems.length > 0 && (
               <span className="trace-step-count">
                 · {workItems.length} step{workItems.length === 1 ? '' : 's'}
               </span>

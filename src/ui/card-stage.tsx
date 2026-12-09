@@ -16,11 +16,13 @@ import {
   Bug,
   FilePlus2,
   GitBranch,
+  Layers,
   Loader2,
   Lock,
   MapPin,
   Maximize2,
   MessageSquarePlus,
+  MoreHorizontal,
   PanelRight,
   Pin,
   Terminal,
@@ -29,6 +31,7 @@ import {
   X,
 } from 'lucide-react'
 import { getCardCore } from '../core/cards'
+import { extOf } from '../core/files'
 import type { Board, Card, MessageRef } from '../core/model'
 import {
   cardKind,
@@ -272,7 +275,6 @@ const FloatingSubcardBar = memo(function FloatingSubcardBar({
         {!childrenCards.length && <span className="subbar-empty">No subcards</span>}
       </div>
 
-      <span className="subbar-sep" />
       <div className="subbar-add">
         <button
           type="button"
@@ -333,6 +335,7 @@ type CardShellProps = {
   active: boolean
   isPickedUp: boolean
   isSplitChild: boolean
+  splitFlushBottom: boolean
   isDraggingSelf: boolean
   isCanvasDragging: boolean
   dropTargetKind: 'attach' | 'reference' | null
@@ -369,6 +372,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
     active,
     isPickedUp,
     isSplitChild,
+    splitFlushBottom,
     isDraggingSelf,
     isCanvasDragging,
     dropTargetKind,
@@ -404,6 +408,8 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
   const HeaderActions = uiSpec?.HeaderActions
   const isThread = kind === 'thread'
   const isFork = isThread && Boolean(threadPropsOf(card).forkOf)
+  const fileProp = (card.props as { file?: string } | undefined)?.file
+  const codeExt = (kind === 'code' || kind === 'doc') && fileProp && !card.title.includes('.') ? extOf(fileProp).replace(/^\./, '').toUpperCase() : ''
   const isLocked = Boolean(card.lockedToParent)
   const icon = isFork ? <GitBranch size={13} className="item-icon fork" /> : renderCardIcon(kind, 13)
   const childrenCards = useMemo(() => childrenOf(board, card.id), [board, card.id])
@@ -480,7 +486,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
       }}
     >
       <div
-        className={`rf-card${isThread ? ' rf-thread-card' : ' rf-artifact-card'} kind-${kind}${isFork ? ' is-fork' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}${height ? ' sized' : ''}${hasOpenSplitChild ? ' has-split-child' : ''}${isSplitChild ? ' split-child-card' : ''}${isPickedUp ? ' picked-up-card' : ''}${dropTargetKind === 'reference' ? ' drop-ref-target' : ''}${dropTargetKind === 'attach' ? ' drop-attach-target' : ''}`}
+        className={`rf-card${isThread ? ' rf-thread-card' : ' rf-artifact-card'} kind-${kind}${isFork ? ' is-fork' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}${height ? ' sized' : ''}${hasOpenSplitChild ? ' has-split-child' : ''}${hasOpenSplitChild && splitFlushBottom ? ' split-flush-bottom' : ''}${isSplitChild ? ' split-child-card' : ''}${isPickedUp ? ' picked-up-card' : ''}${dropTargetKind === 'reference' ? ' drop-ref-target' : ''}${dropTargetKind === 'attach' ? ' drop-attach-target' : ''}`}
         aria-label={isFork ? `Fork: ${card.title}` : `${coreSpec.label}: ${card.title}`}
         data-frame-id={card.id}
         data-card-kind={kind}
@@ -527,6 +533,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               <span className="rf-card-title">
                 {icon}
                 <span>{card.title}</span>
+                {codeExt && <span className="card-ext-badge">{codeExt}</span>}
                 {card.statusBadge?.label && (
                   <span className={`card-status-badge tone-${card.statusBadge.tone ?? 'neutral'}`}>
                     {card.statusBadge.label}
@@ -562,21 +569,21 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                 />
               )}
 
-              <button
-                type="button"
-                className={`iconbtn sidebar-toggle-btn${subbarOpen || hasOpenSplitChild ? ' on' : ''}`}
-                aria-pressed={subbarOpen}
-                aria-label={`Toggle sidebar for ${card.title}`}
-                title={subbarOpen ? 'Hide subcards bar' : 'Show attached subcards'}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  actions.toggleSidebar(card.id)
-                }}
-              >
-                <PanelRight size={13} />
-                {childrenCards.length > 0 && <span className="sidebar-count">{childrenCards.length}</span>}
-                {childBusy && !hasOpenSplitChild && <span className="sidebar-live-dot" />}
-              </button>
+              {childrenCards.length === 0 && (
+                <button
+                  type="button"
+                  className={`iconbtn card-head-hover-action sidebar-toggle-btn${subbarOpen || hasOpenSplitChild ? ' on' : ''}`}
+                  aria-pressed={subbarOpen}
+                  aria-label={`Toggle sidebar for ${card.title}`}
+                  title={subbarOpen ? 'Hide subcards bar' : 'Show attached subcards'}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    actions.toggleSidebar(card.id)
+                  }}
+                >
+                  <PanelRight size={13} />
+                </button>
+              )}
 
               {!isLocked &&
                 (isPickedUp ? (
@@ -610,7 +617,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                 ) : (
                   <button
                     type="button"
-                    className="iconbtn"
+                    className="iconbtn card-head-hover-action"
                     aria-label={`Pick up ${card.title}`}
                     title="Pick up to viewport (pin while panning, then place anywhere)"
                     onClick={(e) => {
@@ -627,7 +634,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                   {!isLocked && (
                     <button
                       type="button"
-                      className="iconbtn"
+                      className="iconbtn card-head-hover-action"
                       aria-label={`Make ${card.title} main`}
                       title="Make main: swap places with the parent card"
                       onClick={(e) => {
@@ -641,7 +648,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                   {!isLocked && (
                     <button
                       type="button"
-                      className="iconbtn"
+                      className="iconbtn card-head-hover-action"
                       aria-label={`Promote ${card.title} to board`}
                       title="Detach to standalone board card"
                       onClick={(e) => {
@@ -658,7 +665,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                   )}
                   <button
                     type="button"
-                    className="iconbtn"
+                    className="iconbtn split-close-btn"
                     aria-label={`Close ${card.title} pane`}
                     title="Hide attached panel"
                     onClick={(e) => {
@@ -674,7 +681,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               {!isSplitChild && isThread && (
                 <button
                   type="button"
-                  className="iconbtn"
+                  className="iconbtn card-head-hover-action"
                   aria-label={`Archive ${card.title}`}
                   title="Archive (restore from Archived in project sidebar)"
                   onClick={(e) => {
@@ -689,7 +696,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               {!isSplitChild && !isThread && (
                 <button
                   type="button"
-                  className="iconbtn"
+                  className="iconbtn card-head-hover-action"
                   aria-label={`Delete ${card.title}`}
                   title={coreSpec.deleteLabel.replace(/…$/, '')}
                   onClick={(e) => {
@@ -704,7 +711,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               {!isPickedUp && !isSplitChild && (
                 <button
                   type="button"
-                  className="iconbtn"
+                  className="iconbtn card-head-hover-action"
                   aria-label={`Open ${card.title}`}
                   title="Zoom to fit"
                   onClick={(e) => {
@@ -715,6 +722,45 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                   <Maximize2 size={13} />
                 </button>
               )}
+
+              {childrenCards.length > 0 && (
+                <>
+                  <span className="card-head-sep card-head-hover-action" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className={`iconbtn sidebar-toggle-btn has-subcards${subbarOpen ? ' on' : ''}`}
+                    aria-pressed={subbarOpen}
+                    aria-label={`Toggle sidebar for ${card.title}`}
+                    title={subbarOpen ? 'Hide subcards bar' : 'Show attached subcards'}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      actions.toggleSidebar(card.id)
+                    }}
+                  >
+                    {childrenCards.some((k) => k.kind === 'thread' && Boolean(threadPropsOf(k).forkOf)) ? (
+                      <GitBranch size={12} />
+                    ) : (
+                      <Layers size={12} />
+                    )}
+                    <span className="sidebar-count">{childrenCards.length}</span>
+                    {childBusy && !hasOpenSplitChild && <span className="sidebar-live-dot" />}
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                className="iconbtn card-more-btn"
+                aria-label={`More actions for ${card.title}`}
+                title="Card actions"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  const r = e.currentTarget.getBoundingClientRect()
+                  onContextMenu(card.id, r.left, r.bottom + 4)
+                }}
+              >
+                <MoreHorizontal size={14} />
+              </button>
             </span>
           </header>
 
@@ -915,7 +961,8 @@ export function CardStage(props: CardStageProps) {
       }
       if (!c.parentId) {
         const r = rootRect(c)
-        return (out[c.id] = { mode: 'canvas', x: r.x, y: r.y, w: r.w, h: r.h, zIndex: draggingId === c.id ? 90 : r.z, visible: true })
+        const baseZ = draggingId === c.id ? 90 : r.z + (selectedIds.has(c.id) ? 2 : 0)
+        return (out[c.id] = { mode: 'canvas', x: r.x, y: r.y, w: r.w, h: r.h, zIndex: baseZ, visible: true })
       }
       const parent = byId.get(c.parentId)
       const childLive = liveSize[c.id]
@@ -923,8 +970,8 @@ export function CardStage(props: CardStageProps) {
       if (!parent) return (out[c.id] = hidden(childW))
       const pr = place(parent, depth + 1)
       const parentH = pr.h ?? measuredHeights[parent.id] ?? 480
-      // Each panel keeps its own height (`cardH`), defaulting to its parent's height until resized.
-      const childH = childLive?.h ?? c.cardH ?? Math.max(340, parentH)
+      // Attached panels share their parent's exact height until resized, forming a clean unified split pane.
+      const childH = childLive?.h ?? c.cardH ?? parentH
       if (!pr.visible || parent.activeChildId !== c.id) return (out[c.id] = hidden(childW, childH))
       const childDrag = dragPos[c.id]
       const picked = pr.mode === 'picked' || pr.mode === 'child-picked'
@@ -934,13 +981,13 @@ export function CardStage(props: CardStageProps) {
         y: childDrag ? childDrag.y : pr.y,
         w: childW,
         h: childH,
-        zIndex: draggingId === c.id ? 95 : picked ? pr.zIndex + (pr.mode === 'picked' ? 1 : 0) : treeZ(c) + 1,
+        zIndex: draggingId === c.id ? 95 : picked ? pr.zIndex + (pr.mode === 'picked' ? 1 : 0) : treeZ(c) + (selectedIds.has(c.id) ? 2 : 1),
         visible: true,
       })
     }
     for (const c of liveCards) place(c)
     return out
-  }, [liveCards, board, pickedUp, liveSize, dragPos, draggingId, measuredHeights, normalizedGroupZ])
+  }, [liveCards, board, pickedUp, liveSize, dragPos, draggingId, measuredHeights, normalizedGroupZ, selectedIds])
 
   const placementsRef = useRef(placements)
   placementsRef.current = placements
@@ -1270,6 +1317,11 @@ export function CardStage(props: CardStageProps) {
           const pl = placements[card.id]
           const isPicked = Boolean(pickedUp[card.id])
           const isSplitChild = Boolean(card.parentId) && !isPicked
+          const openChild = card.activeChildId ? cardOf(board, card.activeChildId) : undefined
+          const openChildPl = openChild && !openChild.archived && !pickedUp[openChild.id] ? placements[openChild.id] : undefined
+          const selfH = pl.h ?? measuredHeights[card.id]
+          const childH = openChildPl ? (openChildPl.h ?? measuredHeights[openChild!.id]) : undefined
+          const splitFlushBottom = Boolean(openChildPl && selfH && childH && Math.abs(childH - selfH) <= 6)
           const dropTargetKind = dropIntent?.targetId === card.id ? dropIntent.kind : null
           return (
             <CardShell
@@ -1285,6 +1337,7 @@ export function CardStage(props: CardStageProps) {
               active={soleSelected === card.id}
               isPickedUp={isPicked}
               isSplitChild={isSplitChild}
+              splitFlushBottom={splitFlushBottom}
               isDraggingSelf={draggingId === card.id}
               isCanvasDragging={isCanvasDragging}
               dropTargetKind={dropTargetKind}

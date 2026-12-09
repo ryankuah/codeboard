@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronUp, KeyRound, Plus, RefreshCw, Search, Settings2, Smartphone, Star, Trash2 } from 'lucide-react'
+import { Check, ChevronDown, ChevronUp, KeyRound, Plus, RefreshCw, Search, Settings2, Smartphone, Star, Trash2 } from 'lucide-react'
 import { PROVIDER_DEFAULTS, THINKING_OPTIONS } from '../core/connections'
 import type { Connection, ProviderKind, ProviderModel, ProviderStatus, ThinkingLevel } from '../core/connections'
 import { boardStore } from './bridge'
@@ -347,6 +347,7 @@ export function ComposerAgentControls({
         <span className="model-trigger-name">{triggerModelName}</span>
         {triggerEffort && <span className="model-trigger-effort">{triggerEffort}</span>}
         {installed === false && <span className="dot amber" title={`${PROVIDER_DEFAULTS[active.provider].label} CLI not found`} />}
+        <ChevronDown size={12} className="model-trigger-caret" />
       </button>
 
       {open &&
@@ -710,15 +711,17 @@ export function ConnectionsModal({
   return (
     <div className="settings-shell">
       <div className="settings-tabs" role="tablist" aria-label="Settings sections">
-        <button type="button" role="tab" aria-selected={section === 'providers'} className={section === 'providers' ? 'on' : ''} onClick={() => setSection('providers')}>
-          <Settings2 size={13} /> Providers
-        </button>
-        <button type="button" role="tab" aria-selected={section === 'secrets'} className={section === 'secrets' ? 'on' : ''} onClick={() => setSection('secrets')}>
-          <KeyRound size={13} /> Secrets
-        </button>
-        <button type="button" role="tab" aria-selected={section === 'devices'} className={section === 'devices' ? 'on' : ''} onClick={() => setSection('devices')}>
-          <Smartphone size={13} /> Devices
-        </button>
+        <div className="settings-tab-group">
+          <button type="button" role="tab" aria-selected={section === 'providers'} className={section === 'providers' ? 'on' : ''} onClick={() => setSection('providers')}>
+            <Settings2 size={13} /> Providers
+          </button>
+          <button type="button" role="tab" aria-selected={section === 'secrets'} className={section === 'secrets' ? 'on' : ''} onClick={() => setSection('secrets')}>
+            <KeyRound size={13} /> Secrets
+          </button>
+          <button type="button" role="tab" aria-selected={section === 'devices'} className={section === 'devices' ? 'on' : ''} onClick={() => setSection('devices')}>
+            <Smartphone size={13} /> Devices
+          </button>
+        </div>
         {section === 'providers' && onRefresh && (
           <button type="button" className="settings-refresh-btn" onClick={() => void triggerRefresh()} disabled={refreshing} title="Check installed CLIs, versions, and sign-in status">
             <RefreshCw size={12} className={refreshing ? 'spin' : ''} />
@@ -983,7 +986,7 @@ export function ConnectionsModal({
                     {c && allModels.length > 0 && (
                       <div className="prov-models-section">
                         <div className="prov-models-head">
-                          <span>Models ({allModels.length})</span>
+                          <span>Models · {allModels.length}</span>
                           {allModels.length > 6 && (
                             <input
                               type="text"
@@ -997,21 +1000,24 @@ export function ConnectionsModal({
                         <div className="prov-models-list">
                           {filteredModels.map((m) => {
                             const isFav = favorites.includes(favKey(c.id, m.id))
+                            const isDefault = c.model ? c.model === m.id : Boolean(m.isDefault)
                             const visible = !hiddenSet.has(m.id)
                             return (
                               <div key={m.id} className="prov-model-row">
+                                <span className="prov-model-name">
+                                  <strong>{m.name}</strong>
+                                  {m.name !== m.id && <small className="mono">{m.id}</small>}
+                                  {isDefault && <span className="prov-default-tag">Default</span>}
+                                </span>
                                 <button
                                   type="button"
                                   className={`prov-star${isFav ? ' on' : ''}`}
                                   aria-label={isFav ? `Unstar ${m.name}` : `Star ${m.name}`}
+                                  title={isFav ? 'Remove from favorites' : 'Pin to favorites'}
                                   onClick={() => toggleFav(c.id, m.id)}
                                 >
                                   <Star size={12} fill={isFav ? 'currentColor' : 'none'} />
                                 </button>
-                                <span className="prov-model-name">
-                                  <strong>{m.name}</strong>
-                                  {m.name !== m.id && <small className="mono">{m.id}</small>}
-                                </span>
                                 <button
                                   type="button"
                                   role="switch"

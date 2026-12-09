@@ -1,6 +1,6 @@
 // App shell: the project sidebar (unified card tree + archive), the infinite board, settings, menus and dialogs.
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { FolderPlus, Loader2, Plus, Settings, X } from 'lucide-react'
+import { FolderPlus, Loader2, PanelLeft, Plus, Scan, Settings, X } from 'lucide-react'
 import {
   addCard,
   addDrawing,
@@ -1066,36 +1066,58 @@ export function App() {
     </div>
   )
 
+  const [sidebarManual, setSidebarManual] = useState<boolean | null>(null)
+  const [narrowWindow, setNarrowWindow] = useState(() => (typeof window !== 'undefined' ? window.innerWidth <= 1060 : false))
+  useEffect(() => {
+    const onResize = () => setNarrowWindow(window.innerWidth <= 1060)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const sidebarOpen = sidebarManual ?? !narrowWindow
+
   const focusedCard = board && focus ? cardOf(board, focus.id) : undefined
+  const activeCardCount = board ? board.cards.filter((c) => !c.archived).length : 0
 
   return (
-    <div className="shell">
-      <Sidebar
-        projects={snap.projects}
-        boards={snap.boards}
-        activeId={projectId}
-        focusId={focus?.id ?? null}
-        busy={busy}
-        openProjectBoard={(id) => {
-          void store.open(id)
-          unfocus()
-        }}
-        openSidebarFrame={(pid, cardId) => {
-          void store.open(pid).then(() => focusFrame(cardId, undefined, pid))
-        }}
-        restoreArchived={(pid, cardId) => {
-          store.commit(pid, (b) => restoreCard(b, cardId))
-          void store.open(pid).then(() => focusFrame(cardId, undefined, pid))
-        }}
-        deleteArchived={deleteCardConfirmed}
-        newProject={openAddProjectDialog}
-        projectMenu={projectMenu}
-        footer={sideFooter}
-      />
+    <div className={`shell${sidebarOpen ? '' : ' sidebar-collapsed'}`}>
+      {sidebarOpen && (
+        <Sidebar
+          projects={snap.projects}
+          boards={snap.boards}
+          activeId={projectId}
+          focusId={focus?.id ?? null}
+          busy={busy}
+          openProjectBoard={(id) => {
+            void store.open(id)
+            unfocus()
+          }}
+          openSidebarFrame={(pid, cardId) => {
+            void store.open(pid).then(() => focusFrame(cardId, undefined, pid))
+          }}
+          restoreArchived={(pid, cardId) => {
+            store.commit(pid, (b) => restoreCard(b, cardId))
+            void store.open(pid).then(() => focusFrame(cardId, undefined, pid))
+          }}
+          deleteArchived={deleteCardConfirmed}
+          newProject={openAddProjectDialog}
+          projectMenu={projectMenu}
+          footer={sideFooter}
+        />
+      )}
 
       <main className="center">
         <div className="dragstrip drag" />
         <header className="crumbs">
+          <button
+            type="button"
+            className="iconbtn crumb-sidebar-btn"
+            aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            title={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            aria-pressed={sidebarOpen}
+            onClick={() => setSidebarManual((prev) => !(prev ?? !narrowWindow))}
+          >
+            <PanelLeft size={15} />
+          </button>
           {focusedCard ? (
             <>
               <button
@@ -1135,6 +1157,26 @@ export function App() {
                 <X size={12} />
               </button>
             </span>
+          )}
+          {board && activeCardCount > 0 && (
+            <div className="crumb-actions">
+              <span className="crumb-pill">
+                {activeCardCount} {activeCardCount === 1 ? 'card' : 'cards'}
+              </span>
+              <button
+                type="button"
+                className="crumb-action-btn"
+                title="Fit all cards in view"
+                aria-label="Fit board"
+                onClick={() => {
+                  const cam = (window as unknown as { __codeboardCamera?: { fit(ids: string[], opts?: object): void } }).__codeboardCamera
+                  cam?.fit([], { padding: 36, top: 32, bottom: 76, duration: 320 })
+                }}
+              >
+                <Scan size={12} />
+                <span>Fit</span>
+              </button>
+            </div>
           )}
         </header>
         <div className="stage">
