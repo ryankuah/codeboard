@@ -665,7 +665,7 @@ const ops = {
     }
     return { ok: true }
   },
-  /** Live widgets fetch through here (no CORS limits; host-locked {{secret:NAME}} substitution, not advertised yet). */
+  /** Live widgets fetch through here (no CORS limits; host-locked {{secret:NAME}} substitution via Settings -> Secrets). */
   async proxyFetch({ url, method = 'GET', headers = {}, body, projectId } = {}) {
     let parsed
     try {

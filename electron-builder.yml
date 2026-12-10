@@ -26,6 +26,7 @@ publish:
   repo: codeboard
 mac:
   category: public.app-category.productivity
+  minimumSystemVersion: '13.0'
   icon: build/icon.png
   forceCodeSigning: true
   notarize: true
