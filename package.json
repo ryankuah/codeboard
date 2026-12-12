@@ -1,7 +1,7 @@
 {
   "name": "codeboard",
   "productName": "Codeboard",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Coding agents on an infinite macOS canvas, not a scrolling chat.",
   "private": true,
   "type": "module",
