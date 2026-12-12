@@ -2,6 +2,7 @@
 // plain text and video URLs. Works in the browser and in Node (unit tests) without a DOM.
 import { Lexer } from 'marked'
 import type { Token, Tokens } from 'marked'
+import { cardIdFromLink, cardLink } from './links.ts'
 
 const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|ogv)$/i
 const HTML_EXT_RE = /\.html?$/i
@@ -121,6 +122,8 @@ function renderInlineTokensToHtml(tokens: Token[] | undefined): string {
           const inner = renderInlineTokensToHtml(link.tokens) || escapeHtml(decodeHtmlEntities(link.text))
           const sectionId = sectionIdFromHref(link.href)
           if (sectionId) return sectionLink(sectionId, inner)
+          const cardId = cardIdFromLink(link.href)
+          if (cardId) return `<a href="${escapeAttr(cardLink(cardId))}" data-card-link="${escapeAttr(cardId)}">${inner}</a>`
           if (/^https?:\/\//i.test(link.href)) {
             return `<a href="${escapeAttr(link.href)}" data-web-link="true">${inner}</a>`
           }

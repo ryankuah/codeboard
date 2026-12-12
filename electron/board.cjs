@@ -372,10 +372,13 @@ const ops = {
   },
   async pickMedia() {
     const result = await dialog.showOpenDialog({
-      title: 'Add images or videos',
+      title: 'Add images, video or audio',
       properties: ['openFile', 'multiSelections'],
       filters: [
-        { name: 'Images & Videos', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'mp4', 'webm', 'mov', 'm4v', 'ogv'] },
+        {
+          name: 'Images, video & audio',
+          extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'mp4', 'webm', 'mov', 'm4v', 'ogv', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac'],
+        },
       ],
     })
     if (result.canceled || !result.filePaths.length) return []

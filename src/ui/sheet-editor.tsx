@@ -48,6 +48,35 @@ function a1ToRange(a1: string): Range | undefined {
 
 const rangeToA1 = (r: Range) => `${colName(r.startColumn)}${r.startRow + 1}:${colName(r.endColumn)}${r.endRow + 1}`
 
+/**
+ * Univer places its popups (formula suggestions, dropdowns) with `position: fixed` at screen coordinates, inside a
+ * portal element it renders in its own layout. On the board that element sits in a CSS-transformed card, which makes
+ * the card the popups' containing block, so they land offset by the card's position (and scaled by the board zoom).
+ * Univer finds the portal by id, so an element with the same id placed first in <body> receives them instead, in
+ * plain screen coordinates. Returns a function that removes it.
+ */
+function hoistPopupRoot(host: HTMLElement): () => void {
+  let twin: HTMLDivElement | null = null
+  const hoist = () => {
+    const inner = host.querySelector<HTMLElement>('[id^="univer-popup-portal"]')
+    if (!inner) return false
+    twin = document.createElement('div')
+    twin.id = inner.id
+    twin.className = 'univer-popup-root'
+    document.body.prepend(twin)
+    return true
+  }
+  if (hoist()) return () => twin?.remove()
+  const watch = new MutationObserver(() => {
+    if (hoist()) watch.disconnect()
+  })
+  watch.observe(host, { childList: true, subtree: true })
+  return () => {
+    watch.disconnect()
+    twin?.remove()
+  }
+}
+
 /** File shape → Univer workbook. */
 function toWorkbook(data: SheetData, id: string): UWorkbook {
   const sheets: Record<string, USheet> = {}
@@ -128,11 +157,20 @@ function changesFile(id: string): boolean {
   return id.startsWith('sheet.mutation.') && !/auto-height|row-height|gridlines|theme-style|hidden|visible|default-style/.test(id)
 }
 
+/** What a drop can do to the open grid. */
+export type SheetApi = {
+  /** Write rows of cells starting at the selected cell (A1 if none). Numbers stay numbers. */
+  insertCells(rows: string[][]): boolean
+}
+
+const cellValue = (s: string): string | number => (/^-?\d+(\.\d+)?$/.test(s.trim()) && s.trim().length < 16 ? Number(s.trim()) : s)
+
 export default function SheetEditor({
   data,
   version,
   editable,
   onChange,
+  onApi,
 }: {
   data: SheetData
   /** Bumps when the file was reloaded from disk: the grid is rebuilt from `data`. */
@@ -140,6 +178,8 @@ export default function SheetEditor({
   editable: boolean
   /** Called on every edit with a function that reads the grid back into the file shape. */
   onChange(read: () => SheetData): void
+  /** The grid's insert API while it's open (null once closed). */
+  onApi?(api: SheetApi | null): void
 }) {
   const host = useRef<HTMLDivElement>(null)
   const apiRef = useRef<FUniver | null>(null)
@@ -147,6 +187,8 @@ export default function SheetEditor({
   const applying = useRef(false)
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
+  const onApiRef = useRef(onApi)
+  onApiRef.current = onApi
   const latest = useRef({ data, editable })
   latest.current = { data, editable }
   // The grid as last read back, and whether it was edited since. A save can still be waiting when the grid closes (one
@@ -186,13 +228,41 @@ export default function SheetEditor({
     })
     apiRef.current = univerAPI
     load(univerAPI)
+    onApiRef.current?.({
+      insertCells(rows) {
+        const wb = apiRef.current?.getActiveWorkbook()
+        const sheet = wb?.getActiveSheet()
+        const width = Math.max(0, ...rows.map((r) => r.length))
+        if (!wb || !sheet || !rows.length || !width) return false
+        const cell = sheet.getSelection()?.getCurrentCell()
+        const startRow = Math.max(0, cell?.actualRow ?? 0)
+        const startCol = Math.max(0, cell?.actualColumn ?? 0)
+        const values = rows.map((r) => Array.from({ length: width }, (_, i) => cellValue(r[i] ?? '')))
+        // A card that isn't active shows a read-only grid: the drop is an edit, so it's let through for this write.
+        const was = latest.current.editable
+        if (!was) wb.setEditable(true)
+        try {
+          const needRows = startRow + rows.length - sheet.getMaxRows()
+          if (needRows > 0) sheet.insertRowsAfter(sheet.getMaxRows() - 1, needRows)
+          const needCols = startCol + width - sheet.getMaxColumns()
+          if (needCols > 0) sheet.insertColumnsAfter(sheet.getMaxColumns() - 1, needCols)
+          sheet.getRange(startRow, startCol, rows.length, width).setValues(values)
+        } finally {
+          if (!was) wb.setEditable(false)
+        }
+        return true
+      },
+    })
+    const unhoistPopups = hoistPopupRoot(host.current!)
     const sub = univerAPI.addEvent(univerAPI.Event.CommandExecuted, (ev) => {
       if (applying.current || ev.type !== CommandType.MUTATION || !changesFile(ev.id)) return
       unread.current = true
       onChangeRef.current(read)
     })
     return () => {
+      onApiRef.current?.(null)
       sub.dispose()
+      unhoistPopups()
       if (unread.current) read()
       apiRef.current = null
       unitRef.current = ''

@@ -90,7 +90,7 @@ Then set up Codeboard:
 4. Click **New thread** (or right-click empty canvas space and choose **Thread**), then try *"Summarize this repo and create a doc card with the architecture"* to watch the live trace run and a new card appear beside it.
 
 > [!NOTE]
-> Codeboard is in early development and ships for **macOS 13+ only for now** (Apple Silicon and Intel). Optional cards use local tools when installed: **Xcode** for iOS Simulators, **Android SDK** for Android Emulators, and **LibreOffice** for `.pptx` previews. If a CLI isn't detected or sign-in fails, see [FAQ & troubleshooting](docs/reference.md#faq).
+> Codeboard is in early development and ships for **macOS 13+ only for now** (Apple Silicon and Intel). Optional cards use local tools when installed: **Xcode** for iOS Simulators and the **Android SDK** for Android Emulators. If a CLI isn't detected or sign-in fails, see [FAQ & troubleshooting](docs/reference.md#faq).
 
 <details>
 <summary><strong>Run from source</strong></summary>

@@ -386,7 +386,7 @@ const ops = {
     return { ok: true }
   },
 
-  requestOpenCard({ projectId, url, title, viewportPreset = 'desktop' }) {
+  requestOpenCard({ projectId, threadId, placement, near, url, title, viewportPreset = 'desktop' }) {
     const cleanUrl = String(url || '').trim()
     if (!cleanUrl || !isAllowedBrowserUrl(cleanUrl)) throw new Error('Only http:// and https:// URLs are allowed')
     const requestId = 'open-' + crypto.randomUUID().slice(0, 8)
@@ -412,6 +412,9 @@ const ops = {
         type: 'open-card',
         requestId,
         ...(projectId ? { projectId: String(projectId) } : {}),
+        ...(threadId ? { threadId: String(threadId) } : {}),
+        ...(placement === 'subcard' ? { placement: 'subcard' } : {}),
+        ...(near ? { near: String(near) } : {}),
         url: cleanUrl,
         title: title ? String(title) : undefined,
         viewportPreset: viewportPreset === 'mobile' ? 'mobile' : 'desktop',

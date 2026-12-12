@@ -49,7 +49,7 @@ function openWindow() {
     backgroundColor: '#141517',
     ...(process.platform === 'darwin' && {
       titleBarStyle: 'hiddenInset',
-      trafficLightPosition: { x: 18, y: 17 },
+      trafficLightPosition: { x: 16, y: 15 },
     }),
     webPreferences: {
       sandbox: true,
@@ -60,6 +60,11 @@ function openWindow() {
     },
   })
   attachBrowserWindowSecurity(window)
+  // Full screen hides the traffic lights, so the renderer drops the space it keeps for them.
+  const sendFullScreen = () => !window.isDestroyed() && window.webContents.send('window:fullscreen', window.isFullScreen())
+  window.on('enter-full-screen', sendFullScreen)
+  window.on('leave-full-screen', sendFullScreen)
+  window.webContents.on('did-finish-load', sendFullScreen)
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
   window.webContents.on('will-frame-navigate', (event) => {
@@ -101,10 +106,13 @@ const mcpBoardBridge = {
 const cardFiles = createCardFileService({
   dialog,
   shell,
-  cacheDir: path.join(app.getPath('userData'), 'previews'),
   emit: (payload) => sendToWindows('cardfiles:event', payload),
 })
-const browserMcp = createBrowserMcpServer(browserOps, { boardBridge: mcpBoardBridge, fileText: (args) => cardFiles.fileText(args) })
+const browserMcp = createBrowserMcpServer(browserOps, {
+  boardBridge: mcpBoardBridge,
+  fileText: (args) => cardFiles.fileText(args),
+  terminal: terminalOps,
+})
 const devices = createDeviceManager({
   stateDir: path.join(app.getPath('userData'), 'devices'),
   emit: (payload) => sendToWindows('devices:event', payload),

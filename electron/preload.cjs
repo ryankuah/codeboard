@@ -32,6 +32,11 @@ contextBridge.exposeInMainWorld('board', {
   },
 })
 
+contextBridge.exposeInMainWorld('codeboardWindow', {
+  platform: process.platform,
+  onFullScreen: subscribe('window:fullscreen'),
+})
+
 contextBridge.exposeInMainWorld('browser', eventBridge('browser'))
 contextBridge.exposeInMainWorld('terminal', eventBridge('terminal'))
 contextBridge.exposeInMainWorld('devices', eventBridge('devices'))

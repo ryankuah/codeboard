@@ -1,11 +1,16 @@
 // A chat column: the messages of one thread (or fork), reference chips, and its message box.
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowUp, Code2, FileText, GitBranch, MessageSquare, Paperclip, PenTool, X } from 'lucide-react'
+import { ArrowUp, Bot, Code2, FileText, GitBranch, Loader2, MessageSquare, Paperclip, PenTool, X } from 'lucide-react'
 import { htmlToPlainText, markdownBlocks, markdownToHtml } from '../core/html'
-import type { Board, Card, Message, MessageRef } from '../core/model'
-import { cardKind, deviceRefOf, isRunning, refCardKind, rootCards, threadPropsOf } from '../core/model'
+import type { Board, Card, Message, MessageRef, TaskStatus } from '../core/model'
+import { runningTasksOf } from '../core/tasks'
+import { cardKind, cardOf, deviceRefOf, extractCardLinks, isRunning, refCardKind, rootCards, threadPropsOf } from '../core/model'
+import { cardRefOf } from './card-ref'
 import { dragBlocks, overEmptyBoard } from './block-drag'
+import { dropTargetAt, onComposerDrop, setNativeDrag, showDropHint } from './drop-targets'
+import type { DropHit, DropPayload } from './drop-targets'
+import { classifyDropContent } from '../core/drag'
 import { renderCardIcon } from './card-registry'
 import { ComposerAgentControls } from './connections'
 import type { AgentControlProps } from './connections'
@@ -14,6 +19,18 @@ import { MessageTrace } from './trace'
 import type { RequestResponseHandler } from './trace'
 
 const EMPTY_FORKS: Card[] = []
+const TASK_DONE_WORD: Record<TaskStatus, string> = { running: 'is running', completed: 'finished', failed: 'failed', cancelled: 'was stopped' }
+
+/** Selected reply text as Markdown: a selection inside one code block stays a code block (so a terminal takes it). */
+function selectionMarkdown(sel: Selection): string {
+  const text = sel.toString().replace(/\n+$/, '')
+  const el = (n: Node | null) => (n instanceof Element ? n : n?.parentElement)
+  const pre = el(sel.anchorNode)?.closest('pre')
+  if (!text.trim() || !pre || pre !== el(sel.focusNode)?.closest('pre')) return ''
+  const lang = /language-([\w+-]+)/.exec(pre.querySelector('code')?.className ?? '')?.[1] ?? ''
+  const fence = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)))
+  return `${fence}${lang}\n${text}\n${fence}`
+}
 
 export function Markdown({ text, boardId, codebasePath, className = '' }: { text: string; boardId: string; codebasePath?: string; className?: string }) {
   const html = useMemo(() => markdownToHtml(text), [text])
@@ -182,6 +199,8 @@ const INTERACTIVE = 'a, button, input, textarea, select, video, iframe, summary,
 
 function Reply({
   m,
+  threadId,
+  board,
   boardId,
   codebasePath,
   actions,
@@ -190,6 +209,8 @@ function Reply({
   onPick,
 }: {
   m: Message
+  threadId: string
+  board?: Board
   boardId: string
   codebasePath?: string
   actions: ChatActions
@@ -200,6 +221,15 @@ function Reply({
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const { html, blocks } = useMemo(() => markdownBlocks(m.text), [m.text])
+  // Cards the agent made in this reply that are still on the board.
+  const createdCards = useMemo(
+    () => (m.createdCards ?? []).map((id) => (board ? cardOf(board, id) : undefined)).filter((c): c is Card => Boolean(c && !c.archived)),
+    [m.createdCards, board],
+  )
+  const openCard = (id: string) => {
+    const c = board ? cardOf(board, id) : undefined
+    actions.openRef?.(c ? cardRefOf(c) : { kind: 'card', id, title: '' })
+  }
   const [ring, setRing] = useState<{ top: number; height: number } | null>(null)
   // A drag ends with a click; it shouldn't pick whatever the pointer was let go over.
   const justDragged = useRef(false)
@@ -250,7 +280,7 @@ function Reply({
         />
         {m.text && (
           <div className="msg-body streaming">
-            <RichBody boardId={boardId} codebasePath={codebasePath} html={html} />
+            <RichBody boardId={boardId} codebasePath={codebasePath} html={html} onOpenCard={openCard} />
           </div>
         )}
       </div>
@@ -311,17 +341,28 @@ function Reply({
         onPointerDown={(e) => {
           if (!canLift(e) || !pick || !ref.current) return
           const quote = pick.md
+          // Over a card that takes it (a doc, a terminal, another thread…) it goes in there; over empty board it lands.
+          const payload: DropPayload = { kind: 'content', content: classifyDropContent(quote), fromThreadId: threadId }
+          let hit: DropHit | null = null
+          const hitAt = (x: number, y: number) => (hit = dropTargetAt(x, y, payload, { exclude: new Set([threadId]) }))
           dragBlocks(
             { x: e.clientX, y: e.clientY },
             {
               blocks: pickedEls,
               body: ref.current,
-              canDrop: overEmptyBoard,
+              canDrop: (x, y) => {
+                showDropHint(hitAt(x, y))
+                return Boolean(hit) || overEmptyBoard(x, y)
+              },
               onDrop: (x, y) => {
                 onPick(null)
-                actions.dropBlock?.(m, quote, { x, y })
+                const into = hitAt(x, y)
+                showDropHint(null)
+                if (into) void into.target.drop(payload, { x, y })
+                else actions.dropBlock?.(m, quote, { x, y })
               },
               onEnd: (moved) => {
+                showDropHint(null)
                 // Swallow only the click that ends this drag (it fires right after the release, if over the reply);
                 // a drop elsewhere gets no click, and the next real click must still pick.
                 if (!moved) return
@@ -346,9 +387,19 @@ function Reply({
           actions.onRightClickFork(m, passage, { x: e.clientX, y: e.clientY })
         }}
       >
-        <RichBody boardId={boardId} codebasePath={codebasePath} html={html} />
+        <RichBody boardId={boardId} codebasePath={codebasePath} html={html} onOpenCard={openCard} />
         {ring && <div className="block-ring" style={{ top: ring.top - 5, height: ring.height + 10 }} aria-hidden="true" />}
       </div>
+      {createdCards.length > 0 && (
+        <div className="created-cards" aria-label="Cards made in this reply">
+          {createdCards.map((c) => (
+            <button key={c.id} type="button" className="chip created-card-chip" title={`Open ${c.title} on the board`} onClick={() => openCard(c.id)}>
+              {renderCardIcon(cardKind(c), 12)}
+              <span>{c.title}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {m.changedFiles && m.changedFiles.length > 0 && (
         <div className="changed-files" aria-label="Changed files">
           <span className="changed-files-label">Edited:</span>
@@ -424,6 +475,11 @@ export function Chat({
   scrollClassName?: string
 }) {
   const tp = threadPropsOf(thread)
+  // Tasks this thread delegated that are still running, once its own turn is done.
+  const waitingOn = useMemo(
+    () => (board && !tp.messages.some((m) => m.status === 'running') ? runningTasksOf(board, thread.id) : EMPTY_FORKS),
+    [board, thread.id, tp.messages],
+  )
   const [text, setText] = useState('')
   const [refs, setRefs] = useState<MessageRef[]>(initialRefs ?? [])
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -444,6 +500,22 @@ export function Chat({
       onConsumedInitialRefs?.()
     }
   }, [initialRefs, onConsumedInitialRefs])
+
+  // Things dropped onto the thread card (reply text, files) land in the message box.
+  useEffect(
+    () =>
+      onComposerDrop(thread.id, (d) => {
+        if (d.text) setText((old) => (old.trim() ? `${old.replace(/\s+$/, '')}\n\n${d.text}` : d.text!))
+        if (d.refs?.length) {
+          setRefs((old) => {
+            const seen = new Set(old.map((r) => `${r.kind}:${r.id}`))
+            return [...old, ...d.refs!.filter((r) => !seen.has(`${r.kind}:${r.id}`))]
+          })
+        }
+        window.setTimeout(() => box.current?.focus(), 80)
+      }),
+    [thread.id],
+  )
 
   useEffect(() => {
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
@@ -581,11 +653,33 @@ export function Chat({
           const payload: DragTurnPayload = { kind: 'codeboard-turn', threadId: thread.id, messageId: msgEl.dataset.msgId!, quote: text.slice(0, 1200) }
           e.dataTransfer.setData(CODEBOARD_DRAG_MIME, JSON.stringify(payload))
           e.dataTransfer.effectAllowed = 'copy'
+          // Over cards, dragover can't read the data: say what this drag carries so docs, terminals… can take it.
+          setNativeDrag({ kind: 'content', content: classifyDropContent(selectionMarkdown(sel!) || text), fromThreadId: thread.id })
+        }}
+        onDragEnd={() => {
+          setNativeDrag(null)
+          showDropHint(null)
         }}
       >
         {!count && <p className="empty pad">Ask anything.</p>}
         {tp.messages.map((m, i) =>
-          m.role === 'user' ? (
+          m.role === 'user' && m.wake ? (
+            // Codeboard's own message: delegated tasks that finished woke this thread.
+            <div key={m.id} className="msg wake" role="note" data-turn-of={tp.messages[i + 1]?.role === 'agent' ? tp.messages[i + 1].id : undefined}>
+              <Bot size={12} className="wake-icon" />
+              <span className="wake-text">
+                {m.wake.tasks.map((t, k) => (
+                  <React.Fragment key={t.id}>
+                    {k > 0 && ', '}
+                    <button type="button" className="linkish" onClick={() => actions.openRef?.({ kind: 'card', id: t.id, title: t.title })}>
+                      {t.title}
+                    </button>{' '}
+                    {TASK_DONE_WORD[t.status]}
+                  </React.Fragment>
+                ))}
+              </span>
+            </div>
+          ) : m.role === 'user' ? (
             // A turn is a message and its reply.
             <div key={m.id} className="msg user" data-turn-of={tp.messages[i + 1]?.role === 'agent' ? tp.messages[i + 1].id : undefined}>
               {m.refs && m.refs.length > 0 && (
@@ -611,6 +705,8 @@ export function Chat({
             <Reply
               key={m.id}
               m={m}
+              threadId={thread.id}
+              board={board}
               boardId={boardId}
               codebasePath={codebasePath}
               actions={actions}
@@ -619,6 +715,22 @@ export function Chat({
               onPick={setPick}
             />
           ),
+        )}
+        {waitingOn.length > 0 && (
+          <div className="msg-waiting" role="status">
+            <Loader2 size={12} className="spin" />
+            <span>
+              Waiting on {waitingOn.length} task{waitingOn.length === 1 ? '' : 's'}:{' '}
+              {waitingOn.map((t, k) => (
+                <React.Fragment key={t.id}>
+                  {k > 0 && ', '}
+                  <button type="button" className="linkish" onClick={() => actions.openRef?.({ kind: 'card', id: t.id, title: t.title })}>
+                    {t.title}
+                  </button>
+                </React.Fragment>
+              ))}
+            </span>
+          </div>
         )}
       </div>
       {composer && (
@@ -655,6 +767,25 @@ export function Chat({
             value={text}
             placeholder={busy ? 'Waiting for the reply…' : 'Reply…'}
             onChange={(e) => setText(e.target.value)}
+            onPaste={(e) => {
+              // A copied card reference ([Title](codeboard://card/<id>)) attaches that card instead of pasting text.
+              if (!board) return
+              const pasted = e.clipboardData.getData('text/plain')
+              const { ids, rest } = extractCardLinks(pasted)
+              const found = ids.map((id) => cardOf(board, id)).filter((c): c is Card => Boolean(c && !c.archived))
+              if (!found.length) return
+              e.preventDefault()
+              setRefs((old) => {
+                const seen = new Set(old.map((r) => `${r.kind}:${r.id}`))
+                return [...old, ...found.map(cardRefOf).filter((r) => !seen.has(`${r.kind}:${r.id}`))]
+              })
+              if (rest) {
+                const el = e.currentTarget
+                const start = el.selectionStart ?? text.length
+                const end = el.selectionEnd ?? text.length
+                setText(text.slice(0, start) + rest + text.slice(end))
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Escape' && !text.trim() && count === 0 && onEscapeEmpty) {
                 e.preventDefault()

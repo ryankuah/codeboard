@@ -25,12 +25,14 @@ export type BrowserContextSnapshot = {
   screenshotAbsPath?: string
 }
 
+/** A terminal as agents read it: its state and the screen as text. */
 export type TerminalContextSnapshot = {
   cwd?: string
   running: boolean
   command?: string
   exitCode?: number | null
-  output: string
+  exited?: boolean
+  text: string
 }
 
 export type CardCreateSpec = {
@@ -76,12 +78,61 @@ function listCardCores(): CardCoreSpec[] {
   return [...registry.values()]
 }
 
-/** The card kind that opens a file, chosen by its extension through the registry. */
+/** The viewer that shows a file by default, chosen by its extension through the registry (undefined: none fits). */
 export function cardKindForFile(filePath: string): CardKind | undefined {
   return fileKindFor(listCardCores(), filePath)
 }
 
-/** Every extension some card kind can open (for the Open file… dialog filter). */
+/**
+ * Every file card is stored as kind 'file' (board.json keeps the path, and `props.viewer` when the user picked a
+ * viewer other than the default). How it is shown comes from a viewer: one registry entry per format (doc, code,
+ * pdf, sheet, docx, slides, image, video, audio) plus 'file', the fallback for anything else.
+ */
+export const FILE_VIEWERS = ['doc', 'code', 'pdf', 'sheet', 'docx', 'slides', 'image', 'video', 'audio', 'file'] as const
+export type FileViewer = (typeof FILE_VIEWERS)[number]
+
+export function isFileViewer(kind: string | undefined): kind is FileViewer {
+  return Boolean(kind) && (FILE_VIEWERS as readonly string[]).includes(kind!)
+}
+
+/** The default viewer for a file: by extension, else the generic file view. */
+export function defaultViewerFor(filePath: string): FileViewer {
+  const k = cardKindForFile(filePath)
+  return isFileViewer(k) ? k : 'file'
+}
+
+/** Text formats the code viewer can show raw (besides its own extensions). */
+const RAW_TEXT_EXTENSIONS = ['md', 'markdown', 'txt', 'csv', 'tsv', 'svg', 'html', 'htm']
+
+/** Viewers that can show this file ("Open with…"), the default first. */
+export function viewersForFile(filePath: string): FileViewer[] {
+  const ext = extOfPath(filePath)
+  const out: FileViewer[] = [defaultViewerFor(filePath)]
+  for (const v of FILE_VIEWERS) {
+    if (v === 'file' || out.includes(v)) continue
+    if (getCardCore(v).files?.extensions.includes(ext)) out.push(v)
+  }
+  if (!out.includes('code') && (RAW_TEXT_EXTENSIONS.includes(ext) || getCardCore('code').files?.extensions.includes(ext))) out.push('code')
+  if (!out.includes('file')) out.push('file')
+  return out
+}
+
+function extOfPath(p: string): string {
+  const base = p.split(/[\\/]/).pop() || ''
+  const i = base.lastIndexOf('.')
+  return i > 0 ? base.slice(i + 1).toLowerCase() : ''
+}
+
+/** What a stored file card shows: its chosen viewer, else the default for its file (or board asset). */
+export function viewerOfFileCard(c: Pick<Card, 'props' | 'asset'>): FileViewer {
+  const chosen = (c.props as { viewer?: unknown } | undefined)?.viewer
+  if (typeof chosen === 'string' && isFileViewer(chosen)) return chosen
+  const file = (c.props as { file?: unknown } | undefined)?.file
+  const name = typeof file === 'string' && file ? file : c.asset ?? ''
+  return name ? defaultViewerFor(name) : 'file'
+}
+
+/** Every extension some viewer opens (for the Open file… dialog filter). */
 export function openableExtensions(): string[] {
   return [...new Set(listCardCores().flatMap((s) => s.files?.extensions ?? []))]
 }
@@ -191,6 +242,9 @@ registerCardCore({
   },
 })
 
+export const VIDEO_EXTENSIONS = ['mp4', 'webm', 'mov', 'm4v', 'ogv']
+export const AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac']
+
 // Image cards are views of an image file (props.file) like other file cards; older ones and videos keep a file name
 // in .codeboard/assets/ (asset). Marks drawn on an image live in its props (see images.ts), never in the file.
 function registerMediaCard(kind: 'image' | 'video', label: string) {
@@ -201,7 +255,7 @@ function registerMediaCard(kind: 'image' | 'video', label: string) {
     defaultWidth: DEFAULT_MEDIA_W,
     defaultChildWidth: 440,
     deleteLabel: 'Delete media…',
-    ...(kind === 'image' ? { files: { extensions: IMAGE_EXTENSIONS, binary: true } } : {}),
+    files: kind === 'image' ? { extensions: IMAGE_EXTENSIONS, binary: true } : { extensions: VIDEO_EXTENSIONS, binary: true, readOnly: true },
     prepareCreate(spec) {
       return { body: spec.body ?? '', ...(spec.asset ? { asset: spec.asset } : {}), ...(spec.props ? { props: spec.props } : {}) }
     },
@@ -307,3 +361,7 @@ registerCardCore(fileCardCore({ kind: 'pdf', label: 'PDF', idPrefix: 'pd', width
 registerCardCore(fileCardCore({ kind: 'sheet', label: 'Sheet', idPrefix: 'sh', width: 900, cardH: 560, files: { extensions: ['xlsx', 'csv'], binary: true, newExtension: 'xlsx', lockable: true } }))
 registerCardCore(fileCardCore({ kind: 'docx', label: 'Word document', idPrefix: 'dx', width: 860, cardH: 900, files: { extensions: ['docx'], binary: true, lockable: true } }))
 registerCardCore(fileCardCore({ kind: 'slides', label: 'Slides', idPrefix: 'sl', width: 860, cardH: 560, files: { extensions: ['pptx'], binary: true, readOnly: true, lockable: true } }))
+
+registerCardCore(fileCardCore({ kind: 'audio', label: 'Audio', idPrefix: 'au', width: 480, files: { extensions: AUDIO_EXTENSIONS, binary: true, readOnly: true } }))
+// The generic file view: anything no other viewer opens (name, size, "Open in default app").
+registerCardCore(fileCardCore({ kind: 'file', label: 'File', idPrefix: 'f', width: 460, files: { extensions: [], binary: true, readOnly: true } }))

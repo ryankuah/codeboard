@@ -22,7 +22,13 @@ body {
   grid-template-columns: minmax(0, 1fr);
 }
 .shell.sidebar-collapsed .crumbs {
-  padding-left: 14px;
+  padding-left: 10px;
+}
+/* macOS traffic lights (at 16,16 in a 44px row): the sidebar's top row, or the header when the sidebar is closed,
+   starts after them. */
+.shell.mac-chrome .side-top,
+.shell.mac-chrome.sidebar-collapsed .crumbs {
+  padding-left: 80px;
 }
 .drag {
   -webkit-app-region: drag;
@@ -40,12 +46,27 @@ body {
   background: var(--surface-sidebar);
   border-right: 1px solid var(--line);
 }
-.rail {
-  height: 36px;
+.side-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
   flex: none;
+  padding: 0 12px 0 10px;
+  margin-bottom: 8px;
 }
-.brand {
-  padding: 0 16px 18px;
+.side-top .brand {
+  overflow: hidden;
+  padding: 0;
+  gap: 7px;
+  font-size: 13px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.side-top .brandicon {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
 }
 .side-head {
   display: flex;
@@ -139,12 +160,6 @@ body {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-}
-.dragstrip {
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 12px;
-  z-index: 4;
 }
 .crumbs {
   display: flex;
@@ -284,6 +299,39 @@ body {
   display: flex;
   flex-direction: column;
   gap: 11px;
+}
+/* Codeboard's own message in a thread: delegated tasks that finished and woke it. */
+.msg.wake {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 92%;
+  padding: 4px 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: #a9aebb;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.msg.wake .wake-icon {
+  flex: none;
+  color: var(--orange);
+}
+.msg.wake .linkish,
+.msg-waiting .linkish {
+  color: #dcdfe8;
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: #5a5f6d;
+  text-underline-offset: 2px;
+}
+.msg-waiting {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #8c91a0;
+  font-size: 12px;
 }
 .msg.user {
   align-self: flex-end;
@@ -485,10 +533,6 @@ html.block-dragging * {
 @media (max-width: 1120px) {
   .shell {
     grid-template-columns: 184px minmax(0, 1fr);
-  }
-  .brand {
-    padding: 0 12px 14px;
-    font-size: 15px;
   }
   .side-head {
     padding: 0 8px 6px 12px;
@@ -707,6 +751,35 @@ button.side-twisty:hover {
 .canvas.drop-active {
   outline: 2px dashed var(--orange);
   outline-offset: -8px;
+}
+/* A card that takes what's being dragged over it: outlined, with a pill saying what letting go does. */
+.rf-card.drop-insert-target {
+  outline: 2px solid var(--orange);
+  outline-offset: 2px;
+}
+.rf-card.drop-insert-target::after {
+  content: attr(data-drop-hint);
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: var(--orange);
+  color: #1b1d23;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow: 0 6px 18px #0008;
+}
+/* Over a card the pill above says where it goes, so the ghost's own "make a card" label hides. */
+html:has(.rf-card.drop-insert-target) .block-ghost.out::before {
+  display: none;
 }
 .board-toolbar {
   position: absolute;
@@ -1462,6 +1535,14 @@ button.ref-pill:hover {
   background: transparent;
   box-shadow: none;
 }
+.board-marquee {
+  position: absolute;
+  z-index: 97;
+  pointer-events: none;
+  background: rgba(242, 171, 116, 0.08);
+  border: 1px solid rgba(242, 171, 116, 0.65);
+  border-radius: 2px;
+}
 .rf-board .react-flow__selection {
   background: rgba(242, 171, 116, 0.08);
   border: 1px solid rgba(242, 171, 116, 0.65);
@@ -1537,7 +1618,7 @@ button.ref-pill:hover {
   border-color: rgba(242, 171, 116, 0.44);
 }
 /* Only the selected card scrolls; over the others the wheel pans the board. */
-.rf-card:not(.active) :is(.chat-scroll, .rf-doc-preview, .terminal-output) {
+.rf-card:not(.active) :is(.chat-scroll, .rf-doc-preview) {
   overflow: hidden;
 }
 .rf-card-head {
@@ -2039,7 +2120,8 @@ button.ref-pill:hover {
   height: auto;
   min-height: 0;
 }
-.rf-html-preview.no-pointer iframe {
+.rf-html-preview.no-pointer iframe,
+.rf-board.is-moving :is(.browser-webview, .el-iframe, .rf-html-preview iframe, .live-widget-frame) {
   pointer-events: none;
 }
 .element-card .element-stage {
@@ -2866,117 +2948,176 @@ button.ref-pill:hover {
   color: #f08a83;
 }
 
-/* Docked Single-Row Subcard Strip (sits cleanly beneath card header, never overlapping content) */
-.card-subbar-overlay {
+/* Side panel tab row: one tab per subcard of the parent, + to attach, × to close the panel */
+.panel-tabs {
   position: relative;
-  z-index: 4;
-  width: 100%;
+  z-index: 5;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
   height: 34px;
   flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 10px;
-  background: rgba(255, 255, 255, 0.02);
+  padding: 0 4px 0 0;
+  background: #14161b;
   border-bottom: 1px solid var(--line);
+  border-top-right-radius: calc(var(--radius-card) - 1px);
 }
-.subbar-chips {
+.panel-tab-list {
   display: flex;
-  align-items: center;
-  gap: 4px;
-  overflow-x: auto;
+  align-items: stretch;
   flex: 1;
   min-width: 0;
+  overflow-x: auto;
   scrollbar-width: none;
 }
-.subbar-chips::-webkit-scrollbar {
+.panel-tab-list::-webkit-scrollbar {
   display: none;
 }
-.subbar-empty {
-  font-size: 11px;
-  color: #777b8a;
-  padding: 0 6px;
-  white-space: nowrap;
-}
-.subbar-chip {
-  display: inline-flex;
+.panel-tab {
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px 3px 2px 6px;
-  border-radius: 6px;
-  background: #21242d;
-  border: 1px solid #313442;
-  transition: background 0.12s, border-color 0.12s;
-  flex: none;
+  flex: 0 1 180px;
+  min-width: 92px;
+  padding-right: 3px;
+  border-right: 1px solid rgba(255, 255, 255, 0.05);
+  color: #9aa0ae;
+  transition: background 0.12s, color 0.12s;
 }
-.subbar-chip:hover {
-  background: #282c37;
-  border-color: #424657;
-}
-.subbar-chip.active {
-  background: rgba(255, 255, 255, 0.075);
-  border-color: rgba(255, 255, 255, 0.16);
-}
-.subbar-chip-main {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 4px 2px 2px;
-  border: 0;
-  background: transparent;
+.panel-tab:hover {
+  background: rgba(255, 255, 255, 0.035);
   color: #dcdfe8;
-  font: inherit;
-  font-size: 11.5px;
-  cursor: pointer;
-  white-space: nowrap;
-  user-select: none;
 }
-.subbar-chip.active .subbar-chip-main {
+.panel-tab.active {
+  background: var(--surface-card-head);
   color: #f3f5f9;
 }
-.subbar-chip.active .subbar-chip-main .item-icon.fork {
-  color: var(--orange);
+.panel-tab.active::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--orange);
 }
-.subbar-chip-label {
-  max-width: 116px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.panel-tab-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
   white-space: nowrap;
 }
-.subbar-lock-icon {
+.panel-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Where a dragged card or tab goes in the tab row. */
+.panel-tab.gap-before::before,
+.panel-tab.gap-after::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  height: auto;
+  border-radius: 2px;
+  background: var(--orange);
+  box-shadow: 0 0 0 2px rgba(242, 171, 116, 0.25);
+  pointer-events: none;
+}
+.panel-tab.gap-before::before {
+  left: -2px;
+  right: auto;
+}
+.panel-tab.gap-after::after {
+  left: auto;
+  right: -2px;
+}
+.panel-tab-lock {
   color: #7e8394;
   flex: none;
 }
-.subbar-chip-x {
-  width: 0 !important;
-  height: 18px !important;
-  overflow: hidden;
-  opacity: 0;
-  margin-left: -2px;
-  transition: width 120ms ease, opacity 120ms ease;
-}
-.subbar-chip.active .subbar-chip-x,
-.subbar-chip:hover .subbar-chip-x,
-.subbar-chip:focus-within .subbar-chip-x {
+.panel-tab-x {
   width: 18px !important;
-  margin-left: 0;
-  opacity: 0.62;
+  height: 18px !important;
+  flex: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
 }
-.subbar-chip-x:hover {
+.panel-tab.active .panel-tab-x,
+.panel-tab:hover .panel-tab-x,
+.panel-tab:focus-within .panel-tab-x {
+  opacity: 0.6;
+}
+.panel-tab-x:hover {
   opacity: 1 !important;
 }
-.subbar-sep {
-  width: 1px;
-  height: 16px;
-  background: #303340;
+.panel-tabs > .attach-menu-anchor,
+.panel-tabs > .panel-tabs-btn {
+  align-self: center;
   flex: none;
 }
-.subbar-add {
+.panel-tabs-btn {
+  width: 26px !important;
+  height: 26px !important;
+}
+/* In a side panel the tab names the card, so its own header keeps only its actions. */
+.panel-head-spacer {
+  flex: 1;
+}
+.split-child-card > .card-main-col > .panel-tabs + .rf-card-head {
+  min-height: 34px;
+  border-radius: 0;
+}
+.attach-menu-anchor {
+  position: relative;
   display: inline-flex;
+}
+.attach-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  min-width: 150px;
+  padding: 4px;
+  border-radius: 8px;
+  background: #1c1e25;
+  border: 1px solid #30333f;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+.attach-menu button {
+  display: flex;
   align-items: center;
-  gap: 2px;
-  flex: none;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #dcdfe8;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.attach-menu button:hover,
+.attach-menu button:focus-visible {
+  background: rgba(255, 255, 255, 0.07);
+  color: #fff;
 }
 
 /* Attached Side Panel Fusion (flush right edge, seamless split divider) */
@@ -3100,6 +3241,28 @@ button.ref-pill:hover {
 }
 
 /* Changed files chips */
+.created-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.created-card-chip {
+  margin: 0;
+  cursor: pointer;
+  color: #f3e3d4;
+  border-color: var(--orange-border);
+  background: var(--orange-soft);
+}
+.created-card-chip:hover {
+  background: rgba(242, 171, 116, 0.24);
+}
+.created-card-chip span {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .changed-files {
   display: flex;
   flex-wrap: wrap;
@@ -3164,86 +3327,28 @@ button.ref-pill:hover {
   width: 100%;
   height: 360px;
   background: #101216;
-  color: #e4e6ed;
-  font-family: var(--mono, 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
 }
 .rf-card.sized .terminal-card {
   flex: 1;
   height: auto;
   min-height: 0;
 }
-.terminal-output {
+.terminal-xterm {
   flex: 1;
   min-height: 0;
-  margin: 0;
-  padding: 12px 14px;
-  overflow: auto;
-  font: 12px/1.55 var(--mono, 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
-  white-space: pre-wrap;
-  word-break: break-word;
-  user-select: text;
+  padding: 8px 4px 4px 12px;
 }
-.terminal-empty {
-  color: #636878;
+.terminal-xterm .xterm {
+  height: 100%;
 }
-.terminal-url-link {
-  display: inline;
-  padding: 0 2px;
-  border: 0;
-  background: transparent;
-  color: #6cb8f0;
-  font: inherit;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
+.terminal-xterm .xterm-viewport {
+  background: transparent !important;
+  scrollbar-width: thin;
+  scrollbar-color: #2c2f38 transparent;
 }
-.terminal-url-link:hover {
-  color: #9bd0f7;
-}
-.terminal-error {
-  padding: 5px 12px;
-  background: rgba(229, 115, 107, 0.14);
-  border-top: 1px solid rgba(229, 115, 107, 0.3);
-  color: #f08a83;
-  font-size: 11.5px;
-}
-.terminal-input-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  background: #16181e;
-  border-top: 1px solid #24262f;
-}
-.terminal-prompt {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  color: #828694;
-  flex: none;
-}
-.terminal-cwd {
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.terminal-dollar {
-  color: #f2ab74;
-  font-weight: 600;
-}
-.terminal-input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: #f0f1f5;
-  font: 12.5px/1.4 var(--mono, 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
-}
-.terminal-input::placeholder {
-  color: #5b606e;
+/* Over an unselected card the wheel pans the board instead of scrolling. */
+.rf-card:not(.active) .terminal-xterm .xterm-viewport {
+  overflow-y: hidden !important;
 }
 .terminal-stop-btn {
   color: #f08a83;
@@ -3396,6 +3501,19 @@ button.ref-pill:hover {
 }
 .trace-diff-stats .del {
   color: #f87171;
+}
+/* A native subagent's steps, indented under its row with a guide line. */
+.trace-subagent-body {
+  margin-left: 6px;
+}
+.trace-subagent-steps {
+  margin: 2px 0 4px 16px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+.trace-row.subagent .trace-step-count {
+  flex: none;
+  font-size: 11px;
 }
 .trace-details {
   margin: 2px 0 4px 22px;
@@ -4916,6 +5034,39 @@ select.prov-row-input {
 .element-card .code-editor-wrap > .code-file-editor {
   background: #111215;
 }
+/* .pptx drawn in the browser (pptx-preview): slides stacked in a scrolling list. */
+.pptx-viewer {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: #0f1012;
+}
+.pptx-viewer.passive {
+  overflow: hidden;
+}
+.pptx-viewer-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  place-content: center;
+}
+.pptx-viewer-slides {
+  padding: 12px;
+}
+/* The library paints its own grey page behind the list; let the card's background show instead. */
+.pptx-viewer-slides > .pptx-preview-wrapper {
+  background: transparent !important;
+  height: auto !important;
+  overflow: visible !important;
+}
+.pptx-viewer-slides .pptx-preview-slide-wrapper {
+  margin: 0 auto 12px !important;
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: 0 6px 20px #0006;
+}
 
 /* Add-card menu sections ("New", "Add"). */
 .add-card-section {
@@ -5102,4 +5253,60 @@ select.prov-row-input {
 .image-editor-body .cropper-canvas img,
 .image-editor-body .cropper-view-box img {
   filter: var(--edit-filter);
+}
+
+/* ─── Audio and generic file cards ─── */
+.audio-card {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px 16px;
+}
+.audio-card audio {
+  width: 100%;
+}
+.generic-file {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 18px 24px;
+  text-align: center;
+}
+.generic-file-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 64px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #9ca1ad;
+}
+.generic-file-ext {
+  position: absolute;
+  bottom: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--orange);
+  color: #2b1a0d;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+.generic-file-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #e4e6eb;
+  font-size: 13px;
+  font-weight: 560;
+}
+.generic-file-meta {
+  color: var(--muted);
+  font-size: 11.5px;
 }

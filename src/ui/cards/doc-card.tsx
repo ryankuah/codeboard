@@ -1,6 +1,7 @@
 // Built-in Document card: WYSIWYG TipTap editor with right-click "Ask about this". A doc is a view of a Markdown
 // (.md) or plain-text (.txt) file; docs in projects without a folder still keep their text in board.json.
-import React from 'react'
+import React, { useRef } from 'react'
+import type { Editor } from '@tiptap/react'
 import { FileText } from 'lucide-react'
 import { cardFileOf, docFileFormat, FILES_DIR } from '../../core/files'
 import { docImageTarget } from '../../core/images'
@@ -11,6 +12,8 @@ import { DocEditor } from '../doc-editor'
 import { FileDocBanner, textIO, useFileDoc } from '../file-doc'
 import { resolveAssetUrl } from '../rich'
 import { FileHeaderActions, useCardPath, useFlushOnBlur } from './file-cards'
+import { docDropTarget } from '../doc-drop'
+import { useDropTarget } from '../drop-targets'
 
 /**
  * Where an image link in a doc loads from. Links are relative to the doc's file; a doc whose text is still in board.json
@@ -47,6 +50,20 @@ function FileDocBody(props: CardBodyProps) {
   const abs = useCardPath(card, codebasePath)
   const doc = useFileDoc(abs, textIO)
   useFlushOnBlur(active, doc.flush)
+  const editorRef = useRef<Editor | null>(null)
+  useDropTarget(
+    card.id,
+    docDropTarget({
+      card,
+      projectId: board.projectId,
+      codebasePath,
+      docAbs: abs,
+      format: docFileFormat(abs ?? ''),
+      ready: doc.status === 'ready' && !doc.conflict,
+      editor: () => editorRef.current,
+      actions,
+    }),
+  )
   return (
     <DocShell {...props}>
       <FileDocBanner doc={doc} absPath={abs} onRelink={() => actions.relinkFile?.(card.id)} />
@@ -60,6 +77,7 @@ function FileDocBody(props: CardBodyProps) {
           label="Document text"
           onChange={doc.change}
           imageSrc={(src) => docImageUrl(board.projectId, codebasePath, abs, src)}
+          onEditor={(ed) => (editorRef.current = ed)}
         />
       )}
     </DocShell>
@@ -71,6 +89,17 @@ function DocCardBody(props: CardBodyProps) {
   // A file-backed doc shows its file. A body set on it is content on its way to that file (see file-sync); the card
   // reloads when it lands.
   if (cardFileOf(card)) return <FileDocBody {...props} />
+  return <NoteDocBody {...props} />
+}
+
+/** A doc whose text is still in board.json (no project folder, or on its way to a file). */
+function NoteDocBody(props: CardBodyProps) {
+  const { board, card, codebasePath, active, actions } = props
+  const editorRef = useRef<Editor | null>(null)
+  useDropTarget(
+    card.id,
+    docDropTarget({ card, projectId: board.projectId, codebasePath, docAbs: undefined, format: 'html', ready: true, editor: () => editorRef.current, actions }),
+  )
   return (
     <DocShell {...props}>
       <DocEditor
@@ -80,6 +109,7 @@ function DocCardBody(props: CardBodyProps) {
         header={<h1 className="artifact-title">{card.title}</h1>}
         onSave={(html) => actions.saveDocBody(card.id, html)}
         imageSrc={(src) => docImageUrl(board.projectId, codebasePath, undefined, src)}
+        onEditor={(ed) => (editorRef.current = ed)}
       />
     </DocShell>
   )

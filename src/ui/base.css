@@ -460,6 +460,25 @@ form textarea {
   gap: 3px;
 }
 
+.clink-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  font: inherit;
+  color: #f7c497;
+  background: var(--orange-soft);
+  border-bottom: 1.5px solid var(--orange-border);
+  vertical-align: baseline;
+}
+.clink-card:hover:not(:disabled) {
+  color: #ffd9b8;
+  background: rgba(242, 171, 116, 0.24);
+}
+.clink-card:disabled {
+  cursor: default;
+}
+
 /* Visual Blocks inside Elements (Timeline, Bar Chart, Flow) */
 .viz-block {
   margin-top: 9px;

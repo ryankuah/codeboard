@@ -471,7 +471,8 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
             if (Array.isArray(content)) {
               for (const b of content) {
                 if (!b || typeof b !== 'object') continue
-                if (b.type === 'text' && typeof b.text === 'string' && b.text && msgModel !== '<synthetic>') {
+                // A subagent's own messages aren't the reply.
+                if (b.type === 'text' && typeof b.text === 'string' && b.text && msgModel !== '<synthetic>' && !ev.parent_tool_use_id) {
                   lastAssistantText = b.text
                 }
                 if (b.type === 'tool_use' && b.id && b.name) {
@@ -496,7 +497,9 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
                         : typeof input.path === 'string'
                           ? input.path
                           : undefined
-                  toolRecords.set(b.id, { name: toolName, category, input, filePath })
+                  // Steps a subagent (Task/Agent tool) takes are shown nested under that tool's row.
+                  const parentId = ev.parent_tool_use_id ? `tool:${ev.parent_tool_use_id}` : undefined
+                  toolRecords.set(b.id, { name: toolName, category, input, filePath, parentId })
                   if (category === 'edit' && filePath) {
                     if (!changedFiles.has(filePath)) {
                       changedFiles.add(filePath)
@@ -508,6 +511,7 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
                       path: filePath,
                       operation: toolName.toLowerCase() === 'write' ? 'add' : 'edit',
                       status: 'running',
+                      ...(parentId ? { parentId } : {}),
                       at: Date.now(),
                     })
                   } else {
@@ -518,8 +522,9 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
                       name: toolName,
                       title: typeof input.description === 'string' ? input.description : toolName,
                       status: 'running',
-                      input: summarizeToolInput(input),
+                      input: category === 'subagent' && typeof input.prompt === 'string' ? truncateHead(input.prompt, 4000) : summarizeToolInput(input),
                       ...(filePath ? { filePath } : {}),
+                      ...(parentId ? { parentId } : {}),
                       at: Date.now(),
                     })
                   }

@@ -7,6 +7,8 @@ import { forksOfThread, threadPropsOf } from '../../core/model'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
 import { Chat, ForkPrompt, Markdown } from '../chat'
+import { composerTextOf } from '../../core/drag'
+import { dropIntoComposer, selectDropTarget, useDropTarget } from '../drop-targets'
 import type { ChatActions, ForkPromptState } from '../chat'
 
 function ThreadHeaderActions({ card, actions }: CardHeaderProps) {
@@ -43,6 +45,26 @@ function ThreadCardBody({
   const closePrompt = useCallback(() => setPrompt(null), [])
 
   const directForks = useMemo(() => forksOfThread(board, card.id), [board, card.id])
+
+  // Reply text from another thread goes into the message box (quoted; code stays a block). Files from Finder open as
+  // cards beside the thread and are attached to the next message. Board cards dropped here are attached by the stage.
+  useDropTarget(card.id, {
+    accepts: (p) => {
+      if (p.kind === 'content') return p.fromThreadId === card.id ? null : `Add to message in ${card.title}`
+      if (p.kind === 'files') return actions.openFilesNear ? `Attach to ${card.title}` : null
+      return null
+    },
+    drop: async (p) => {
+      if (p.kind === 'content') {
+        selectDropTarget(card.id)
+        dropIntoComposer(card.id, { text: composerTextOf(p.content) })
+      } else if (p.kind === 'files' && p.paths?.length) {
+        const refs = (await actions.openFilesNear?.(p.paths, card.id)) ?? []
+        selectDropTarget(card.id)
+        if (refs.length) dropIntoComposer(card.id, { refs })
+      }
+    },
+  })
 
   const submitPrompt = (text: string) => {
     if (!prompt) return

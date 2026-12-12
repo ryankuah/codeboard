@@ -73,6 +73,14 @@ const cardById = (id) => page.locator(`.rf-card[data-frame-id="${id}"]`)
 const idle = () => page.waitForFunction(() => !document.querySelector('.msg.running'), null, { timeout: 20_000 })
 const readBoard = async () => JSON.parse(await readFile(join(repoPath, '.codeboard', 'board.json'), 'utf8'))
 const cardOfBoard = (b, id) => b.cards.find((c) => c.id === id)
+// What a card shows: its kind, or for a file card its viewer (the chosen one, else the default for the extension).
+const VIEWER_BY_EXT = { md: 'doc', markdown: 'doc', txt: 'doc', pdf: 'pdf', xlsx: 'sheet', csv: 'sheet', docx: 'docx', pptx: 'slides', png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', svg: 'image', mp4: 'video', mov: 'video', webm: 'video', mp3: 'audio', wav: 'audio' }
+const kindOf = (c) => {
+  if (c.kind !== 'file') return c.kind
+  if (c.props?.viewer) return c.props.viewer
+  const name = c.props?.file ?? c.asset ?? ''
+  return VIEWER_BY_EXT[name.split('.').pop().toLowerCase()] ?? 'code'
+}
 const settle = (ms = 350) => page.waitForTimeout(ms)
 
 async function boardWhere(pred, what) {
@@ -120,6 +128,38 @@ async function dragCardToThread(fromId, toThreadId, { fromRight = true } = {}) {
   await settle(250)
 }
 
+// Drag a card by its header to a target (a locator's center, or a screen point; `edge` docks at its right edge),
+// checking mid-way that `hintOn` shows the drop hint.
+async function dragCardTo(fromId, target, hintOn = null, { edge = false } = {}) {
+  const head = await cardById(fromId).locator('.rf-card-head').boundingBox()
+  let to = target
+  if (typeof target.boundingBox === 'function') {
+    const r = await target.boundingBox()
+    to = edge ? { x: r.x + r.width + 20, y: r.y + r.height / 2 } : { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  }
+  const grabX = await page.evaluate(
+    ({ id, y, x0, x1 }) => {
+      for (let x = x0 + 4; x < x1; x += 3) {
+        const el = document.elementFromPoint(x, y)
+        if (el?.closest('.rf-card-head') && el.closest('.rf-card')?.getAttribute('data-frame-id') === id && !el.closest('button')) return x
+      }
+      return null
+    },
+    { id: fromId, y: head.y + 14, x0: head.x, x1: head.x + head.width - 8 },
+  )
+  assert.ok(grabX, `card header (${fromId}) has a visible grab spot`)
+  await page.mouse.move(grabX, head.y + 14)
+  await page.mouse.down()
+  await page.mouse.move(to.x, to.y, { steps: 14 })
+  await settle(150)
+  if (hintOn) {
+    const hint = await page.evaluate(() => document.querySelector('.rf-card.drop-insert-target')?.getAttribute('data-frame-id') ?? null)
+    assert.equal(hint, hintOn, 'the card under the dragged card shows it takes it')
+  }
+  await page.mouse.up()
+  await settle(300)
+}
+
 // A pane-relative point whose topmost element is the bare board (no card, toolbar or panel over it).
 async function emptyPanePoint(prefer = { x: 300, y: 300 }) {
   const box = await pane().boundingBox()
@@ -135,7 +175,24 @@ async function emptyPanePoint(prefer = { x: 300, y: 300 }) {
 
 // Right-click empty board space → add-card menu → pick a card type.
 async function addFromMenu(x, y, label) {
-  const pt = await emptyPanePoint({ x, y })
+  // New cards land exactly where the click is (and get framed), so a full view may need zooming out for free space.
+  let pt
+  for (let tries = 0; !pt; tries++) {
+    try {
+      pt = await emptyPanePoint({ x, y })
+    } catch (e) {
+      if (tries >= 3) throw e
+      await page.evaluate(() => {
+        const cam = window.__codeboardCamera
+        const vp = cam.get()
+        const r = document.querySelector('.react-flow').getBoundingClientRect()
+        const cx = r.width / 2
+        const cy = r.height / 2
+        cam.set({ x: cx - (cx - vp.x) * 0.5, y: cy - (cy - vp.y) * 0.5, zoom: vp.zoom * 0.5 })
+      })
+      await settle(250)
+    }
+  }
   await pane().click({ button: 'right', position: pt })
   const menu = page.getByRole('menu', { name: 'Add card' })
   await menu.waitFor()
@@ -199,8 +256,8 @@ try {
   await page.keyboard.press('ArrowDown')
   await page.keyboard.press('Enter')
   await addMenu.waitFor({ state: 'hidden' })
-  let menuDoc = await boardWhere((x) => x.cards.some((c) => c.kind === 'doc'), 'doc created from add menu')
-  const menuDocId = menuDoc.cards.find((c) => c.kind === 'doc').id
+  let menuDoc = await boardWhere((x) => x.cards.some((c) => kindOf(c) === 'doc'), 'doc created from add menu')
+  const menuDocId = menuDoc.cards.find((c) => kindOf(c) === 'doc').id
   // A new doc is a Markdown file under .codeboard/files/; board.json keeps only its path.
   const menuDocCard = menuDoc.cards.find((c) => c.id === menuDocId)
   assert.equal(menuDocCard.props?.file, '.codeboard/files/Untitled doc.md')
@@ -241,10 +298,12 @@ try {
   assert.equal(b.cards.find((c) => c.id === mainId).sidebarOpen, true, 'parent sidebar opened on fork')
   assert.equal(await page.locator('.react-flow__edge').count(), 0, 'still zero relationship lines on the board')
 
-  // Clicking empty board deselects, but the attached sidebar MUST stay open!
+  // Clicking empty board deselects, but the side panel (with its tab row) MUST stay open!
   await pane().click({ position: { x: 40, y: 40 } })
   await settle(200)
-  assert.equal(await cardById(mainId).locator('.card-subbar-overlay').isVisible(), true, 'subcard bar does not auto-close on deselect')
+  const panelTabs = () => cardById(forkCardData.id).locator('.panel-tabs')
+  assert.equal(await panelTabs().isVisible(), true, 'side panel does not auto-close on deselect')
+  assert.equal(await panelTabs().getByRole('tab', { name: forkCardData.title }).getAttribute('aria-selected'), 'true')
 
   // Stamp DOM identity on the fork card before toggling sidebar closed & back open, and before promoting.
   await page.evaluate((fid) => {
@@ -252,8 +311,8 @@ try {
     window.__forkDomRef = el
   }, forkCardData.id)
 
-  // Clicking the fork's chip in the subcard bar hides its attached panel → child stays mounted (hidden), zero unmount!
-  const toggleBtn = cardById(mainId).locator('.card-subbar-overlay').getByRole('button', { name: forkCardData.title, exact: true })
+  // The layers button closes the side panel → child stays mounted (hidden), zero unmount!
+  const toggleBtn = cardById(mainId).getByRole('button', { name: /^Toggle side panel for/ })
   await toggleBtn.click()
   await settle(150)
   const hiddenPreserved = await page.evaluate((fid) => {
@@ -262,7 +321,7 @@ try {
   }, forkCardData.id)
   assert.equal(hiddenPreserved, true, 'collapsing sidebar hides child without unmounting')
 
-  // Click the chip again → panel reopens with the exact same DOM node!
+  // Click it again → the panel reopens on the same tab with the exact same DOM node!
   await toggleBtn.click()
   await settle(150)
   const reopenPreserved = await page.evaluate((fid) => {
@@ -287,8 +346,8 @@ try {
   const docThreadId = await docThread.getAttribute('data-frame-id')
   await send(docThread, 'Write a plan document for the toss')
   await idle()
-  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'doc'), 'doc created from thread')
-  const docData = b.cards.find((c) => c.kind === 'doc')
+  b = await boardWhere((x) => x.cards.some((c) => kindOf(c) === 'doc'), 'doc created from thread')
+  const docData = b.cards.find((c) => kindOf(c) === 'doc')
   assert.ok(docData, 'doc card created')
   assert.equal(docData.parentId, docThreadId, 'agent-created doc is attached to the thread that made it')
   assert.match(docData.props?.file ?? '', /^\.codeboard\/files\/.+\.md$/, 'agent-created doc is a Markdown file')
@@ -316,7 +375,7 @@ try {
   await settle(350)
   b = await readBoard()
   if (cardOfBoard(b, docThreadId)?.activeChildId !== docData.id) {
-    await cardById(docThreadId).locator('.card-subbar-overlay').getByRole('button', { name: docData.title, exact: true }).click()
+    await cardById(docThreadId).getByRole('button', { name: /^Toggle side panel for/ }).click()
     await settle(200)
   }
 
@@ -345,7 +404,7 @@ try {
   // 7. Browser card + attached Terminal child: run a real shell command & verify zero unmount on sidebar toggle!
   const srv = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html' })
-    res.end('<html><head><title>Dev Preview</title></head><body><h1>Hello Localhost</h1></body></html>')
+    res.end('<html><head><title>Dev Preview</title></head><body><h1>Hello Localhost</h1><div style="height:4000px"></div></body></html>')
   })
   await new Promise((r) => srv.listen(0, '127.0.0.1', r))
   const port = srv.address().port
@@ -359,12 +418,13 @@ try {
     const brData = b.cards.find((c) => c.kind === 'browser')
     await settle(400)
 
-    // Toggle browser sidebar open and attach a Terminal child!
-    await cardById(brData.id).getByRole('button', { name: /^Toggle sidebar for/ }).click()
-    await settle(150)
-    await cardById(brData.id).getByRole('button', { name: /^Attach terminal to/ }).click()
+    // Attach a Terminal child from the browser's "attach a subcard" menu; it opens in the side panel.
+    await cardById(brData.id).getByRole('button', { name: /^Attach a subcard to/ }).click()
+    await cardById(brData.id).getByRole('menuitem', { name: 'Terminal' }).click()
     b = await boardWhere((x) => x.cards.some((c) => c.kind === 'terminal' && c.parentId === brData.id), 'terminal attached to browser')
     const termData = b.cards.find((c) => c.kind === 'terminal')
+    // Frame the browser with its panel (xterm doesn't draw while off screen).
+    await page.evaluate((id) => window.__codeboardCamera.fit([id], { padding: 60, maxZoom: 1 }), brData.id)
     await settle(250)
 
     // Stamp DOM identity on both Browser <webview> and Terminal card.
@@ -376,16 +436,15 @@ try {
       { bid: brData.id, tid: termData.id },
     )
 
-    // Run a real command inside the attached terminal!
-    const termInput = cardById(termData.id).getByLabel('Terminal command')
-    await termInput.click()
-    await termInput.fill('echo browser-child-terminal-works')
-    await termInput.press('Enter')
-    await cardById(termData.id).getByText('browser-child-terminal-works').waitFor({ timeout: 5000 })
+    // Type a real command straight into the terminal (a shell on a pty, shown with xterm.js).
+    await cardById(termData.id).locator('.xterm').click()
+    await page.keyboard.type('echo browser-child-$((6*7))')
+    await page.keyboard.press('Enter')
+    await cardById(termData.id).locator('.xterm-rows').getByText('browser-child-42').waitFor({ timeout: 10_000 })
     await shot('browser-with-terminal')
 
-    // Toggle browser sidebar closed & open again: verify webview AND terminal never unmounted!
-    const brToggle = cardById(brData.id).getByRole('button', { name: /^Toggle sidebar for/ })
+    // Toggle the browser's side panel closed & open again: verify webview AND terminal never unmounted!
+    const brToggle = cardById(brData.id).getByRole('button', { name: /^Toggle side panel for/ })
     await brToggle.click()
     await settle(150)
     await brToggle.click()
@@ -399,22 +458,169 @@ try {
       { bid: brData.id, tid: termData.id },
     )
     assert.equal(zeroReload, true, 'neither browser webview nor attached terminal unmounted')
-    assert.equal(await cardById(termData.id).getByText('browser-child-terminal-works').isVisible(), true)
+    assert.equal(await cardById(termData.id).locator('.xterm-rows').getByText('browser-child-42').isVisible(), true)
+
+    // A scroll starting over an unselected browser card scrolls its page (the board stays put).
+    await pane().click({ position: { x: 20, y: 20 } })
+    await settle(400)
+    assert.equal(await cardById(brData.id).getAttribute('data-active'), null, 'browser card not selected')
+    const wvBox = await cardById(brData.id).locator('.rf-browser-viewport').boundingBox()
+    const vpBeforeWv = await page.evaluate(() => document.querySelector('.react-flow__viewport').style.transform)
+    await page.mouse.move(wvBox.x + wvBox.width / 2, wvBox.y + wvBox.height / 2)
+    for (let i = 0; i < 6; i++) await page.mouse.wheel(0, 100)
+    await settle(400)
+    const pageScroll = await page.evaluate((bid) => document.querySelector(`.rf-card[data-frame-id="${bid}"] webview`).executeJavaScript('window.scrollY'), brData.id)
+    assert.ok(pageScroll > 100, `the page in the browser card scrolled down (${pageScroll})`)
+    assert.equal(await page.evaluate(() => document.querySelector('.react-flow__viewport').style.transform), vpBeforeWv, 'the board stayed put')
   } finally {
     srv.closeAllConnections?.()
     srv.close()
   }
 
+  // 7b. An agent runs a dev server in a terminal card on the board (not in the background); the reply links the card.
+  const devThread = await rightClickNewThread(900, 500, 'Start the dev server')
+  const devThreadId = await devThread.getAttribute('data-frame-id')
+  await idle()
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'terminal' && c.title === 'Dev server'), 'agent opened a terminal card')
+  const devTerm = b.cards.find((c) => c.kind === 'terminal' && c.title === 'Dev server')
+  assert.equal(devTerm.parentId, undefined, 'placement "board": a card of its own, not a subcard')
+  b = await boardWhere((x) => (cardOfBoard(x, devThreadId).props.messages ?? []).some((m) => m.role === 'agent' && m.createdCards?.length && !m.status && m.text), 'finished reply records the card')
+  const devReply = cardOfBoard(b, devThreadId).props.messages.find((m) => m.role === 'agent')
+  assert.deepEqual(devReply.createdCards, [devTerm.id], 'the reply records the card it made')
+  assert.match(devReply.text, /fake-dev-server-42/, 'the command ran in the terminal and its output came back to the agent')
+  // The reply links the card inline and with a chip under the reply; the chip opens (selects) the card.
+  await cardById(devThreadId).locator('.clink-card', { hasText: 'Dev server' }).waitFor()
+  await cardById(devThreadId).locator('.created-card-chip', { hasText: 'Dev server' }).click()
+  await page.waitForFunction((id) => document.querySelector(`.rf-card[data-frame-id="${id}"]`)?.getAttribute('data-active') === 'true', devTerm.id)
+  // Now in view, the card shows the same run the agent did.
+  await cardById(devTerm.id).locator('.xterm-rows').getByText('fake-dev-server-42 ready').waitFor({ timeout: 10_000 })
+  await shot('agent-terminal-linked')
+
+  // Copy a card reference from its menu and paste it into a thread's message box: the card is attached.
+  await cardById(devTerm.id).getByRole('button', { name: /^More actions for/ }).click()
+  await page.getByRole('menuitem', { name: 'Copy card reference' }).click()
+  const pasted = await page.evaluate(() => navigator.clipboard.readText())
+  assert.equal(pasted, `[Dev server](codeboard://card/${devTerm.id})`)
+  const devThreadCard = cardById(devThreadId)
+  await page.locator('.side-items').getByRole('button', { name: /Start the dev server/i }).first().click()
+  await settle(350)
+  await devThreadCard.locator('.rf-card-title').first().click()
+  const devBox = devThreadCard.getByLabel('Message', { exact: true })
+  await devBox.click()
+  await page.keyboard.press('Meta+V')
+  await devThreadCard.locator('.composer-refs .ref-pill', { hasText: 'Dev server' }).waitFor()
+  assert.equal(await devBox.inputValue(), '', 'the reference attaches instead of pasting text')
+  await devThreadCard.getByRole('button', { name: 'Remove reference Dev server' }).click()
+
+  // Drag-select on empty board draws a box above the cards and selects the cards it touches.
+  await pane().click({ position: { x: 20, y: 20 } })
+  await page.evaluate((ids) => window.__codeboardCamera.fit(ids, { padding: 120, maxZoom: 0.6 }), [devTerm.id, devThreadId])
+  await settle(300)
+  const termBox = await cardById(devTerm.id).boundingBox()
+  const threadBox = await cardById(devThreadId).boundingBox()
+  const paneBox = await pane().boundingBox()
+  const startX = Math.min(termBox.x, threadBox.x) - 30
+  const startY = Math.max(paneBox.y + 70, Math.min(termBox.y, threadBox.y) - 30)
+  assert.equal(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.classList.contains('react-flow__pane'), { x: startX, y: startY }), true, 'marquee starts on empty board')
+  await page.mouse.move(startX, startY)
+  await page.mouse.down()
+  await page.mouse.move(Math.max(termBox.x, threadBox.x) + 40, Math.max(termBox.y, threadBox.y) + 40, { steps: 10 })
+  const marqueeOnTop = await page.evaluate(() => {
+    const m = document.querySelector('.board-marquee')
+    if (!m) return false
+    const cardZ = Math.max(...[...document.querySelectorAll('.card-stage-item')].map((el) => Number(getComputedStyle(el).zIndex) || 0))
+    // Same stacking context as the cards (both sit directly in the board wrapper's), and above every one of them.
+    return m.parentElement === document.querySelector('.card-stage')?.parentElement && Number(getComputedStyle(m).zIndex) > cardZ
+  })
+  await page.mouse.up()
+  assert.equal(marqueeOnTop, true, 'the selection box is drawn over the cards')
+  await page.locator('.selection-bar').getByText(/\d+ selected/).waitFor()
+  const selectedNow = await page.evaluate(() => [...document.querySelectorAll('.rf-card.selected')].map((el) => el.getAttribute('data-frame-id')))
+  assert.ok(selectedNow.includes(devTerm.id) && selectedNow.includes(devThreadId), `both cards the box touched are selected (${selectedNow.join(', ')})`)
+  await shot('marquee-selected')
+  await pane().click({ position: { x: 20, y: 20 } })
+
+  // 7b'. Wheel gestures keep the target they started on. A pan that starts on empty board keeps panning when a card
+  //      slides in under the pointer; a scroll that starts in a card scrolls the card and leaves the board alone.
+  const viewportNow = () =>
+    page.evaluate(() => {
+      const m = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)\s*scale\(([\d.]+)\)/.exec(document.querySelector('.react-flow__viewport')?.style.transform ?? '')
+      return m ? { x: Number(m[1]), y: Number(m[2]), zoom: Number(m[3]) } : null
+    })
+  const threadNow = await cardById(devThreadId).boundingBox()
+  const panAt = { x: threadNow.x - 60, y: threadNow.y + Math.min(threadNow.height / 2, 200) }
+  assert.equal(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.classList.contains('react-flow__pane'), panAt), true, 'the pan starts on empty board')
+  const vpBeforePan = await viewportNow()
+  await page.mouse.move(panAt.x, panAt.y)
+  const panSteps = 12
+  for (let i = 0; i < panSteps; i++) await page.mouse.wheel(30, 0)
+  await settle(120)
+  const vpAfterPan = await viewportNow()
+  assert.equal(Math.round(vpBeforePan.x - vpAfterPan.x), panSteps * 30, 'every wheel event of the gesture panned the board, including those over the card')
+  assert.ok(
+    await page.evaluate(({ x, y }) => Boolean(document.elementFromPoint(x, y)?.closest('.rf-card')), panAt),
+    'a card slid in under the pointer during the pan',
+  )
+  await settle(400)
+
+  // Right-click ▸ Terminal puts the card's top-left corner exactly where the click was.
+  const clickPt = await emptyPanePoint({ x: 260, y: 220 })
+  const vpClick = await viewportNow()
+  const termIdsBefore = new Set((await readBoard()).cards.filter((c) => c.kind === 'terminal').map((c) => c.id))
+  await pane().click({ button: 'right', position: clickPt })
+  await page.getByRole('menu', { name: 'Add card' }).getByRole('menuitem', { name: /^Terminal/ }).click()
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'terminal' && !termIdsBefore.has(c.id)), 'right-click terminal')
+  const placedTerm = b.cards.find((c) => c.kind === 'terminal' && !termIdsBefore.has(c.id))
+  assert.ok(Math.abs(placedTerm.x - (clickPt.x - vpClick.x) / vpClick.zoom) <= 1, `x at the click (${placedTerm.x})`)
+  assert.ok(Math.abs(placedTerm.y - (clickPt.y - vpClick.y) / vpClick.zoom) <= 1, `y at the click (${placedTerm.y})`)
+
+  // A scroll that starts in the terminal scrolls its scrollback, not the board.
+  const placedXterm = cardById(placedTerm.id).locator('.xterm')
+  await placedXterm.waitFor()
+  await placedXterm.click()
+  await page.keyboard.type('for i in $(seq 1 120); do echo scroll-line-$i; done; echo http://localhost:4599/')
+  await page.keyboard.press('Enter')
+  await cardById(placedTerm.id).locator('.xterm-rows').getByText('scroll-line-120').waitFor({ timeout: 10_000 })
+  await pane().click({ position: { x: 20, y: 20 } })
+  await settle(400)
+  const xtermBox = await placedXterm.boundingBox()
+  const vpBeforeTermWheel = await viewportNow()
+  await page.mouse.move(xtermBox.x + xtermBox.width / 2, xtermBox.y + xtermBox.height / 2)
+  for (let i = 0; i < 10; i++) await page.mouse.wheel(0, -120)
+  await settle(300)
+  assert.deepEqual(await viewportNow(), vpBeforeTermWheel, 'the board stays put while the terminal scrolls')
+  assert.equal(await cardById(placedTerm.id).locator('.xterm-rows').getByText('scroll-line-120').count(), 0, 'the terminal scrolled back')
+
+  // A link opened from a terminal goes right beside it, level with it (or just below what's in the way).
+  const browsersBefore = new Set((await readBoard()).cards.filter((c) => c.kind === 'browser').map((c) => c.id))
+  await cardById(placedTerm.id).locator('.rf-card-title').first().click()
+  await cardById(placedTerm.id).getByRole('button', { name: 'Open', exact: true }).click()
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'browser' && !browsersBefore.has(c.id)), 'browser from the terminal link')
+  const linkBrowser = b.cards.find((c) => c.kind === 'browser' && !browsersBefore.has(c.id))
+  const termNow = cardOfBoard(b, placedTerm.id)
+  assert.equal(linkBrowser.x, Math.round(termNow.x + (termNow.cardW ?? 640) + 80), 'the browser opens in the column right of the terminal')
+  assert.ok(linkBrowser.y >= termNow.y && linkBrowser.y - termNow.y < 2400, `the browser opens level with the terminal or just below (${linkBrowser.y} vs ${termNow.y})`)
+  await shot('terminal-link-beside')
+
   // 7a. Nested subcards: X → N1 → N2 chain their panels (X | N1 | N2); hiding N1 hides N2 without remounting;
-  //     deleting N1 moves N2 up onto X; pulling N2 out brings N3; "Make main" swaps N3 with N2.
+  //     deleting N1 moves N2 up onto X; pulling N2 out brings N3.
   await addFromMenu(300, 300, 'Doc')
-  b = await boardWhere((x) => x.cards.filter((c) => c.kind === 'doc' && !c.parentId && c.title === 'Untitled doc').length === 1, 'nesting root doc')
-  const xId = b.cards.find((c) => c.kind === 'doc' && !c.parentId && c.title === 'Untitled doc').id
+  b = await boardWhere((x) => x.cards.filter((c) => kindOf(c) === 'doc' && !c.parentId && c.title === 'Untitled doc').length === 1, 'nesting root doc')
+  const xId = b.cards.find((c) => kindOf(c) === 'doc' && !c.parentId && c.title === 'Untitled doc').id
   const attachNoteTo = async (id) => {
     const before = (await readBoard()).cards.filter((c) => c.parentId === id).length
     const el = cardById(id)
-    if (!(await el.locator('.card-subbar-overlay').count())) await el.getByRole('button', { name: /^Toggle sidebar for/ }).click()
-    await el.locator('.card-subbar-overlay').getByRole('button', { name: /^Attach note to/ }).click()
+    // No subcards yet: the header's attach menu; otherwise the + on the open panel's tab row.
+    const first = el.getByRole('button', { name: /^Attach a subcard to/ })
+    if (await first.count()) {
+      await first.click()
+      await el.getByRole('menuitem', { name: 'Note' }).click()
+    } else {
+      const kid = (await readBoard()).cards.find((c) => c.parentId === id && !c.archived)
+      if (cardOfBoard(await readBoard(), id).activeChildId !== kid.id) await el.getByRole('button', { name: /^Toggle side panel for/ }).click()
+      await cardById(kid.id).locator('.panel-tabs').getByRole('button', { name: /^Attach to/ }).click()
+      await cardById(kid.id).getByRole('menuitem', { name: 'Note' }).click()
+    }
     const nb = await boardWhere((x) => x.cards.filter((c) => c.parentId === id).length > before, `note attached to ${id}`)
     return nb.cards.filter((c) => c.parentId === id).sort((p, q) => q.createdAt - p.createdAt)[0].id
   }
@@ -431,22 +637,22 @@ try {
   assert.ok(Math.abs(b2.x - (b1.x + b1.width)) < 6, 'N2 panel rides on N1 right edge')
   await shot('nested-chain')
 
-  // Hide N1 (chip in X's row) → N2 hides too; both keep their DOM nodes.
+  // Close X's panel (its layers button) → N1 and N2 hide; both keep their DOM nodes.
   await page.evaluate((ids) => { window.__nest = ids.map((id) => document.querySelector(`.rf-card[data-frame-id="${id}"]`)) }, [n1, n2])
-  const n1Chip = cardById(xId).locator('.card-subbar-overlay .subbar-chip-main').first()
-  await n1Chip.click()
+  const xToggle = cardById(xId).getByRole('button', { name: /^Toggle side panel for/ })
+  await xToggle.click()
   await settle(200)
   const hiddenBoth = await page.evaluate((ids) => ids.every((id, i) => {
     const el = document.querySelector(`.rf-card[data-frame-id="${id}"]`)
     return el === window.__nest[i] && getComputedStyle(el).visibility === 'hidden'
   }), [n1, n2])
   assert.equal(hiddenBoth, true, 'hiding a panel hides its open descendants without unmounting')
-  await n1Chip.click()
+  await xToggle.click()
   await settle(200)
   assert.equal(await page.evaluate((id) => getComputedStyle(document.querySelector(`.rf-card[data-frame-id="${id}"]`)).visibility, n2), 'visible')
 
-  // Delete N1 from X's row → N2 moves up onto X.
-  await cardById(xId).locator('.card-subbar-overlay').getByRole('button', { name: /^Remove / }).first().click()
+  // Delete N1 from its tab → N2 moves up onto X.
+  await cardById(n1).locator('.panel-tabs').getByRole('button', { name: /^Remove / }).first().click()
   const confirmDlg = page.getByRole('dialog')
   if (await confirmDlg.count()) {
     await confirmDlg.getByText(/move.? up to its parent card/).waitFor()
@@ -461,17 +667,10 @@ try {
   await cardById(n2).getByRole('button', { name: /^Promote .* to board$/ }).click()
   b = await boardWhere((x) => !cardOfBoard(x, n2)?.parentId && cardOfBoard(x, n3)?.parentId === n2, 'subtree comes out with N2')
 
-  // Make main: N3 takes N2's place and size; N2 becomes N3's subcard with its panel open. Same DOM nodes.
+  // There is no "Make main" any more: a subcard panel offers only "put on the board".
   await settle(250)
-  const n2Before = cardOfBoard(b, n2)
-  await page.evaluate((ids) => { window.__mm = ids.map((id) => document.querySelector(`.rf-card[data-frame-id="${id}"]`)) }, [n2, n3])
-  await cardById(n3).getByRole('button', { name: /^Make .* main$/ }).click()
-  b = await boardWhere((x) => cardOfBoard(x, n2)?.parentId === n3, 'make main swaps N3 with N2')
-  assert.equal(cardOfBoard(b, n3).parentId, undefined)
-  assert.deepEqual([cardOfBoard(b, n3).x, cardOfBoard(b, n3).y], [n2Before.x, n2Before.y])
-  assert.equal(cardOfBoard(b, n3).activeChildId, n2)
-  assert.equal(await page.evaluate((ids) => ids.every((id, i) => document.querySelector(`.rf-card[data-frame-id="${id}"]`) === window.__mm[i]), [n2, n3]), true, 'make main does not remount')
-  await shot('make-main')
+  assert.equal(await cardById(n3).getByRole('button', { name: /^Make .* main$/ }).count(), 0, 'no make-main button')
+  await shot('nested-promoted')
 
   // 7a'. HTML widget: exec, setStatus and askAgent just work (no approval prompt).
   await addFromMenu(300, 300, 'HTML')
@@ -530,13 +729,21 @@ try {
       await page.evaluate((id) => { window.__devImg = document.querySelector(`.rf-card[data-frame-id="${id}"] .device-frame`) }, devCard.id)
       await devEl.getByRole('button', { name: 'Home' }).click()
       await devEl.getByRole('button', { name: 'Screenshot' }).click()
-      await boardWhere((x) => x.cards.some((c) => c.kind === 'image' && c.parentId === devCard.id), 'screenshot attached as image subcard')
+      await boardWhere((x) => x.cards.some((c) => kindOf(c) === 'image' && c.parentId === devCard.id), 'screenshot attached as image subcard')
       assert.equal(await page.evaluate((id) => document.querySelector(`.rf-card[data-frame-id="${id}"] .device-frame`) === window.__devImg, devCard.id), true, 'stream element survives subcard changes')
 
       // Drag the device card into a fresh thread → composer chip naming the device → agent gets agent-device for it.
-      await addFromMenu(260, 200, 'Thread')
+      // Right-click New puts the thread exactly at the click, so click to the right of the device card.
+      const devAt = cardOfBoard(await readBoard(), devCard.id)
+      await page.evaluate((v) => window.__codeboardCamera.set(v), { x: 40 - devAt.x * 0.4, y: 120 - devAt.y * 0.4, zoom: 0.4 })
+      await settle(250)
+      const devBox = await devEl.boundingBox()
+      const paneBox2 = await pane().boundingBox()
+      await addFromMenu(devBox.x + devBox.width + 40 - paneBox2.x, devBox.y - paneBox2.y, 'Thread')
       await settle(250)
       const devThreadId = await page.locator('.rf-thread-card[data-active="true"]').getAttribute('data-frame-id')
+      await page.evaluate((ids) => window.__codeboardCamera.fit(ids, { padding: 80, maxZoom: 0.6 }), [devCard.id, devThreadId])
+      await settle(300)
       await dragCardToThread(devCard.id, devThreadId, { fromRight: false })
       await cardById(devThreadId).locator('.composer-refs').getByText(devProps.deviceName).waitFor({ timeout: 5000 })
       await send(cardById(devThreadId), 'Open Settings on the simulator')
@@ -576,7 +783,8 @@ try {
   await addFromMenu(320, 320, 'Open file')
   b = await boardWhere((x) => x.cards.some((c) => c.props?.file === 'notes.md'), 'notes.md opened as a card')
   const notes = b.cards.find((c) => c.props?.file === 'notes.md')
-  assert.equal(notes.kind, 'doc', '.md opens as a doc')
+  assert.equal(notes.kind, 'file', 'an opened file is a file card')
+  assert.equal(kindOf(notes), 'doc', '.md opens in the doc viewer')
   assert.equal(notes.title, 'notes')
   assert.equal(notes.body, '', 'board.json keeps the path, not the text')
   const notesEl = cardById(notes.id)
@@ -642,8 +850,8 @@ try {
 
   // New ▸ Sheet makes an .xlsx in .codeboard/files/ and shows the grid; a PDF opens in the PDF viewer.
   await addFromMenu(320, 320, 'Sheet')
-  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'sheet'), 'sheet created from add menu')
-  const sheetCard = b.cards.find((c) => c.kind === 'sheet')
+  b = await boardWhere((x) => x.cards.some((c) => kindOf(c) === 'sheet'), 'sheet created from add menu')
+  const sheetCard = b.cards.find((c) => kindOf(c) === 'sheet')
   assert.equal(sheetCard.props?.file, '.codeboard/files/Untitled sheet.xlsx')
   assert.ok(existsSync(join(repoPath, '.codeboard', 'files', 'Untitled sheet.xlsx')))
   await cardById(sheetCard.id).locator('.sheet-grid canvas').first().waitFor({ timeout: 30_000 })
@@ -653,8 +861,8 @@ try {
   await writeFile(pdfPath, TINY_PDF)
   await stubOpenDialog([pdfPath])
   await addFromMenu(320, 320, 'Open file')
-  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'pdf'), 'pdf opened as a card')
-  const pdfCard = b.cards.find((c) => c.kind === 'pdf')
+  b = await boardWhere((x) => x.cards.some((c) => kindOf(c) === 'pdf'), 'pdf opened as a card')
+  const pdfCard = b.cards.find((c) => kindOf(c) === 'pdf')
   // Drawn by the pdf.js viewer: the page on a canvas, its text selectable, a thumbnail per page, and it follows the file.
   const pdfEl = cardById(pdfCard.id)
   await pdfEl.locator('.pdf-page canvas').first().waitFor({ timeout: 15_000 })
@@ -689,7 +897,7 @@ try {
     await addFromMenu(320, 320, 'Open file')
     const board = await boardWhere((x) => x.cards.some((c) => c.props?.file === file), `${file} opened as a card`)
     const card = board.cards.find((c) => c.props?.file === file)
-    assert.equal(card.kind, 'docx')
+    assert.equal(kindOf(card), 'docx')
     const el = cardById(card.id)
     await el.locator('.docx-page').getByText('Paid monthly.').first().waitFor({ timeout: 30_000 })
     await settle(2000)
@@ -771,8 +979,8 @@ try {
 
   // One image → an image card on the reply's file.
   await dragOutOfReply(shotThreadEl.locator('.msg.agent img[alt="Login screen"]'))
-  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'image' && c.props?.file === 'screens/login.png'), 'image card on the reply’s own file')
-  const imgCard = b.cards.find((c) => c.kind === 'image' && c.props?.file === 'screens/login.png')
+  b = await boardWhere((x) => x.cards.some((c) => kindOf(c) === 'image' && c.props?.file === 'screens/login.png'), 'image card on the reply’s own file')
+  const imgCard = b.cards.find((c) => kindOf(c) === 'image' && c.props?.file === 'screens/login.png')
   assert.equal(imgCard.title, 'Login screen')
   assert.equal(imgCard.asset, undefined, 'a picture in the project is used where it is, not copied')
   const imgEl = cardById(imgCard.id)
@@ -782,7 +990,7 @@ try {
   // The heading's section (heading, picture, text) → one Markdown doc whose relative link shows the picture.
   const cardsBefore = new Set((await readBoard()).cards.map((c) => c.id))
   await dragOutOfReply(shotThreadEl.locator('.msg.agent h2', { hasText: 'Login screen' }))
-  b = await boardWhere((x) => x.cards.some((c) => !cardsBefore.has(c.id) && c.kind === 'doc' && c.props?.file), 'section dropped as one doc with a file')
+  b = await boardWhere((x) => x.cards.some((c) => !cardsBefore.has(c.id) && kindOf(c) === 'doc' && c.props?.file), 'section dropped as one doc with a file')
   const newCards = b.cards.filter((c) => !cardsBefore.has(c.id))
   assert.equal(newCards.length, 1, 'text and image together make one card')
   const sectionDoc = newCards[0]
@@ -821,8 +1029,8 @@ try {
   await imgEl.locator('.rf-card-title').first().click()
   await imgEl.getByRole('button', { name: 'Flatten' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'New card' }).click()
-  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'image' && /^\.codeboard\/assets\/login marked\.png$/.test(c.props?.file ?? '')), 'flattened copy on a new card')
-  const flatCard = b.cards.find((c) => c.kind === 'image' && c.props?.file === '.codeboard/assets/login marked.png')
+  b = await boardWhere((x) => x.cards.some((c) => kindOf(c) === 'image' && /^\.codeboard\/assets\/login marked\.png$/.test(c.props?.file ?? '')), 'flattened copy on a new card')
+  const flatCard = b.cards.find((c) => kindOf(c) === 'image' && c.props?.file === '.codeboard/assets/login marked.png')
   assert.equal(flatCard.props.annotations, undefined, 'the copy has the marks in its pixels, not as marks')
   assert.equal(cardOfBoard(b, imgCard.id).props.annotations.length, 1, 'the original card keeps its marks')
   assert.ok((await readFile(loginPath)).equals(loginBefore), 'flattening never writes the original')
@@ -891,6 +1099,167 @@ try {
   assert.ok((await readFile(loginPath)).equals(loginBefore), 'saving as a new file leaves the original alone')
   await imgLoaded(`.rf-card[data-frame-id="${imgCard.id}"] .image-stage img`, 200)
 
+  // 7f. Cross-card drag and drop: content goes into editors, tools dock into side panels. Reply text dropped on a doc
+  //     goes into the doc; a shell block dropped on bare board opens a terminal with the command typed (not run), and
+  //     dropped on a terminal is pasted at its prompt; an image card dropped on a doc moves into it (the card leaves the
+  //     board, the file stays); a card dropped on a side panel's tab row goes in where it was let go; tabs reorder.
+  const dndThread = await rightClickNewThread(300, 260, 'Give me the setup steps')
+  const dndThreadId = await dndThread.getAttribute('data-frame-id')
+  await idle()
+  const dndReply = cardById(dndThreadId).locator('.msg.agent .msg-body').first()
+  await dndReply.locator('pre').waitFor()
+  let before = new Set((await readBoard()).cards.map((c) => c.id))
+  await addFromMenu(900, 300, 'Doc')
+  b = await boardWhere((x) => x.cards.some((c) => !before.has(c.id) && kindOf(c) === 'doc'), 'a doc to drop into')
+  const dndDoc = b.cards.find((c) => !before.has(c.id) && kindOf(c) === 'doc')
+  const dndDocPath = join(repoPath, dndDoc.props.file)
+  const frame = async (ids) => {
+    await page.evaluate((ids) => window.__codeboardCamera.fit(ids, { padding: 80, maxZoom: 1 }), ids)
+    await settle(350)
+  }
+  // Press on a block (picking it first) and drag it to a screen point, checking the hint over the way.
+  async function dragBlockTo(block, to, hintOn) {
+    await block.click()
+    await settle(150)
+    const box = await block.boundingBox()
+    await page.mouse.move(box.x + Math.min(40, box.width / 2), box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(to.x, to.y, { steps: 14 })
+    await settle(120)
+    if (hintOn) {
+      const hint = await page.evaluate(() => document.querySelector('.rf-card.drop-insert-target')?.getAttribute('data-frame-id') ?? null)
+      assert.equal(hint, hintOn, 'the card under the pointer shows it takes the drop')
+    }
+    await page.mouse.up()
+    await settle(400)
+  }
+  const centerOf = async (loc) => {
+    const r = await loc.boundingBox()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  }
+
+  // Reply text → the doc.
+  await frame([dndThreadId, dndDoc.id])
+  await dragBlockTo(dndReply.locator('p', { hasText: 'Install once' }), await centerOf(cardById(dndDoc.id).locator('.doc-editor-body')), dndDoc.id)
+  for (let i = 0; i < 40 && !/Install once, then start the server\./.test(await readFile(dndDocPath, 'utf8')); i++) await settle(100)
+  assert.match(await readFile(dndDocPath, 'utf8'), /Install once, then start the server\./, 'reply text went into the doc')
+  assert.equal(await page.locator('.rf-card.drop-insert-target').count(), 0, 'the hint clears after the drop')
+  await shot('dnd-text-into-doc')
+
+  // A shell block → bare board: a terminal with the command waiting at the prompt.
+  await frame([dndThreadId])
+  before = new Set((await readBoard()).cards.map((c) => c.id))
+  const dndPane = await pane().boundingBox()
+  const freeSpot = await emptyPanePoint({ x: dndPane.width - 200, y: 220 })
+  await dragBlockTo(dndReply.locator('pre').first(), { x: dndPane.x + freeSpot.x, y: dndPane.y + freeSpot.y })
+  b = await boardWhere((x) => x.cards.some((c) => !before.has(c.id) && c.kind === 'terminal'), 'terminal made from a dropped command')
+  const dndTerm = b.cards.find((c) => !before.has(c.id) && c.kind === 'terminal')
+  const termRows = cardById(dndTerm.id).locator('.xterm-rows')
+  await termRows.getByText('echo drop-ok-$((6*7))').first().waitFor({ timeout: 10_000 })
+  await settle(400)
+  assert.equal(await termRows.getByText('drop-ok-42').count(), 0, 'the dropped command is typed, not run')
+  b = await boardWhere((x) => !cardOfBoard(x, dndTerm.id)?.props?.draft, 'the draft is used once')
+  await page.keyboard.press('Enter')
+  await termRows.getByText('drop-ok-42', { exact: true }).first().waitFor({ timeout: 10_000 })
+  await shot('dnd-command-terminal')
+
+  // The same block onto the terminal: pasted at its prompt.
+  await frame([dndThreadId, dndTerm.id])
+  await dragBlockTo(dndReply.locator('pre').first(), await centerOf(cardById(dndTerm.id).locator('.xterm')), dndTerm.id)
+  await settle(300)
+  await page.keyboard.press('Enter')
+  await page.waitForFunction((id) => {
+    const rows = document.querySelector(`.rf-card[data-frame-id="${id}"] .xterm-rows`)?.textContent ?? ''
+    return (rows.match(/drop-ok-42(?!\))/g) ?? []).length >= 2
+  }, dndTerm.id, { timeout: 10_000 })
+
+  // The image card → the doc: it moves in (marks drawn in) and leaves the board; its file stays.
+  // Selecting from the sidebar brings a card to the front: the doc (over the terminal), then the image card.
+  await page.locator('.side-items').getByRole('button', { name: dndDoc.title, exact: true }).first().click()
+  await settle(300)
+  await page.locator('.side-items').getByRole('button', { name: 'Login screen', exact: true }).first().click()
+  await settle(300)
+  await frame([dndDoc.id, imgCard.id])
+  await shot('dnd-before-image-move')
+  // A spot on the doc's text that nothing covers.
+  const docSpot = await page.evaluate((id) => {
+    const r = document.querySelector(`.rf-card[data-frame-id="${id}"] .doc-editor-body`).getBoundingClientRect()
+    for (let y = r.top + 10; y < r.bottom; y += 12)
+      for (let x = r.left + 10; x < r.right; x += 12)
+        if (document.elementFromPoint(x, y)?.closest('.rf-card')?.getAttribute('data-frame-id') === id) return { x, y }
+    return null
+  }, dndDoc.id)
+  assert.ok(docSpot, 'part of the doc is in view')
+  await dragCardTo(imgCard.id, docSpot, dndDoc.id)
+  b = await boardWhere((x) => !cardOfBoard(x, imgCard.id), 'the image card left the board')
+  for (let i = 0; i < 40 && !/!\[Login screen\]\(/.test(await readFile(dndDocPath, 'utf8')); i++) await settle(100)
+  const docWithPic = await readFile(dndDocPath, 'utf8')
+  assert.match(docWithPic, /!\[Login screen\]\(\.\.\/(\.\.\/screens|assets)\/[^)]+\.png\)/, `the picture is linked from the doc: ${docWithPic}`)
+  assert.ok(existsSync(join(repoPath, 'screens', 'login edited.png')), 'the picture file stays')
+  await cardById(dndDoc.id).locator('.doc-editor-body img').first().waitFor({ timeout: 10_000 })
+  await shot('dnd-image-into-doc')
+
+  // A board card → a side panel's tab row, at the spot; then a tab reordered within the row.
+  await frame([dndThreadId, dndDoc.id])
+  await dragCardTo(dndDoc.id, cardById(dndThreadId).locator('.card-main-col'), null, { edge: true })
+  b = await boardWhere((x) => cardOfBoard(x, dndDoc.id)?.parentId === dndThreadId, 'doc attached to the thread')
+  await frame([dndThreadId, dndTerm.id])
+  const docTab = page.locator(`.panel-tabs[data-tabs-parent="${dndThreadId}"]:visible .panel-tab[data-tab-id="${dndDoc.id}"]`)
+  await docTab.waitFor()
+  const tabBox = await docTab.boundingBox()
+  await dragCardTo(dndTerm.id, { x: tabBox.x + 6, y: tabBox.y + tabBox.height / 2 })
+  b = await boardWhere((x) => cardOfBoard(x, dndTerm.id)?.parentId === dndThreadId, 'terminal went into the tab row')
+  const tabTitles = (x) =>
+    x.cards
+      .filter((c) => c.parentId === dndThreadId && !c.archived)
+      .sort((p, q) => (p.tabOrder ?? p.createdAt) - (q.tabOrder ?? q.createdAt) || p.createdAt - q.createdAt)
+      .map((c) => c.id)
+  assert.deepEqual(tabTitles(b), [dndTerm.id, dndDoc.id], 'dropped before the tab it was let go on')
+  const termTab = page.locator(`.panel-tabs[data-tabs-parent="${dndThreadId}"]:visible .panel-tab[data-tab-id="${dndTerm.id}"]`)
+  await termTab.waitFor()
+  const order = await page.locator(`.panel-tabs[data-tabs-parent="${dndThreadId}"]:visible .panel-tab`).evaluateAll((els) => els.map((e) => e.dataset.tabId))
+  assert.deepEqual(order, [dndTerm.id, dndDoc.id], 'the tab row shows that order')
+  // Drag the doc tab before the terminal tab.
+  const tBox = await termTab.boundingBox()
+  const dBox = await docTab.boundingBox()
+  await page.mouse.move(dBox.x + dBox.width / 2, dBox.y + dBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(tBox.x + 4, tBox.y + tBox.height / 2, { steps: 10 })
+  await settle(120)
+  assert.equal(await page.locator('.panel-tab.gap-before, .panel-tab.gap-after').count(), 1, 'the row shows where the tab goes')
+  await page.mouse.up()
+  b = await boardWhere((x) => tabTitles(x)[0] === dndDoc.id, 'tabs reordered')
+  assert.deepEqual(tabTitles(b), [dndDoc.id, dndTerm.id])
+  await shot('dnd-tabs-reordered')
+
+  // 7g. Subagents. delegate_task makes a task thread linked to the parent (a tab in its side panel) that runs on its own;
+  //     when it finishes, the parent gets a visible wake notice and a new turn. A native subagent's steps are grouped
+  //     under its row in the trace.
+  const orch = await rightClickNewThread(320, 300, 'Please delegate a review of the toss')
+  const orchId = await orch.getAttribute('data-frame-id')
+  b = await boardWhere((x) => x.cards.some((c) => c.kind === 'thread' && c.props?.task?.parentId === orchId), 'a task thread for the delegated review')
+  const taskThread = b.cards.find((c) => c.kind === 'thread' && c.props?.task?.parentId === orchId)
+  assert.equal(taskThread.parentId, orchId, 'the task thread is a tab of the thread that delegated it')
+  assert.equal(taskThread.title, 'Review toss physics')
+  const orchEl = cardById(orchId)
+  await orchEl.locator('.msg.wake').getByText(/finished/).waitFor({ timeout: 20_000 })
+  await orchEl.getByRole('button', { name: 'Review toss physics' }).first().waitFor()
+  await orchEl.locator('.msg.agent', { hasText: 'The review came back clean' }).waitFor({ timeout: 20_000 })
+  b = await boardWhere((x) => cardOfBoard(x, taskThread.id)?.props?.task?.reported === true, 'the task is reported once')
+  const orchMsgs = cardOfBoard(b, orchId).props.messages
+  assert.equal(orchMsgs.filter((m) => m.wake).length, 1, 'one wake message')
+  assert.match(orchMsgs.find((m) => m.wake).text, /Task \[Review toss physics\]\(codeboard:\/\/card\/[^)]+\) finished\./)
+  await idle()
+  // The first reply's trace: the subagent row holds its own step.
+  const firstReply = orchEl.locator('.msg.agent').first()
+  await firstReply.locator('.trace-turn-header.settled').click()
+  const subRow = firstReply.locator('.trace-row.subagent')
+  await subRow.getByText('1 step').waitFor()
+  assert.equal(await firstReply.getByText('Read config.json').count(), 0, 'the subagent\'s step is inside its row')
+  await subRow.locator('.trace-line').first().click()
+  await subRow.getByText('Read config.json').waitFor()
+  await shot('subagents')
+
   // 8. Restart Electron and verify board persistence.
   await app.close()
   app = null
@@ -904,6 +1273,9 @@ try {
   assert.equal(await page.locator('.react-flow__edge').count(), 0, 'zero edges after restart')
   assert.deepEqual(errors, [], `unexpected console/page errors: ${errors.join('; ')}`)
   console.log('ALL DESKTOP CHECKS PASSED')
+} catch (e) {
+  if (shots && page) await page.screenshot({ path: join(shots, 'zz-failure.png') }).catch(() => {})
+  throw e
 } finally {
   if (app) await app.close().catch(() => {})
   await rm(data, { recursive: true, force: true }).catch(() => {})

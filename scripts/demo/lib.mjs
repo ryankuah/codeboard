@@ -375,7 +375,7 @@ export async function startCapture(page, frames) {
  * Encode frames to docs/<name>.mp4 and docs/<name>.gif. The GIF is sized for the README (width px) and kept under
  * maxGifMB (GitHub shows GIFs inline only under 10 MB) by lowering its frame rate and colours if needed.
  */
-export function encode(ws, shots, { name, gifWidth = 960, fps = 12, maxGifMB = 9.5, mp4Width = 1920, trimStart = 0, crop } = {}) {
+export function encode(ws, shots, { name, gifWidth = 960, fps = 12, maxGifMB = 9.5, mp4Width = 1920, trimStart = 0, crop, outDir = docsDir } = {}) {
   const start = shots.findIndex((s) => s.t - shots[0].t >= trimStart)
   const use = start < 0 ? [] : shots.slice(start)
   if (use.length < 10) throw new Error('Too few frames captured: ' + use.length)
@@ -387,9 +387,9 @@ export function encode(ws, shots, { name, gifWidth = 960, fps = 12, maxGifMB = 9
   lines.push(`file '${use[use.length - 1].file}'`)
   const list = join(ws.work, 'frames.txt')
   writeFileSync(list, lines.join('\n'))
-  mkdirSync(docsDir, { recursive: true })
-  const mp4 = join(docsDir, `${name}.mp4`)
-  const gif = join(docsDir, `${name}.gif`)
+  mkdirSync(outDir, { recursive: true })
+  const mp4 = join(outDir, `${name}.mp4`)
+  const gif = join(outDir, `${name}.gif`)
   const ff = (args) => execFileSync('ffmpeg', ['-y', '-loglevel', 'error', ...args], { stdio: 'inherit' })
   // crop: a CSS-pixel rect of the window (e.g. the board area), scaled to the frames' device pixels.
   let cropF = ''
@@ -416,12 +416,12 @@ export function cleanup(ws) {
 }
 
 /** Run a recording: seed, launch, overlay, capture `scene`, encode, clean up. Saves failure.png on errors. */
-export async function record({ name, project, script, size, encodeOpts = {}, cropToBoard = false, prepare, before, scene }) {
+export async function record({ name, project, script, size, env, encodeOpts = {}, cropToBoard = false, prepare, before, scene }) {
   const ws = seedProject(project)
   ws.name = project.name
   // prepare: anything the board needs running before the app opens (e.g. a dev server its browser cards load).
   if (prepare) await prepare({ ws })
-  const { app, page, errors } = await launch(ws, { script, size })
+  const { app, page, errors } = await launch(ws, { script, size, env })
   const h = helpers(page)
   try {
     await addOverlays(page)

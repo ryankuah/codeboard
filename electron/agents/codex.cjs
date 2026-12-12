@@ -151,6 +151,71 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
   const activeTurns = new Map() // codexThreadId -> turn state
   // Turns we stopped (interrupt sent): their late messages are dropped until their turn/completed.
   const staleTurnIds = new Set()
+  // Native subagents (collab spawn_agent) run in their own Codex threads: their steps are shown nested under the spawn
+  // row of the thread that started them. childThreadId -> { parentThreadId, parentItemId }
+  const childThreads = new Map()
+
+  /**
+   * The parent turn as seen from a child thread's events: items get the spawn row as parent (ids prefixed so they can't
+   * collide); the child's own reply text, usage and turn end don't touch the parent turn.
+   */
+  function childTurnView(childThreadId) {
+    const link = childThreads.get(childThreadId)
+    const parent = link ? activeTurns.get(link.parentThreadId) : undefined
+    if (!parent) return undefined
+    const view = Object.create(parent)
+    view.onItem = (item, mode) => {
+      if (!item || item.kind === 'text' || item.kind === 'plan') return
+      parent.onItem?.({ ...item, id: `${childThreadId}:${item.id}`, parentId: link.parentItemId }, mode)
+    }
+    view.deltaCoalescer = { append() {}, flushAll() {}, flush() {} }
+    view.end = () => {}
+    view.onUsage = () => {}
+    view.usage = {}
+    view.planDrafts = new Map()
+    return view
+  }
+
+  /** A collab tool call (spawn_agent, send_input, wait, close_agent) as a subagent trace row. */
+  function collabItem(it, done) {
+    const tool = String(it.tool || '')
+    const receivers = [
+      ...(Array.isArray(it.receiverThreadIds) ? it.receiverThreadIds : []),
+      ...(it.receiverThreadId ? [it.receiverThreadId] : []),
+      ...(it.newThreadId ? [it.newThreadId] : []),
+    ].map(String)
+    const prompt = typeof it.prompt === 'string' ? it.prompt : ''
+    const n = receivers.length
+    const title =
+      tool === 'spawnAgent'
+        ? `Subagent: ${prompt.split('\n')[0].slice(0, 80) || 'task'}`
+        : tool === 'wait'
+          ? `Waiting on ${n || ''} agent${n === 1 ? '' : 's'}`.replace('  ', ' ')
+          : tool === 'sendInput'
+            ? 'Message to subagent'
+            : tool === 'closeAgent'
+              ? 'Close subagent'
+              : tool || 'Subagent'
+    const states = it.agentsStates && typeof it.agentsStates === 'object' ? Object.values(it.agentsStates) : []
+    const output = states
+      .map((st) => [st?.status, st?.message].filter(Boolean).join(': '))
+      .filter(Boolean)
+      .join('\n\n')
+    return {
+      receivers,
+      item: {
+        id: `tool:${it.id}`,
+        kind: 'tool',
+        category: 'subagent',
+        name: tool || 'subagent',
+        title,
+        ...(prompt ? { input: truncateHead(prompt, 4000) } : {}),
+        ...(done && output ? { output: truncateTail(output, 8000) } : {}),
+        status: done ? (it.status === 'failed' ? 'failed' : 'completed') : 'running',
+        ...(done ? {} : { at: Date.now() }),
+      },
+    }
+  }
   const loadedThreads = new Set()
   // MCP server set each loaded thread was started or resumed with; a change (e.g. a device referenced mid-thread) re-resumes it.
   const threadMcpKeys = new Map()
@@ -369,7 +434,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
 
     const threadId = params.threadId || params.thread?.id
     const eventTurnId = params.turnId || params.turn?.id
-    const turn = turnFor(threadId, eventTurnId)
+    const turn = turnFor(threadId, eventTurnId) ?? (threadId && childThreads.has(threadId) ? childTurnView(threadId) : undefined)
     if (method === 'turn/completed' && eventTurnId) staleTurnIds.delete(eventTurnId)
     if (!turn) return
     turn.watchdog.touch()
@@ -481,6 +546,19 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         status: isRetry ? 'running' : 'failed',
         at: Date.now(),
       })
+      return
+    }
+
+    if ((method === 'item/started' || method === 'item/completed') && params.item?.type === 'collabAgentToolCall') {
+      const { receivers, item } = collabItem(params.item, method === 'item/completed')
+      // A spawned agent's steps go under this row (an agent spawned by a subagent nests under that subagent's row).
+      if (params.item.tool === 'spawnAgent') {
+        const outer = childThreads.get(threadId)
+        // From a child thread, the row is shown under its prefixed id (see childTurnView).
+        const shownId = outer ? `${threadId}:${item.id}` : item.id
+        for (const rid of receivers) childThreads.set(rid, { parentThreadId: outer?.parentThreadId ?? threadId, parentItemId: shownId })
+      }
+      turn.onItem?.(item)
       return
     }
 

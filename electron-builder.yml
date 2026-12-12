@@ -13,13 +13,15 @@ extraResources:
   - LICENSE
   - THIRD_PARTY_LICENSES.md
 # The device hub and agent-device run as separate Node processes (Electron in Node mode) and load native
-# modules, so they must live outside the asar archive.
+# modules, so they must live outside the asar archive. node-pty spawns its spawn-helper binary, which can't run from
+# inside the archive either.
 asarUnpack:
   - node_modules/expo-device-hub/**
   - node_modules/agent-device/**
   - node_modules/sharp/**
   - node_modules/@img/**
   - node_modules/node-datachannel/**
+  - node_modules/node-pty/**
 publish:
   provider: github
   owner: ryankuah

@@ -1,6 +1,6 @@
 // Pure operations on a board: unified cards (threads, docs, HTML elements, browsers, terminals,
 // locked DevTools sidecards, media), attached subcards, forks, chat drag-out cards, and drawings.
-import { getCardCore } from './cards.ts'
+import { defaultViewerFor, getCardCore } from './cards.ts'
 import type { CardCreateSpec } from './cards.ts'
 import type { Board, Card, DrawingShape, Message, MessageRef, ThreadProps, TraceItem, TurnUsage } from './model.ts'
 import {
@@ -12,11 +12,13 @@ import {
   FRAME_H,
   freeSpotNear,
   isThreadCard,
+  migrateFileCard,
   newId,
   normalizeRef,
   promoteCardRecord,
   rootOfCard,
   ROW_GAP,
+  spotBeside,
   threadPropsOf,
 } from './model.ts'
 import { escapeHtml, htmlToPlainText, markdownToHtml, toDocHtml } from './html.ts'
@@ -70,7 +72,15 @@ function patchMessage(b: Board, threadId: string, messageId: string, patch: Part
   )
 }
 
+/**
+ * Add a card. `kind` may name a file viewer (doc, code, pdf, sheet, image, video…) or 'file': with a file (or a board
+ * asset) the card is stored as a file card that opens with that viewer.
+ */
 export function addCard(b: Board, spec: CardCreateSpec, now = Date.now()): { board: Board; id: string } {
+  if (spec.kind === 'file') {
+    const name = typeof spec.props?.file === 'string' ? spec.props.file : spec.asset
+    if (name) spec = { ...spec, kind: defaultViewerFor(name) }
+  }
   const cardSpec = getCardCore(spec.kind)
   const id = spec.id ?? newId(cardSpec.idPrefix)
   const title = spec.title.trim() || (spec.kind === 'thread' ? NEW : cardSpec.label)
@@ -91,13 +101,24 @@ export function addCard(b: Board, spec: CardCreateSpec, now = Date.now()): { boa
     createdAt: now,
     updatedAt: now,
   }
-  let cards = [...b.cards, card]
+  let cards = [...b.cards, migrateFileCard(card)]
   if (spec.parentId) {
     cards = cards.map((c) =>
       c.id === spec.parentId ? { ...c, sidebarOpen: true, activeChildId: id, updatedAt: now } : c,
     )
   }
   return { board: touch({ ...b, cards }, now), id }
+}
+
+/** Show a file card with another viewer ("Open with…"); the file's default viewer clears the choice. */
+export function setFileViewer(b: Board, id: string, viewer: string, now = Date.now()): Board {
+  const c = cardOf(b, id)
+  if (!c || c.kind !== 'file') return b
+  const file = typeof c.props?.file === 'string' ? c.props.file : c.asset ?? ''
+  const props = { ...(c.props ?? {}) }
+  if (!file || defaultViewerFor(file) === viewer) delete props.viewer
+  else props.viewer = viewer
+  return touch({ ...b, cards: b.cards.map((x) => (x.id === id ? { ...x, props, updatedAt: now } : x)) }, now)
 }
 
 export function addThread(
@@ -190,33 +211,33 @@ export function renameCard(b: Board, id: string, title: string, now = Date.now()
   return patchCard(b, id, (c) => ({ ...c, title: clean, updatedAt: now }), now)
 }
 
-/** Explicitly toggle a card's floating top-right subcard bar (never auto-closed on deselect). */
+/**
+ * Open or close a card's side panel (its subcards, as tabs). Opening shows the subcard that was open last, else the
+ * first one; a card without subcards has no panel. `open` forces a state; leave it out to toggle.
+ */
 export function toggleCardSidebar(b: Board, id: string, open?: boolean, now = Date.now()): Board {
-  return patchCard(
-    b,
-    id,
-    (c) => {
-      const nextOpen = open ?? !c.sidebarOpen
-      return {
-        ...c,
-        sidebarOpen: nextOpen,
-      }
-    },
-    now,
-  )
+  const c = cardOf(b, id)
+  if (!c) return b
+  const kids = childrenOf(b, id)
+  const isOpen = Boolean(c.activeChildId && kids.some((k) => k.id === c.activeChildId))
+  const want = open ?? !isOpen
+  if (want === isOpen) return b
+  if (!want) return selectCardChild(b, id, undefined, now)
+  const next = kids.find((k) => k.id === c.lastChildId) ?? kids[0]
+  return next ? selectCardChild(b, id, next.id, now) : b
 }
 
-/** Select which subcard is open in a parent's attached side panel (pass undefined to hide the panel). */
+/** Select which subcard is open in a parent's side panel (undefined closes the panel and remembers the tab). */
 export function selectCardChild(b: Board, parentId: string, childId: string | undefined, now = Date.now()): Board {
   return patchCard(
     b,
     parentId,
     (c) => {
       if (!childId) {
-        const { activeChildId: _drop, ...rest } = c
-        return rest
+        const { activeChildId, ...rest } = c
+        return { ...rest, sidebarOpen: false, ...(activeChildId ? { lastChildId: activeChildId } : {}) }
       }
-      return { ...c, activeChildId: childId }
+      return { ...c, activeChildId: childId, sidebarOpen: true }
     },
     now,
   )
@@ -234,7 +255,8 @@ export function attachCard(b: Board, cardId: string, parentId: string, now = Dat
   const gone = new Set([cardId])
   const cards = b.cards.map((c) => {
     if (c.id === cardId) {
-      const { archived: _dropArch, ...rest } = c
+      // Its place in the old parent's tab row means nothing here: it goes last until moved.
+      const { archived: _dropArch, tabOrder: _oldTab, ...rest } = c
       return { ...rest, parentId, sidebarOpen: false, updatedAt: now }
     }
     if (c.id === parentId) {
@@ -248,6 +270,34 @@ export function attachCard(b: Board, cardId: string, parentId: string, now = Dat
   return touch({ ...b, cards }, now)
 }
 
+/**
+ * Put `cardId` among `parentId`'s tabs at `index` (counted in the tab row without it): a tab dragged within its row is
+ * reordered, a card or tab from elsewhere is attached there. The row's order is kept from then on.
+ */
+export function moveTab(b: Board, cardId: string, parentId: string, index: number, now = Date.now()): Board {
+  const card = cardOf(b, cardId)
+  if (!card || cardId === parentId) return b
+  if (card.lockedToParent && card.parentId !== parentId) return b
+  let next = card.parentId === parentId ? b : attachCard(b, cardId, parentId, now)
+  if (cardOf(next, cardId)?.parentId !== parentId) return b
+  const row = childrenOf(next, parentId).filter((c) => c.id !== cardId)
+  const at = Math.max(0, Math.min(Math.round(index), row.length))
+  row.splice(at, 0, cardOf(next, cardId)!)
+  const order = new Map(row.map((c, i) => [c.id, i]))
+  next = {
+    ...next,
+    cards: next.cards.map((c) => {
+      const o = order.get(c.id)
+      if (o === undefined) return c
+      if (c.id === parentId) return c
+      return c.tabOrder === o && c.id !== cardId ? c : { ...c, tabOrder: o, updatedAt: now }
+    }),
+  }
+  // The moved tab is the one shown.
+  next = { ...next, cards: next.cards.map((c) => (c.id === parentId && c.activeChildId !== cardId ? { ...c, activeChildId: cardId, updatedAt: now } : c)) }
+  return touch(next, now)
+}
+
 /** Promote a non-locked subcard out of its parent onto the board at `at`; its own subcards come with it. */
 export function promoteCard(b: Board, cardId: string, at: { x: number; y: number }, now = Date.now()): Board {
   const card = cardOf(b, cardId)
@@ -257,42 +307,6 @@ export function promoteCard(b: Board, cardId: string, at: { x: number; y: number
   const cards = b.cards.map((c) => {
     if (c.id === cardId) return { ...promoteCardRecord(c, at), updatedAt: now }
     if (oldParentId && c.id === oldParentId) return fixActiveChild(c, gone, b.cards)
-    return c
-  })
-  return touch({ ...b, cards }, now)
-}
-
-/**
- * "Make main": a subcard swaps with its parent. It takes the parent's position, size and place in the tree; the
- * old parent becomes its subcard with its panel open and keeps its other subcards. Both keep their ids, so
- * nothing remounts.
- */
-export function makeMainCard(b: Board, childId: string, now = Date.now()): Board {
-  const child = cardOf(b, childId)
-  if (!child?.parentId || child.lockedToParent || child.archived) return b
-  const parent = cardOf(b, child.parentId)
-  if (!parent || parent.archived || parent.lockedToParent) return b
-  const grandId = parent.parentId
-  const withSize = (c: Card, from: Card): Card => {
-    const next = { ...c }
-    if (from.cardW !== undefined) next.cardW = from.cardW
-    else delete next.cardW
-    if (from.cardH !== undefined) next.cardH = from.cardH
-    else delete next.cardH
-    return next
-  }
-  const cards = b.cards.map((c) => {
-    if (c.id === child.id) {
-      // Becoming top-level goes through promoteCardRecord so a fork turns into a standalone thread.
-      const base = grandId ? { ...c, parentId: grandId } : promoteCardRecord(c)
-      return { ...withSize(base, parent), x: parent.x, y: parent.y, sidebarOpen: true, activeChildId: parent.id, updatedAt: now }
-    }
-    if (c.id === parent.id) {
-      const { activeChildId: _drop, ...rest } = c
-      const keepOpen = c.activeChildId && c.activeChildId !== child.id ? { activeChildId: c.activeChildId } : {}
-      return { ...withSize(rest as Card, child), ...keepOpen, parentId: child.id, updatedAt: now }
-    }
-    if (grandId && c.id === grandId && c.activeChildId === parent.id) return { ...c, activeChildId: child.id, updatedAt: now }
     return c
   })
   return touch({ ...b, cards }, now)
@@ -637,37 +651,75 @@ export function convertForkToDoc(b: Board, forkId: string, now = Date.now()): { 
   return { board: next, docId: created.id }
 }
 
+/** Where an agent puts a card it makes: attached to its thread ("subcard") or on the board beside it ("board"). */
+export type AgentCardPlacement = 'subcard' | 'board'
+
 /**
- * Create a new doc or HTML element card for `threadId` (used by MCP `card_create`). `placement: "subcard"` (default)
- * attaches it to the thread; `"main"` makes it take the thread's place with the thread as its subcard.
+ * Add a card an agent made for `threadId` (MCP card_create, terminal_open, browser_open, or a parsed reply artifact).
+ * "subcard" (default) attaches it to the thread and opens it in the thread's side panel; "board" puts it on the board
+ * as its own card, in a free spot right of `near` (default: the thread). It is recorded on the thread's running reply,
+ * which links to it.
  */
+export function addAgentCard(
+  b: Board,
+  threadId: string | undefined,
+  spec: Omit<CardCreateSpec, 'x' | 'y' | 'parentId'> & { placement?: AgentCardPlacement | 'main'; near?: string },
+  now = Date.now(),
+): { board: Board; id: string; placement: AgentCardPlacement } {
+  const { placement: wanted, near, ...card } = spec
+  const t = cardOf(b, threadId)
+  const nearCard = cardOf(b, near)
+  // "main" was the old swap-with-the-thread placement; it now means a card of its own on the board.
+  const placement: AgentCardPlacement = !t || wanted === 'board' || wanted === 'main' ? 'board' : 'subcard'
+  let res: { board: Board; id: string }
+  if (placement === 'subcard') {
+    res = addCard(b, { ...card, parentId: t!.id, x: 0, y: 0 }, now)
+  } else {
+    const w = cardNodeWidth({ kind: card.kind, props: card.props } as Card)
+    const spot = spotBeside(b, nearCard && !nearCard.archived ? nearCard.id : t?.id, w)
+    res = addCard(b, { ...card, x: spot.x, y: spot.y }, now)
+  }
+  const board = t ? recordReplyCard(res.board, t.id, res.id) : res.board
+  return { board, id: res.id, placement }
+}
+
+/** Create a doc or HTML card for `threadId` (MCP `card_create`, parsed reply artifacts); see addAgentCard. */
 export function createThreadSubcard(
   b: Board,
   threadId: string,
-  spec: { kind: 'doc' | 'html'; title: string; content: string; placement?: 'subcard' | 'main'; file?: string },
+  spec: { kind: 'doc' | 'html'; title: string; content: string; placement?: AgentCardPlacement | 'main'; near?: string; file?: string },
   now = Date.now(),
-): { board: Board; id: string; html?: string } {
-  const t = cardOf(b, threadId)
-  // Agent-created cards attach to the calling thread itself, wherever it sits in the tree.
-  const hostParentId = t?.id
+): { board: Board; id: string; placement: AgentCardPlacement; html?: string } {
   const isDoc = spec.kind === 'doc'
   // A doc whose content is already in its file (`file`) keeps no body; otherwise the body is written to a file later.
   const body = isDoc ? (spec.file ? '' : toDocHtml(spec.content, spec.title)) : spec.content
-  const res = addCard(
+  const res = addAgentCard(
     b,
+    threadId,
     {
       kind: spec.kind,
       title: spec.title,
       body,
       ...(isDoc && spec.file ? { props: { file: spec.file } } : {}),
-      ...(hostParentId ? { parentId: hostParentId } : {}),
-      x: hostParentId ? 0 : 120,
-      y: hostParentId ? 0 : 120,
+      placement: spec.placement,
+      near: spec.near,
     },
     now,
   )
-  const board = spec.placement === 'main' && hostParentId ? makeMainCard(res.board, res.id, now) : res.board
-  return { board, id: res.id, ...(spec.kind === 'html' ? { html: spec.content } : {}) }
+  return { ...res, ...(spec.kind === 'html' ? { html: spec.content } : {}) }
+}
+
+/** Record a card the agent made on the thread's running reply (no-op when no reply is running). */
+export function recordReplyCard(b: Board, threadId: string, cardId: string): Board {
+  const t = cardOf(b, threadId)
+  if (!t || !isThreadCard(t)) return b
+  const msgs = threadPropsOf(t).messages
+  let msg: Message | undefined
+  for (let i = msgs.length - 1; i >= 0 && !msg; i--) if (msgs[i].role === 'agent' && msgs[i].status === 'running') msg = msgs[i]
+  if (!msg) return b
+  const existing = msg.createdCards ?? []
+  if (existing.includes(cardId)) return b
+  return patchMessage(b, threadId, msg.id, { createdCards: [...existing, cardId] }, b.updatedAt)
 }
 
 /** Update an existing doc or HTML card in place (used by MCP `card_update`). */
@@ -678,11 +730,11 @@ export function updateCardContent(
   now = Date.now(),
 ): { board: Board; html?: string } {
   const existing = cardOf(b, cardId)
-  if (!existing || (existing.kind !== 'doc' && existing.kind !== 'html')) return { board: b }
+  if (!existing || (cardKind(existing) !== 'doc' && existing.kind !== 'html')) return { board: b }
   const nextTitle = patch.title?.trim() || existing.title
   const nextBody =
     patch.content !== undefined
-      ? existing.kind === 'doc'
+      ? cardKind(existing) === 'doc'
         ? toDocHtml(patch.content, nextTitle)
         : patch.content
       : existing.body
@@ -694,7 +746,7 @@ export function updateCardContent(
       ...c,
       title: nextTitle,
       body: nextBody,
-      ...(c.kind === 'doc' && patch.content !== undefined ? { format: 'html' as const } : {}),
+      ...(cardKind(c) === 'doc' && patch.content !== undefined ? { format: 'html' as const } : {}),
       ...(htmlFile ? { htmlFile } : {}),
       updatedAt: now,
     }),
@@ -963,6 +1015,7 @@ export const retryReply = (b: Board, threadId: string, replyId: string, now = Da
       finishedAt: undefined,
       usage: undefined,
       changedFiles: undefined,
+      createdCards: undefined,
       wroteArtifact: undefined,
       wroteArtifactKind: undefined,
       providerMessageId: undefined,

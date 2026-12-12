@@ -1,11 +1,10 @@
 // Files behind file-backed cards: atomic reads/writes, watching, dialogs, the read-only codeboard-file:// protocol
-// (PDF and slide previews), per-format helpers (sheets via ExcelJS, pptx → PDF via LibreOffice) and file_read text.
+// (PDF previews), per-format helpers (sheets via ExcelJS) and file_read text.
 //
 // Self-writes: every write records the content hash before the rename lands, and the watcher only reports a change
 // when the disk hash differs from the last hash the app saw or wrote, so a card never "reloads" its own save.
 const crypto = require('node:crypto')
 const fs = require('node:fs')
-const os = require('node:os')
 const path = require('node:path')
 const { execFile } = require('node:child_process')
 
@@ -13,6 +12,13 @@ const FILE_SCHEME = 'codeboard-file'
 const WATCH_DEBOUNCE_MS = 80
 
 const hashOf = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
+
+/** What the watcher compares to tell whether a file changed: its hash, or size and mtime for big files. */
+function fingerprintOf(abs) {
+  const st = fs.statSync(abs)
+  if (st.size > HASH_LIMIT) return `big:${st.size}:${Math.round(st.mtimeMs)}`
+  return hashOf(fs.readFileSync(abs))
+}
 
 function writeAtomic(abs, buf, writeOpts) {
   fs.mkdirSync(path.dirname(abs), { recursive: true })
@@ -50,20 +56,23 @@ const MIME = {
   avif: 'image/avif',
   bmp: 'image/bmp',
   svg: 'image/svg+xml',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  ogv: 'video/ogg',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/ogg',
+  flac: 'audio/flac',
 }
 
-function findSoffice(env = process.env) {
-  const candidates = [
-    env.CODEBOARD_SOFFICE,
-    '/Applications/LibreOffice.app/Contents/MacOS/soffice',
-    '/opt/homebrew/bin/soffice',
-    '/usr/local/bin/soffice',
-    '/usr/bin/soffice',
-    '/usr/bin/libreoffice',
-    'C:\\Program Files\\LibreOffice\\program\\soffice.exe',
-  ].filter(Boolean)
-  return candidates.find((p) => fs.existsSync(p)) || ''
-}
+/** Files bigger than this (videos, mostly) are fingerprinted by size and time instead of hashing every byte. */
+const HASH_LIMIT = 16 * 1024 * 1024
 
 /** Does git ignore `rel` (a path inside the repo)? false when git isn't available. */
 function gitIgnores(codebasePath, rel) {
@@ -120,18 +129,15 @@ function createExclusive(abs, buf) {
 }
 
 /**
- * @param {{ emit?: (ev: any) => void, dialog?: any, env?: NodeJS.ProcessEnv, cacheDir?: string }} opts
+ * @param {{ emit?: (ev: any) => void, dialog?: any, env?: NodeJS.ProcessEnv }} opts
  */
 function createCardFileService(opts = {}) {
   const emit = opts.emit ?? (() => {})
   const dialog = opts.dialog
   const shell = opts.shell
-  const cacheDir = opts.cacheDir ?? path.join(os.tmpdir(), 'codeboard-previews')
   const known = new Map() // abs -> last content hash the app read or wrote
   const dirWatchers = new Map() // dir -> { watcher, files: Map<base, refs>, timers: Map<base, timeout> }
   const served = new Set() // absolute paths the codeboard-file:// protocol may serve
-  const activeProcs = new Set() // in-flight soffice conversions killed on closeAll
-  const pendingPreviews = new Map() // pdf path -> in-flight conversion promise
 
   const norm = (p) => {
     const s = String(p || '').trim()
@@ -140,9 +146,9 @@ function createCardFileService(opts = {}) {
   }
 
   function checkAndEmit(abs) {
-    let buf
+    let h
     try {
-      buf = fs.readFileSync(abs)
+      h = fingerprintOf(abs)
     } catch {
       if (known.get(abs) !== null) {
         known.set(abs, null)
@@ -150,7 +156,6 @@ function createCardFileService(opts = {}) {
       }
       return
     }
-    const h = hashOf(buf)
     if (known.get(abs) === h) return
     const wasMissing = known.get(abs) === null
     known.set(abs, h)
@@ -186,7 +191,7 @@ function createCardFileService(opts = {}) {
     entry.files.set(base, (entry.files.get(base) || 0) + 1)
     if (!known.has(abs)) {
       try {
-        known.set(abs, hashOf(fs.readFileSync(abs)))
+        known.set(abs, fingerprintOf(abs))
       } catch {
         known.set(abs, null)
       }
@@ -309,6 +314,14 @@ function createCardFileService(opts = {}) {
     return res.canceled ? [] : res.filePaths
   }
 
+  /** Open the file in the app the system uses for it (the generic file card's button). */
+  async function openPath({ path: p }) {
+    if (!shell) throw new Error('No shell available')
+    const err = await shell.openPath(norm(p))
+    if (err) throw new Error(err)
+    return true
+  }
+
   async function saveDialog({ title = 'Save to project folder', defaultPath } = {}) {
     if (!dialog) throw new Error('No dialog available')
     const res = await dialog.showSaveDialog({ title, ...(defaultPath ? { defaultPath } : {}) })
@@ -395,48 +408,36 @@ function createCardFileService(opts = {}) {
     throw new Error('Too many files with that name')
   }
 
-  /** PDF preview of a .pptx, converted by LibreOffice and cached by content hash. */
-  async function slidesPreview({ path: p }) {
-    const abs = norm(p)
-    const soffice = findSoffice(opts.env)
-    if (!soffice) return { ok: false, reason: 'needs-libreoffice' }
-    const h = hashOf(await fs.promises.readFile(abs)).slice(0, 16)
-    const outDir = path.join(cacheDir, h)
-    const pdf = path.join(outDir, `${path.basename(abs, path.extname(abs))}.pdf`)
-    if (!fs.existsSync(pdf)) {
-      let job = pendingPreviews.get(pdf)
-      if (!job) {
-        fs.mkdirSync(outDir, { recursive: true })
-        job = new Promise((resolve, reject) => {
-          const child = execFile(soffice, ['--headless', '--convert-to', 'pdf', '--outdir', outDir, abs], { timeout: 120_000 }, (err) => {
-            activeProcs.delete(child)
-            if (err) reject(err)
-            else resolve()
-          })
-          activeProcs.add(child)
-        }).finally(() => pendingPreviews.delete(pdf))
-        pendingPreviews.set(pdf, job)
-      }
-      await job
-      if (!fs.existsSync(pdf)) return { ok: false, reason: 'conversion-failed' }
-    }
-    served.add(pdf)
-    return { ok: true, pdfPath: pdf }
-  }
-
   async function fileText({ path: p, offset, limit }) {
     return require('./file-text.cjs').readFileText(norm(p), { offset, limit })
   }
 
-  /** codeboard-file://local/<encoded absolute path> → the file, for opened cards only. */
-  function protocolResponse(url) {
+  /** codeboard-file://local/<encoded absolute path> → the file, for opened cards only. Video and audio stream by range. */
+  function protocolResponse(url, rangeHeader) {
     try {
       const u = new URL(url)
       const abs = norm(decodeURIComponent(u.pathname.replace(/^\/+/, '/')))
       if (u.hostname !== 'local' || !served.has(abs)) return new Response('Not found', { status: 404 })
-      const buf = fs.readFileSync(abs)
       const type = MIME[path.extname(abs).slice(1).toLowerCase()] || 'application/octet-stream'
-      return new Response(buf, { headers: { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } })
+      const headers = { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }
+      if (/^(video|audio)\//.test(type)) {
+        const { Readable } = require('node:stream')
+        const total = fs.statSync(abs).size
+        const m = typeof rangeHeader === 'string' && /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
+        if (m && (m[1] || m[2])) {
+          const start = m[1] ? Number.parseInt(m[1], 10) : Math.max(0, total - Number.parseInt(m[2], 10))
+          const end = m[1] && m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1
+          if (!total || Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+            return new Response(null, { status: 416, headers: { 'content-range': `bytes */${total}` } })
+          }
+          return new Response(Readable.toWeb(fs.createReadStream(abs, { start, end })), {
+            status: 206,
+            headers: { ...headers, 'accept-ranges': 'bytes', 'content-range': `bytes ${start}-${end}/${total}`, 'content-length': String(end - start + 1) },
+          })
+        }
+        return new Response(Readable.toWeb(fs.createReadStream(abs)), { headers: { ...headers, 'accept-ranges': 'bytes', 'content-length': String(total) } })
+      }
+      return new Response(fs.readFileSync(abs), { headers })
     } catch {
       return new Response('Not found', { status: 404 })
     }
@@ -449,14 +450,6 @@ function createCardFileService(opts = {}) {
       e.watcher.close()
     }
     dirWatchers.clear()
-    for (const child of activeProcs) {
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        /* ignore */
-      }
-    }
-    activeProcs.clear()
   }
 
   return {
@@ -468,13 +461,13 @@ function createCardFileService(opts = {}) {
     unwatch,
     openDialog,
     saveDialog,
+    openPath,
     ensureFilesDir,
     reveal,
     trash,
     sheetRead,
     sheetWrite,
     createFile,
-    slidesPreview,
     fileText,
     protocolResponse,
     closeAll,
@@ -489,8 +482,8 @@ function registerFileScheme() {
 
 function serveCardFiles(service) {
   const { ipcMain, protocol } = require('electron')
-  protocol.handle(FILE_SCHEME, (request) => service.protocolResponse(request.url))
-  const OPS = new Set(['stat', 'read', 'write', 'rename', 'watch', 'unwatch', 'openDialog', 'saveDialog', 'ensureFilesDir', 'reveal', 'trash', 'sheetRead', 'sheetWrite', 'createFile', 'slidesPreview', 'fileText'])
+  protocol.handle(FILE_SCHEME, (request) => service.protocolResponse(request.url, request.headers?.get?.('range') ?? undefined))
+  const OPS = new Set(['stat', 'read', 'write', 'rename', 'watch', 'unwatch', 'openDialog', 'saveDialog', 'openPath', 'ensureFilesDir', 'reveal', 'trash', 'sheetRead', 'sheetWrite', 'createFile', 'fileText'])
   ipcMain.handle('cardfiles', async (_event, op, args) => {
     try {
       if (!OPS.has(String(op))) throw new Error(`Unknown file op: ${op}`)

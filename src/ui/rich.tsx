@@ -2,8 +2,9 @@
 // charts (bar, timeline, flow), sandboxed live widgets, file links, and section references.
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Lexer } from 'marked'
-import { ArrowRight, Code2, ExternalLink, Maximize2, Play, RefreshCw, X } from 'lucide-react'
+import { ArrowRight, Code2, ExternalLink, LayoutPanelTop, Maximize2, Play, RefreshCw, X } from 'lucide-react'
 import { ensureHtmlBody, parseVideoUrl, sectionIdFromHref } from '../core/html'
+import { cardIdFromLink } from '../core/links'
 import { boardStore, openExternalUrl, openFilePath } from './bridge'
 
 type RenderEnv = {
@@ -14,6 +15,8 @@ type RenderEnv = {
   titleOf: (id: string) => string | undefined
   onOpenSection?: (id: string) => void
   onOpenExternal?: (url: string) => void
+  /** Open a card linked as codeboard://card/<id>. */
+  onOpenCard?: (id: string) => void
 }
 
 const FILE_PATH_RE = /(?<![A-Za-z0-9_:/])((?:\/[\w.@+-]+(?:\/[\w.@+-]+)*|(?:[\w.-]+\/)+[\w.@+-]+)\.(?:ts|tsx|js|jsx|cjs|mjs|json|css|scss|html|md|py|go|rs|rb|java|kt|swift|c|cpp|h|hpp|sh|yaml|yml|toml|sql))(?::(\d+(?:-\d+)?))?\b/g
@@ -569,6 +572,26 @@ function renderDomNode(node: ChildNode, key: React.Key, env: RenderEnv): React.R
     const id = el.dataset.sectionLink || sectionIdFromHref(el.getAttribute('href') || '')
     if (id) return <SectionRef key={key} id={id} label={children()} env={env} />
     const href = el.getAttribute('href') || ''
+    const cardId = el.dataset.cardLink || cardIdFromLink(href)
+    if (cardId) {
+      return (
+        <button
+          key={key}
+          type="button"
+          className="clink clink-card"
+          title="Open this card on the board"
+          disabled={!env.onOpenCard}
+          onClick={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            env.onOpenCard?.(cardId)
+          }}
+        >
+          <LayoutPanelTop size={11} />
+          {children()}
+        </button>
+      )
+    }
     if (/^(?:file:\/\/|\/)/.test(href)) {
       const cleanPath = href.replace(/^file:\/\//, '').replace(/:\d+(?:-\d+)?$/, '')
       return (
@@ -646,6 +669,7 @@ export function RichBody({
   titleOf = NO_TITLE,
   onOpenSection,
   onOpenExternal = DEFAULT_OPEN_EXTERNAL,
+  onOpenCard,
   className = '',
 }: {
   boardId: string
@@ -655,6 +679,7 @@ export function RichBody({
   titleOf?: (id: string) => string | undefined
   onOpenSection?: (id: string) => void
   onOpenExternal?: (url: string) => void
+  onOpenCard?: (id: string) => void
   className?: string
 }) {
   const parsed = useMemo(() => {
@@ -662,7 +687,7 @@ export function RichBody({
     if (!clean.trim()) return null
     return new DOMParser().parseFromString(clean, 'text/html').body
   }, [html])
-  const env: RenderEnv = { boardId, codebasePath, exists, titleOf, onOpenSection, onOpenExternal }
+  const env: RenderEnv = { boardId, codebasePath, exists, titleOf, onOpenSection, onOpenExternal, onOpenCard }
   if (!parsed) return null
   return <div className={`rich-body ${className}`}>{[...parsed.childNodes].map((node, idx) => renderDomNode(node, idx, env))}</div>
 }

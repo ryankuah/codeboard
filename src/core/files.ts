@@ -1,7 +1,7 @@
 // File-backed cards: a card is a view of a real file. board.json keeps the layout, the title and the path; the file
 // is the single source of truth. Pure helpers (no Node or DOM), shared by the renderer, the runner and unit tests.
 import type { Board, Card, CardKind } from './model.ts'
-import { isRunning, isThreadCard, threadPropsOf } from './model.ts'
+import { cardKind, isRunning, isThreadCard, threadPropsOf } from './model.ts'
 
 /** Where new files go, relative to the project folder. */
 export const FILES_DIR = '.codeboard/files'
@@ -186,7 +186,7 @@ export function pendingFileSyncs(board: Board, opts: { docsToFiles: boolean }): 
       if (c.body) out.push({ type: 'write-html', cardId: c.id, html: c.body })
       continue
     }
-    if (c.kind !== 'doc' || !opts.docsToFiles) continue
+    if (cardKind(c) !== 'doc' || !opts.docsToFiles) continue
     const file = cardFileOf(c)
     if (file) {
       if (c.body) out.push({ type: 'write-doc', cardId: c.id, file, html: c.body })
@@ -223,6 +223,6 @@ export function lockableFileOf(
   codebasePath: string | undefined,
   specOf: (kind: CardKind) => { files?: CardFileSpec } | undefined,
 ): string | undefined {
-  if (!card || !specOf(card.kind)?.files?.lockable) return undefined
+  if (!card || !specOf(cardKind(card))?.files?.lockable) return undefined
   return cardAbsPath(card, codebasePath)
 }

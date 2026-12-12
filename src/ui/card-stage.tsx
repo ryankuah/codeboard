@@ -1,6 +1,6 @@
 // Flat zero-unmount CardStage: every non-archived card mounts ONCE keyed by card.id
 // and never changes DOM parent across canvas, attached side panels, and viewport pickup.
-// - Top-right single-row floating overlay lists attached subcards (toggled manually, never auto-hides)
+// - A card's layers button opens its side panel; the panel's tab row lists the card's subcards (switch, drag out, add)
 // - Attached subcard panels sit flush on the right edge with independent width & height resizing
 // - Unified group z-ordering: selecting a subpanel raises its parent card with it as one unit
 // - Dragging a standalone card next to a card's right edge docks it as a hidable subcard
@@ -11,7 +11,6 @@ import { createPortal } from 'react-dom'
 import type { Viewport } from '@xyflow/react'
 import {
   Archive,
-  ArrowLeftRight,
   ArrowUpRight,
   Bug,
   FilePlus2,
@@ -25,6 +24,7 @@ import {
   MoreHorizontal,
   PanelRight,
   Pin,
+  Plus,
   Terminal,
   Trash2,
   Undo2,
@@ -50,6 +50,8 @@ import { getCardUI, renderCardIcon } from './card-registry'
 import { isTerminalRunning, subscribeTerminals } from './cards/terminal-card'
 import { ForkPrompt } from './chat'
 import type { AgentControlProps } from './connections'
+import { dropTargetAt, setDropSelect, showDropHint } from './drop-targets'
+import type { DropTarget } from './drop-targets'
 import { CardBodyView } from './frames'
 import type { FrameActions } from './frames'
 import type { CardRect } from './board-nodes'
@@ -67,7 +69,78 @@ export type PickedUpState = {
 export type DropIntent =
   | { kind: 'reference'; targetId: string; targetTitle: string }
   | { kind: 'attach'; targetId: string; targetTitle: string }
+  /** Into a side panel's tab row, at `index` among its tabs (a tab of that row is reordered). */
+  | { kind: 'tab'; targetId: string; targetTitle: string; index: number; row: HTMLElement }
+  /** Into a card's content (an image card into a doc): the target card says what happens. */
+  | { kind: 'insert'; targetId: string; targetTitle: string; label: string; target: DropTarget; el: HTMLElement }
   | null
+
+/** What letting go does, for the dragged tab's ghost. */
+function intentHint(intent: DropIntent): string {
+  if (!intent) return 'Detach to board'
+  if (intent.kind === 'reference') return `Reference in ${intent.targetTitle}`
+  if (intent.kind === 'attach') return `Attach to ${intent.targetTitle}`
+  if (intent.kind === 'tab') return `Move to ${intent.targetTitle} tabs`
+  return intent.label
+}
+
+/** Show where a tab would go in a tab row (a gap before the tab at `index`, or after the last), or clear it. */
+function showTabGap(intent: DropIntent, draggedId: string) {
+  for (const el of document.querySelectorAll('.panel-tab.gap-before, .panel-tab.gap-after')) el.classList.remove('gap-before', 'gap-after')
+  if (intent?.kind !== 'tab') return
+  const tabs = Array.from(intent.row.querySelectorAll<HTMLElement>('.panel-tab[data-tab-id]')).filter((t) => t.dataset.tabId !== draggedId)
+  if (!tabs.length) return
+  if (intent.index < tabs.length) tabs[intent.index].classList.add('gap-before')
+  else tabs[tabs.length - 1].classList.add('gap-after')
+}
+
+/** The tab row under the point, and where among its tabs (without the dragged one) a drop would go. */
+function tabRowAt(clientX: number, clientY: number, draggedId: string): { parentId: string; index: number; row: HTMLElement } | null {
+  for (const el of document.elementsFromPoint(clientX, clientY)) {
+    const row = (el as HTMLElement).closest?.<HTMLElement>('.panel-tabs[data-tabs-parent]')
+    if (!row) continue
+    const tabs = Array.from(row.querySelectorAll<HTMLElement>('.panel-tab[data-tab-id]')).filter((t) => t.dataset.tabId !== draggedId)
+    const index = tabs.filter((t) => {
+      const r = t.getBoundingClientRect()
+      return r.left + r.width / 2 < clientX
+    }).length
+    return { parentId: row.dataset.tabsParent!, index, row }
+  }
+  return null
+}
+
+/**
+ * Hovering a card's closed side-panel button while dragging opens the panel after a moment, so a card can go into
+ * its tab row. One per drag.
+ */
+const SPRING_OPEN_MS = 400
+function springOpener(open: (cardId: string) => void) {
+  let over: string | null = null
+  let timer = 0
+  const cancel = () => {
+    window.clearTimeout(timer)
+    over = null
+  }
+  return {
+    at(x: number, y: number) {
+      // Every layer under the point: a card dragged by its header is itself the topmost element there.
+      const btn = document
+        .elementsFromPoint(x, y)
+        .map((el) => el.closest<HTMLElement>('.sidebar-toggle-btn.has-subcards:not(.on)'))
+        .find(Boolean)
+      const id = btn?.closest<HTMLElement>('[data-frame-id]')?.dataset.frameId ?? null
+      if (id === over) return
+      cancel()
+      if (!id) return
+      over = id
+      timer = window.setTimeout(() => {
+        if (over === id) open(id)
+        over = null
+      }, SPRING_OPEN_MS)
+    },
+    cancel,
+  }
+}
 
 type CardPlacement = {
   mode: 'canvas' | 'picked' | 'child-canvas' | 'child-picked' | 'hidden'
@@ -136,7 +209,19 @@ function findDropTarget(
   clientX: number,
   clientY: number,
   excludeIds: Set<string>,
+  dragged?: Card,
 ): DropIntent {
+  // A side panel's tab row: the card goes in among the tabs (its own row reorders it).
+  if (dragged) {
+    const row = tabRowAt(clientX, clientY, dragged.id)
+    if (row) {
+      const parent = cardOf(board, row.parentId)
+      const inOwnSubtree = row.parentId === dragged.id || descendantsOf(board, dragged.id).some((d) => d.id === row.parentId)
+      const lockedElsewhere = dragged.lockedToParent && dragged.parentId !== row.parentId
+      if (parent && !inOwnSubtree && !lockedElsewhere) return { kind: 'tab', targetId: row.parentId, targetTitle: parent.title, index: row.index, row: row.row }
+      return null
+    }
+  }
   // Check the right-edge dock zone on every visible card first (subcards nest to any depth).
   let bestAttach: { id: string; title: string; dist: number } | null = null
   for (const c of board.cards) {
@@ -157,6 +242,12 @@ function findDropTarget(
   }
   if (bestAttach) {
     return { kind: 'attach', targetId: bestAttach.id, targetTitle: bestAttach.title }
+  }
+
+  // Content a card takes inside it (an image card into a doc or a Word document).
+  if (dragged) {
+    const hit = dropTargetAt(clientX, clientY, { kind: 'card', card: dragged }, { passThrough: excludeIds })
+    if (hit) return { kind: 'insert', targetId: hit.cardId, targetTitle: cardOf(board, hit.cardId)?.title ?? '', label: hit.label, target: hit.target, el: hit.el }
   }
 
   // Otherwise check if dropped directly over a Thread card (for chat composer reference).
@@ -205,61 +296,155 @@ function CardResizeHandles({
   )
 }
 
-// ─── Single-Row Floating Subcard Overlay (Top-Right of Card) ─────────────────
+// ─── Side panel: tab row + "add subcard" menu ───────────────────────────────
 
-const FloatingSubcardBar = memo(function FloatingSubcardBar({
+type AttachOption = { key: string; label: string; icon: React.ReactNode; run(): void }
+
+function attachOptions(card: Card, childrenCards: Card[], actions: FrameActions): AttachOption[] {
+  const isBrowser = cardKind(card) === 'browser'
+  const hasDevTools = childrenCards.some((k) => k.kind === 'devtools')
+  return [
+    { key: 'thread', label: 'Thread', icon: <MessageSquarePlus size={13} />, run: () => actions.addChildCard(card.id, 'thread') },
+    { key: 'terminal', label: 'Terminal', icon: <Terminal size={13} />, run: () => actions.addChildCard(card.id, 'terminal', { title: 'Terminal' }) },
+    { key: 'note', label: 'Note', icon: <FilePlus2 size={13} />, run: () => actions.addChildCard(card.id, 'doc', { title: 'Note' }) },
+    ...(isBrowser && !hasDevTools
+      ? [{ key: 'devtools', label: 'DevTools', icon: <Bug size={13} />, run: () => actions.toggleBrowserDevTools(card.id) }]
+      : []),
+  ]
+}
+
+/** A button that opens a small menu of subcards to attach to `card` (each opens in its side panel). */
+function AttachMenuButton({
   card,
   childrenCards,
-  activeChildId,
-  runningTerminals,
   actions,
-  onStartChildDrag,
+  className,
+  title,
+  children,
 }: {
   card: Card
   childrenCards: Card[]
-  activeChildId?: string
-  runningTerminals: Set<string>
+  actions: FrameActions
+  className: string
+  title: string
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLSpanElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const down = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false)
+    }
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false)
+    window.addEventListener('pointerdown', down, true)
+    window.addEventListener('keydown', key)
+    return () => {
+      window.removeEventListener('pointerdown', down, true)
+      window.removeEventListener('keydown', key)
+    }
+  }, [open])
+  return (
+    <span className="attach-menu-anchor" ref={ref}>
+      <button
+        type="button"
+        className={className}
+        aria-label={`${title} to ${card.title}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={title}
+        onClick={(e) => {
+          e.stopPropagation()
+          setOpen((o) => !o)
+        }}
+      >
+        {children}
+      </button>
+      {open && (
+        <div className="attach-menu" role="menu" aria-label={`Attach to ${card.title}`}>
+          {attachOptions(card, childrenCards, actions).map((o) => (
+            <button
+              key={o.key}
+              type="button"
+              role="menuitem"
+              onClick={(e) => {
+                e.stopPropagation()
+                setOpen(false)
+                o.run()
+              }}
+            >
+              {o.icon}
+              <span>{o.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </span>
+  )
+}
+
+/**
+ * The tab row on top of a card's side panel: one tab per subcard of `parent`. Click a tab to show it; drag a tab
+ * out to put it on the board (or onto another card); + attaches a new subcard; × closes the panel.
+ */
+const PanelTabs = memo(function PanelTabs({
+  parent,
+  siblings,
+  activeId,
+  actions,
+  onStartChildDrag,
+}: {
+  parent: Card
+  siblings: Card[]
+  activeId: string
   actions: FrameActions
   onStartChildDrag(child: Card, e: React.PointerEvent): void
 }) {
-  const isBrowser = cardKind(card) === 'browser'
-  const hasDevTools = childrenCards.some((k) => k.kind === 'devtools')
-
+  const terminalIds = useMemo(() => siblings.filter((k) => k.kind === 'terminal').map((k) => k.id), [siblings])
+  const runningTerminals = useRunningTerminals(terminalIds)
+  const listRef = useRef<HTMLDivElement>(null)
+  // Keep the open tab in view when there are more tabs than fit.
+  useEffect(() => {
+    listRef.current?.querySelector<HTMLElement>('.panel-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [activeId])
   return (
     <div
-      className="card-subbar-overlay nodrag nowheel"
-      role="toolbar"
-      aria-label={`${card.title} attached subcards`}
+      className="panel-tabs nodrag"
+      data-tabs-parent={parent.id}
+      role="tablist"
+      aria-label={`${parent.title} subcards`}
       onPointerDown={(e) => e.stopPropagation()}
+      onWheel={(e) => {
+        // A vertical wheel over the tabs scrolls them sideways.
+        if (listRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX)) listRef.current.scrollLeft += e.deltaY
+      }}
     >
-      <div className="subbar-chips">
-        {childrenCards.map((child) => {
-          const isOpen = activeChildId === child.id
-          const childRunning = isRunning(child) || runningTerminals.has(child.id)
+      <div className="panel-tab-list nowheel" ref={listRef}>
+        {siblings.map((child) => {
+          const isOpen = child.id === activeId
+          const running = isRunning(child) || runningTerminals.has(child.id)
           const isFork = child.kind === 'thread' && Boolean(threadPropsOf(child).forkOf)
           return (
-            <div key={child.id} className={`subbar-chip${isOpen ? ' active' : ''}${child.lockedToParent ? ' locked' : ''}`}>
+            <div key={child.id} data-tab-id={child.id} className={`panel-tab${isOpen ? ' active' : ''}${child.lockedToParent ? ' locked' : ''}`}>
               <button
                 type="button"
-                className="subbar-chip-main"
-                title={
-                  child.lockedToParent
-                    ? `${child.title} — click to toggle side panel (locked to ${card.title})`
-                    : `${child.title} — click to toggle side panel, drag out to detach`
-                }
+                role="tab"
+                aria-selected={isOpen}
+                className="panel-tab-main"
+                title={child.lockedToParent ? `${child.title} (stays with ${parent.title})` : `${child.title} — drag out to put it on the board`}
                 onPointerDown={(e) => {
                   if (e.button !== 0) return
                   onStartChildDrag(child, e)
                 }}
               >
                 {isFork ? <GitBranch size={12} className="item-icon fork" /> : renderCardIcon(cardKind(child), 12)}
-                <span className="subbar-chip-label">{child.title}</span>
-                {childRunning && <span className="card-rail-live-dot" title="Running" />}
-                {child.lockedToParent && <Lock size={10} className="subbar-lock-icon" />}
+                <span className="panel-tab-label">{child.title}</span>
+                {running && <span className="card-rail-live-dot" title="Running" />}
+                {child.lockedToParent && <Lock size={10} className="panel-tab-lock" />}
               </button>
               <button
                 type="button"
-                className="iconbtn subbar-chip-x"
+                className="iconbtn panel-tab-x"
                 aria-label={`Remove ${child.title}`}
                 title={child.kind === 'devtools' ? 'Close DevTools' : 'Delete subcard'}
                 onClick={(e) => {
@@ -272,49 +457,22 @@ const FloatingSubcardBar = memo(function FloatingSubcardBar({
             </div>
           )
         })}
-        {!childrenCards.length && <span className="subbar-empty">No subcards</span>}
       </div>
-
-      <div className="subbar-add">
-        <button
-          type="button"
-          className="iconbtn"
-          aria-label={`Attach thread to ${card.title}`}
-          title="Attach new thread"
-          onClick={() => actions.addChildCard(card.id, 'thread')}
-        >
-          <MessageSquarePlus size={12} />
-        </button>
-        <button
-          type="button"
-          className="iconbtn"
-          aria-label={`Attach terminal to ${card.title}`}
-          title="Attach new terminal"
-          onClick={() => actions.addChildCard(card.id, 'terminal', { title: 'Terminal' })}
-        >
-          <Terminal size={12} />
-        </button>
-        <button
-          type="button"
-          className="iconbtn"
-          aria-label={`Attach note to ${card.title}`}
-          title="Attach new document"
-          onClick={() => actions.addChildCard(card.id, 'doc', { title: 'Note' })}
-        >
-          <FilePlus2 size={12} />
-        </button>
-        {isBrowser && !hasDevTools && (
-          <button
-            type="button"
-            className="iconbtn"
-            aria-label={`Open DevTools for ${card.title}`}
-            title="Attach DevTools"
-            onClick={() => actions.toggleBrowserDevTools(card.id)}
-          >
-            <Bug size={12} />
-          </button>
-        )}
-      </div>
+      <AttachMenuButton card={parent} childrenCards={siblings} actions={actions} className="iconbtn panel-tabs-btn" title="Attach">
+        <Plus size={13} />
+      </AttachMenuButton>
+      <button
+        type="button"
+        className="iconbtn panel-tabs-btn"
+        aria-label={`Close ${parent.title} side panel`}
+        title="Close panel"
+        onClick={(e) => {
+          e.stopPropagation()
+          actions.selectChild(parent.id, undefined)
+        }}
+      >
+        <X size={13} />
+      </button>
     </div>
   )
 })
@@ -413,9 +571,10 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
   const isLocked = Boolean(card.lockedToParent)
   const icon = isFork ? <GitBranch size={13} className="item-icon fork" /> : renderCardIcon(kind, 13)
   const childrenCards = useMemo(() => childrenOf(board, card.id), [board, card.id])
-  // Every card, subcards included, has its own floating subcard row (subcards nest to any depth).
-  const subbarOpen = Boolean(card.sidebarOpen)
+  // Every card, subcards included, can have its own side panel of subcards (they nest to any depth).
   const hasOpenSplitChild = Boolean(card.activeChildId && childrenCards.some((k) => k.id === card.activeChildId))
+  const siblings = useMemo(() => (isSplitChild && card.parentId ? childrenOf(board, card.parentId) : []), [board, card.parentId, isSplitChild])
+  const panelParent = isSplitChild ? cardOf(board, card.parentId) : undefined
 
   const terminalIds = useMemo(
     () => [...(kind === 'terminal' ? [card.id] : []), ...childrenCards.filter((k) => k.kind === 'terminal').map((k) => k.id)],
@@ -503,6 +662,9 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
         )}
 
         <div className="card-main-col" style={{ width }}>
+          {isSplitChild && panelParent && siblings.length > 0 && (
+            <PanelTabs parent={panelParent} siblings={siblings} activeId={card.id} actions={actions} onStartChildDrag={onStartChildDrag} />
+          )}
           <header
             className={`rf-card-head${isLocked ? ' locked' : ' rf-drag-handle'}`}
             onPointerDown={(e) => {
@@ -519,7 +681,9 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               onContextMenu(card.id, e.clientX, e.clientY)
             }}
           >
-            {active && HeaderLeft ? (
+            {isSplitChild && !(active && HeaderLeft) ? (
+              <span className="rf-card-title panel-head-spacer" aria-hidden="true" />
+            ) : active && HeaderLeft ? (
               <HeaderLeft
                 board={board}
                 card={card}
@@ -570,19 +734,15 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               )}
 
               {childrenCards.length === 0 && (
-                <button
-                  type="button"
-                  className={`iconbtn card-head-hover-action sidebar-toggle-btn${subbarOpen || hasOpenSplitChild ? ' on' : ''}`}
-                  aria-pressed={subbarOpen}
-                  aria-label={`Toggle sidebar for ${card.title}`}
-                  title={subbarOpen ? 'Hide subcards bar' : 'Show attached subcards'}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    actions.toggleSidebar(card.id)
-                  }}
+                <AttachMenuButton
+                  card={card}
+                  childrenCards={childrenCards}
+                  actions={actions}
+                  className="iconbtn card-head-hover-action sidebar-toggle-btn"
+                  title="Attach a subcard"
                 >
                   <PanelRight size={13} />
-                </button>
+                </AttachMenuButton>
               )}
 
               {!isLocked &&
@@ -629,53 +789,21 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                   </button>
                 ))}
 
-              {isSplitChild && card.parentId && (
-                <>
-                  {!isLocked && (
-                    <button
-                      type="button"
-                      className="iconbtn card-head-hover-action"
-                      aria-label={`Make ${card.title} main`}
-                      title="Make main: swap places with the parent card"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        actions.makeMain(card.id)
-                      }}
-                    >
-                      <ArrowLeftRight size={13} />
-                    </button>
-                  )}
-                  {!isLocked && (
-                    <button
-                      type="button"
-                      className="iconbtn card-head-hover-action"
-                      aria-label={`Promote ${card.title} to board`}
-                      title="Detach to standalone board card"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        const parent = cardOf(board, card.parentId)
-                        const spot = parent
-                          ? { x: parent.x + cardNodeWidth(parent) + 60, y: parent.y }
-                          : { x: 200, y: 200 }
-                        actions.promoteCard(card.id, spot)
-                      }}
-                    >
-                      <ArrowUpRight size={13} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="iconbtn split-close-btn"
-                    aria-label={`Close ${card.title} pane`}
-                    title="Hide attached panel"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      actions.selectChild(card.parentId!, undefined)
-                    }}
-                  >
-                    <X size={13} />
-                  </button>
-                </>
+              {isSplitChild && card.parentId && !isLocked && (
+                <button
+                  type="button"
+                  className="iconbtn card-head-hover-action"
+                  aria-label={`Promote ${card.title} to board`}
+                  title="Put on the board as its own card"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    const parent = cardOf(board, card.parentId)
+                    const spot = parent ? { x: parent.x + cardNodeWidth(parent) + 60, y: parent.y } : { x: 200, y: 200 }
+                    actions.promoteCard(card.id, spot)
+                  }}
+                >
+                  <ArrowUpRight size={13} />
+                </button>
               )}
 
               {!isSplitChild && isThread && (
@@ -728,10 +856,10 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                   <span className="card-head-sep card-head-hover-action" aria-hidden="true" />
                   <button
                     type="button"
-                    className={`iconbtn sidebar-toggle-btn has-subcards${subbarOpen ? ' on' : ''}`}
-                    aria-pressed={subbarOpen}
-                    aria-label={`Toggle sidebar for ${card.title}`}
-                    title={subbarOpen ? 'Hide subcards bar' : 'Show attached subcards'}
+                    className={`iconbtn sidebar-toggle-btn has-subcards${hasOpenSplitChild ? ' on' : ''}`}
+                    aria-pressed={hasOpenSplitChild}
+                    aria-label={`Toggle side panel for ${card.title}`}
+                    title={hasOpenSplitChild ? 'Close the side panel' : `Open the side panel (${childrenCards.length} subcard${childrenCards.length === 1 ? '' : 's'})`}
                     onClick={(e) => {
                       e.stopPropagation()
                       actions.toggleSidebar(card.id)
@@ -763,17 +891,6 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
               </button>
             </span>
           </header>
-
-          {subbarOpen && (
-            <FloatingSubcardBar
-              card={card}
-              childrenCards={childrenCards}
-              activeChildId={card.activeChildId}
-              runningTerminals={runningTerminals}
-              actions={actions}
-              onStartChildDrag={onStartChildDrag}
-            />
-          )}
 
           <CardBodyView
             board={board}
@@ -901,6 +1018,34 @@ export function CardStage(props: CardStageProps) {
       onSelectCard(id, additive)
     },
     [raiseGroup, onSelectCard],
+  )
+
+  // A drop into a card (a reply into a doc, a command into a terminal…) selects that card so you see it land.
+  useEffect(() => {
+    setDropSelect((id) => handleSelectCard(id, false))
+    return () => setDropSelect(null)
+  }, [handleSelectCard])
+
+  /** Show a drag's intent: card outlines through state, the insert pill and the tab gap straight on the DOM. */
+  const showIntent = useCallback((intent: DropIntent, draggedId: string) => {
+    setDropIntent(intent)
+    showDropHint(intent?.kind === 'insert' ? { el: intent.el, label: intent.label } : null)
+    showTabGap(intent, draggedId)
+  }, [])
+
+  /** Let go: do what the intent says. False when there's no intent (the caller moves or detaches the card). */
+  const applyIntent = useCallback(
+    (intent: DropIntent, card: Card, at: { x: number; y: number }): boolean => {
+      if (!intent) return false
+      if (intent.kind === 'reference') onAddComposerRef(intent.targetId, cardRefOf(card))
+      else if (intent.kind === 'attach') actions.attachCard(card.id, intent.targetId)
+      else if (intent.kind === 'tab') {
+        if (actions.moveTab) actions.moveTab(card.id, intent.targetId, intent.index)
+        else actions.attachCard(card.id, intent.targetId)
+      } else if (intent.kind === 'insert') void intent.target.drop({ kind: 'card', card }, at)
+      return true
+    },
+    [actions, onAddComposerRef],
   )
 
   const registerEl = useCallback((id: string, el: HTMLDivElement | null) => {
@@ -1066,6 +1211,7 @@ export function CardStage(props: CardStageProps) {
       // A card can't be docked inside its own subtree; dropping onto its current parent changes nothing.
       const excludeIds = new Set([card.id, ...descendantsOf(boardRef.current, card.id).map((k) => k.id)])
       if (card.parentId) excludeIds.add(card.parentId)
+      const spring = springOpener((id) => actions.toggleSidebar(id))
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX
@@ -1080,17 +1226,19 @@ export function CardStage(props: CardStageProps) {
         const ny = originY + dy / scale
         setDragPos((old) => ({ ...old, [card.id]: { x: nx, y: ny } }))
 
-        const intent = findDropTarget(boardRef.current, cardElsRef.current, ev.clientX, ev.clientY, excludeIds)
+        const intent = findDropTarget(boardRef.current, cardElsRef.current, ev.clientX, ev.clientY, excludeIds, card)
         currentIntent = intent
-        setDropIntent(intent)
+        showIntent(intent, card.id)
+        spring.at(ev.clientX, ev.clientY)
       }
 
       const onUp = (ev: PointerEvent) => {
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
+        spring.cancel()
         if (!moved) return
         setDraggingId(null)
-        setDropIntent(null)
+        showIntent(null, card.id)
         onDragStateChange(false)
         setDragPos((old) => {
           const next = { ...old }
@@ -1098,16 +1246,10 @@ export function CardStage(props: CardStageProps) {
           return next
         })
 
-        if (currentIntent?.kind === 'reference') {
-          // Insert a reference chip in the target thread's chat composer; the dragged card snaps back.
-          onAddComposerRef(currentIntent.targetId, cardRefOf(card))
-          return
-        }
-        if (currentIntent?.kind === 'attach') {
-          if (isPicked) onReturnPickedCard(card.id)
-          actions.attachCard(card.id, currentIntent.targetId)
-          return
-        }
+        // A reference chip or an insert leaves the dragged card where it was (an image moved into a doc leaves the board
+        // once it's in); attaching takes a picked-up card out of the picked layer first.
+        if (isPicked && (currentIntent?.kind === 'attach' || currentIntent?.kind === 'tab')) onReturnPickedCard(card.id)
+        if (applyIntent(currentIntent, card, { x: ev.clientX, y: ev.clientY })) return
 
         const dx = ev.clientX - startX
         const dy = ev.clientY - startY
@@ -1129,10 +1271,10 @@ export function CardStage(props: CardStageProps) {
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
     },
-    [actions, handleSelectCard, onAddComposerRef, onBringPickedToFront, onDragStateChange, onMoveCard, onMovePickedCard, onReturnPickedCard, screenToFlow, viewportRef],
+    [actions, applyIntent, handleSelectCard, onBringPickedToFront, onDragStateChange, onMoveCard, onMovePickedCard, onReturnPickedCard, screenToFlow, showIntent, viewportRef],
   )
 
-  // ─── Floating Bar Chip Click (toggle panel) & Drag-Out (detach/promote) ───
+  // ─── Panel Tab Click (show subcard) & Drag-Out (detach/promote) ───
 
   const onStartChildDrag = useCallback(
     (child: Card, e: React.PointerEvent) => {
@@ -1141,6 +1283,7 @@ export function CardStage(props: CardStageProps) {
       let dragging = false
       let currentIntent: DropIntent = null
       const excludeIds = new Set([child.id, ...descendantsOf(boardRef.current, child.id).map((k) => k.id), ...(child.parentId ? [child.parentId] : [])])
+      const spring = springOpener((id) => actions.toggleSidebar(id))
 
       const onMove = (ev: PointerEvent) => {
         if (child.lockedToParent) return
@@ -1149,42 +1292,31 @@ export function CardStage(props: CardStageProps) {
           dragging = true
           onDragStateChange(true)
         }
-        const intent = findDropTarget(boardRef.current, cardElsRef.current, ev.clientX, ev.clientY, excludeIds)
+        const intent = findDropTarget(boardRef.current, cardElsRef.current, ev.clientX, ev.clientY, excludeIds, child)
         currentIntent = intent
-        setDropIntent(intent)
-        const hint =
-          intent?.kind === 'reference'
-            ? `Reference in ${intent.targetTitle}`
-            : intent?.kind === 'attach'
-              ? `Attach to ${intent.targetTitle}`
-              : 'Detach to board'
-        setChildGhost({ title: child.title, kind: child.kind, x: ev.clientX, y: ev.clientY, hint })
+        showIntent(intent, child.id)
+        spring.at(ev.clientX, ev.clientY)
+        setChildGhost({ title: child.title, kind: child.kind, x: ev.clientX, y: ev.clientY, hint: intentHint(intent) })
       }
 
       const onUp = (ev: PointerEvent) => {
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
+        spring.cancel()
         if (!dragging) {
+          // A click on a tab shows that subcard (closing is the panel's × or the layers button).
           if (child.parentId) {
             const parent = cardOf(boardRef.current, child.parentId)
-            const nextId = parent?.activeChildId === child.id ? undefined : child.id
-            actions.selectChild(child.parentId, nextId)
-            if (nextId) handleSelectCard(child.id, false)
+            if (parent?.activeChildId !== child.id) actions.selectChild(child.parentId, child.id)
+            handleSelectCard(child.id, false)
           }
           return
         }
         onDragStateChange(false)
-        setDropIntent(null)
+        showIntent(null, child.id)
         setChildGhost(null)
 
-        if (currentIntent?.kind === 'reference') {
-          onAddComposerRef(currentIntent.targetId, cardRefOf(child))
-          return
-        }
-        if (currentIntent?.kind === 'attach') {
-          actions.attachCard(child.id, currentIntent.targetId)
-          return
-        }
+        if (applyIntent(currentIntent, child, { x: ev.clientX, y: ev.clientY })) return
         const pt = screenToFlow({ x: ev.clientX, y: ev.clientY })
         actions.promoteCard(child.id, { x: pt.x - cardNodeWidth(child) / 2, y: pt.y - 24 })
         handleSelectCard(child.id, false)
@@ -1193,7 +1325,7 @@ export function CardStage(props: CardStageProps) {
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
     },
-    [actions, handleSelectCard, onAddComposerRef, onDragStateChange, screenToFlow],
+    [actions, applyIntent, handleSelectCard, onDragStateChange, screenToFlow, showIntent],
   )
 
   // ─── Resize Handles (independent width + height on both main cards & attached panels) ─
@@ -1322,7 +1454,8 @@ export function CardStage(props: CardStageProps) {
           const selfH = pl.h ?? measuredHeights[card.id]
           const childH = openChildPl ? (openChildPl.h ?? measuredHeights[openChild!.id]) : undefined
           const splitFlushBottom = Boolean(openChildPl && selfH && childH && Math.abs(childH - selfH) <= 6)
-          const dropTargetKind = dropIntent?.targetId === card.id ? dropIntent.kind : null
+          const dropTargetKind =
+            dropIntent?.targetId === card.id && (dropIntent.kind === 'attach' || dropIntent.kind === 'reference') ? dropIntent.kind : null
           return (
             <CardShell
               key={card.id}

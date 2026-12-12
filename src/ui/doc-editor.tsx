@@ -147,6 +147,7 @@ export function DocEditor({
   onSave,
   onChange,
   imageSrc,
+  onEditor,
 }: {
   /** Legacy (board-stored) documents: the HTML as stored. A change from outside replaces what's shown. */
   html?: string
@@ -169,6 +170,8 @@ export function DocEditor({
   onChange?(read: () => string): void
   /** How to load an image the document links to (e.g. a link relative to the document's file). */
   imageSrc?(src: string): string
+  /** The TipTap editor, once made (null when it goes away), for drops into the document. */
+  onEditor?(editor: Editor | null): void
 }) {
   const fileMode = value !== undefined
   const initial = fileMode ? value : html ?? ''
@@ -237,6 +240,12 @@ export function DocEditor({
     onBlur: () => flushRef.current(),
   })
   editorRef.current = editor
+  const onEditorRef = useRef(onEditor)
+  onEditorRef.current = onEditor
+  useEffect(() => {
+    onEditorRef.current?.(editor)
+    return () => onEditorRef.current?.(null)
+  }, [editor])
 
   // Selecting the card makes the text editable; deselecting it saves what was typed.
   useEffect(() => {

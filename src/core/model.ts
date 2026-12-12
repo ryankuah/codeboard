@@ -1,4 +1,4 @@
-import { getCardCore } from './cards.ts'
+import { defaultViewerFor, getCardCore, isFileViewer, viewerOfFileCard } from './cards.ts'
 import { htmlToPlainText, markdownToHtml } from './html.ts'
 
 // Codeboard: each project is a repo-backed board of unified Cards (threads, documents,
@@ -7,7 +7,6 @@ import { htmlToPlainText, markdownToHtml } from './html.ts'
 
 export const FRAME_H = 800
 export const ROW_GAP = 80
-const SIDEBAR_RAIL_W = 216
 
 // Default card widths on the board (cards can be resized).
 export const NODE_THREAD_W = 640
@@ -43,6 +42,9 @@ export type BuiltinCardKind =
   | 'sheet'
   | 'docx'
   | 'slides'
+  | 'audio'
+  /** A view of a file; how it's shown (doc, code, pdf, sheet, image, video…) is its viewer, see cardKind(). */
+  | 'file'
 export type CardKind = BuiltinCardKind | (string & {})
 
 export type BrowserProps = {
@@ -54,7 +56,10 @@ export type BrowserProps = {
 
 export type TerminalProps = {
   cwd?: string
+  /** Run once when the terminal first starts (a dev-server button, an agent's terminal_open). */
   command?: string
+  /** Typed at the first prompt but not run (a command dragged out of a reply onto the board); cleared once placed. */
+  draft?: string
 }
 
 /** The simulator or emulator a device card shows. */
@@ -127,6 +132,8 @@ export type TraceItem =
       output?: string
       exitCode?: number
       filePath?: string
+      /** A native subagent's step: the id of the subagent tool item it belongs to (shown nested under it). */
+      parentId?: string
       at?: number
     }
   | { id: string; kind: 'plan'; title?: string; tasks: PlanTask[]; explanation?: string; at?: number }
@@ -139,6 +146,7 @@ export type TraceItem =
       additions?: number
       deletions?: number
       status: TraceItemStatus
+      parentId?: string
       at?: number
     }
   | {
@@ -206,7 +214,13 @@ export type Message = {
   providerTurnId?: string
   /** Repo-relative file paths edited during this reply. */
   changedFiles?: string[]
+  /** Cards the agent made during this reply (card_create, terminal_open, browser_open); the reply links to them. */
+  createdCards?: string[]
+  /** A user-side message Codeboard sent to wake the thread: delegated tasks that finished (shown as a notice). */
+  wake?: { tasks: { id: string; title: string; status: TaskStatus }[] }
 }
+
+export type TaskStatus = 'running' | 'completed' | 'failed' | 'cancelled'
 
 export type Fork = {
   threadId: string
@@ -228,7 +242,29 @@ export type ThreadProps = {
   /** Set on forks: where it came from, and optional fallback context for legacy pre-SDK messages. */
   forkOf?: Fork
   context?: string
+  /** Set on a thread another thread delegated work to (MCP delegate_task). */
+  task?: DelegatedTask
+  /** The agent this thread runs on when it isn't the app's current one (a delegated task's target). */
+  agentConnection?: AgentTarget
 }
+
+/** Which agent a thread runs on: a provider, and optionally a model and thinking level. */
+export type AgentTarget = { provider: 'codex' | 'claude' | 'antigravity'; model?: string; effort?: '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' }
+
+export type DelegatedTask = {
+  /** The thread that delegated it; it's woken when the task settles. */
+  parentId: string
+  prompt: string
+  /** 'wait': the parent's tool call waited for the result (no wake unless the wait ran out). */
+  mode: 'async' | 'wait'
+  startedAt: number
+  /** Stopped with task_cancel (or by the user). */
+  cancelled?: boolean
+  /** The parent was told how it ended (woken, or the result came back to a waiting call). */
+  reported?: boolean
+}
+
+export { cardIdFromLink, cardLink, extractCardLinks } from './links.ts'
 
 export type CardStatusBadge = {
   label: string
@@ -257,10 +293,14 @@ export type Card = {
   parentId?: string
   /** Subcard is permanently bound to its parent (e.g. Browser DevTools) and cannot be dragged out or picked up. */
   lockedToParent?: boolean
-  /** Whether the card's floating top-right subcard bar is open. */
+  /** Place among its parent's tabs once tabs were reordered by hand (unset: by when it was made, after ordered ones). */
+  tabOrder?: number
+  /** Legacy mirror of "the side panel is open" (the panel is open while activeChildId is set). */
   sidebarOpen?: boolean
-  /** Child card id currently displayed in the card's attached side panel. */
+  /** Child card id currently displayed in the card's attached side panel (unset: the panel is closed). */
   activeChildId?: string
+  /** The subcard that was open when the panel was last closed; reopening shows it again. */
+  lastChildId?: string
   /** Archived cards leave the board and appear under Archived in the project sidebar. */
   archived?: boolean
   /** Top-left corner on the board (for top-level cards). */
@@ -318,6 +358,8 @@ export function threadPropsOf(c: Card | undefined): ThreadProps {
     ...(p.agentProvider ? { agentProvider: p.agentProvider } : {}),
     ...(p.forkOf ? { forkOf: p.forkOf } : {}),
     ...(p.context ? { context: p.context } : {}),
+    ...(p.task ? { task: p.task } : {}),
+    ...(p.agentConnection ? { agentConnection: p.agentConnection } : {}),
   }
 }
 
@@ -326,6 +368,7 @@ export function terminalPropsOf(c: Card | undefined): TerminalProps {
   return {
     ...(typeof p.cwd === 'string' && p.cwd.trim() ? { cwd: p.cwd.trim() } : {}),
     ...(typeof p.command === 'string' && p.command.trim() ? { command: p.command.trim() } : {}),
+    ...(typeof p.draft === 'string' && p.draft.trim() ? { draft: p.draft } : {}),
   }
 }
 
@@ -367,7 +410,7 @@ function normalizeCardEntry(raw: Card): Card {
   delete clean.h
   delete clean.interactiveOnBoard
   const kind = clean.kind || 'doc'
-  const base: Card = {
+  const base: Card = migrateFileCard({
     ...clean,
     kind,
     title: clean.title ?? 'Untitled',
@@ -376,9 +419,23 @@ function normalizeCardEntry(raw: Card): Card {
     y: Number.isFinite(clean.y) ? clean.y : 0,
     createdAt: Number(clean.createdAt) || 0,
     updatedAt: Number(clean.updatedAt) || Number(clean.createdAt) || 0,
-  }
-  const spec = getCardCore(kind)
+  })
+  const spec = getCardCore(cardKind(base))
   return spec.normalize ? spec.normalize(base) : base
+}
+
+/**
+ * Older boards stored one card kind per format (code, pdf, sheet, docx, slides, image, video, and docs with a file).
+ * They're all file cards now; a card whose old kind isn't its file's default viewer keeps it as `props.viewer`.
+ * Docs with no file yet (notes kept in board.json) stay 'doc' until they get a file.
+ */
+export function migrateFileCard(c: Card): Card {
+  if (c.kind === 'file' || !isFileViewer(c.kind)) return c
+  const file = (c.props as { file?: unknown } | undefined)?.file
+  const name = typeof file === 'string' && file ? file : c.asset
+  if (!name) return c
+  const viewer = defaultViewerFor(name) === c.kind ? undefined : c.kind
+  return { ...c, kind: 'file', props: { ...(c.props ?? {}), ...(viewer ? { viewer } : {}) } }
 }
 
 type LegacyV4Thread = {
@@ -522,7 +579,11 @@ export function normalizeBoard(raw: unknown, projectId: string): Board {
   return { version: 5, projectId, updatedAt: Number(b.updatedAt) || 0, cards, drawings }
 }
 
-export const cardKind = (c: Card | undefined): CardKind => c?.kind ?? 'doc'
+/**
+ * What a card is, for everything that behaves per type (body, icon, width, agent tools): its kind, and for a file
+ * card its viewer (doc, code, pdf, sheet, docx, slides, image, video, audio, or 'file' for anything else).
+ */
+export const cardKind = (c: Card | undefined): CardKind => (c?.kind === 'file' ? viewerOfFileCard(c) : (c?.kind ?? 'doc'))
 export const cardOf = (b: Board, id: string | undefined) => (id ? b.cards.find((c) => c.id === id) : undefined)
 
 export const isThreadCard = (c: Card | undefined): c is Card => Boolean(c && c.kind === 'thread')
@@ -541,8 +602,9 @@ export function cardNodeWidth(c: Card, asChild = false): number {
 export const rootCards = (b: Board) => b.cards.filter((c) => !c.parentId && !c.archived)
 
 /** Visible child cards attached to `parentId`, oldest first. */
+const tabRank = (c: Card) => c.tabOrder ?? c.createdAt
 export const childrenOf = (b: Board, parentId: string) =>
-  b.cards.filter((c) => c.parentId === parentId && !c.archived).sort((x, y) => x.createdAt - y.createdAt)
+  b.cards.filter((c) => c.parentId === parentId && !c.archived).sort((x, y) => tabRank(x) - tabRank(y) || x.createdAt - y.createdAt)
 
 /** Every card nested under `parentId`, at any depth (independent of creation order, cycle-safe). */
 export function descendantsOf(b: Board, parentId: string): Card[] {
@@ -613,7 +675,7 @@ export const hasRunningDescendant = (b: Board, cardId: string): boolean =>
 
 /** Convert a child fork's quote onto its first message when promoted if needed. */
 export function promoteCardRecord(c: Card, at?: { x: number; y: number }): Card {
-  const { parentId: _dropParent, ...rest } = c
+  const { parentId: _dropParent, tabOrder: _dropTab, ...rest } = c
   const nextX = Math.round(at?.x ?? c.x)
   const nextY = Math.round(at?.y ?? c.y)
   if (c.kind === 'thread') {
@@ -637,12 +699,27 @@ export function promoteCardRecord(c: Card, at?: { x: number; y: number }): Card 
   return { ...rest, x: nextX, y: nextY }
 }
 
+/** Width of a top-level card with its open side panels (the chain of open subcards to its right). */
+export function cardSpanWidth(b: Board, c: Card): number {
+  let w = cardNodeWidth(c)
+  const seen = new Set([c.id])
+  let cur = c
+  while (cur.activeChildId && !seen.has(cur.activeChildId)) {
+    const kid = cardOf(b, cur.activeChildId)
+    if (!kid || kid.archived || kid.parentId !== cur.id) break
+    w += cardNodeWidth(kid, true)
+    seen.add(kid.id)
+    cur = kid
+  }
+  return w
+}
+
 /** Find a non-overlapping top-left position near (x, y) so new cards don't bury existing ones. */
 export function freeSpotNear(b: Board, x: number, y: number, w = NODE_THREAD_W): { x: number; y: number } {
   const occupied = rootCards(b).map((c) => ({
     x: c.x,
     y: c.y,
-    w: cardNodeWidth(c) + (c.sidebarOpen ? SIDEBAR_RAIL_W + 460 : 0),
+    w: cardSpanWidth(b, c),
     h: c.cardH ?? FRAME_H,
   }))
   const overlaps = (cx: number, cy: number) =>
@@ -669,3 +746,25 @@ export function freeSpotNear(b: Board, x: number, y: number, w = NODE_THREAD_W):
   }
   return { x: cx + stepX, y: cy }
 }
+
+/**
+ * A free spot for a new top-level card `w` wide and about `h` tall, right beside `nearId`'s top-level card (and its open
+ * panels): level with it, else lower down that same column under whatever is in the way, so cards an agent or a link
+ * opens line up next to where they came from instead of jumping across the board.
+ */
+export function spotBeside(b: Board, nearId: string | undefined, w: number, h = FRAME_H): { x: number; y: number } {
+  const near = cardOf(b, nearId)
+  if (!near) return freeSpotNear(b, 120, 120, w)
+  const root = rootOfCard(b, near)
+  const x = Math.round(root.x + cardSpanWidth(b, root) + ROW_GAP)
+  const others = rootCards(b).map((c) => ({ x: c.x, y: c.y, w: cardSpanWidth(b, c), h: c.cardH ?? FRAME_H }))
+  const pad = ROW_GAP / 2
+  let y = Math.round(root.y)
+  for (let i = 0; i < 50; i++) {
+    const hit = others.find((f) => x < f.x + f.w + pad && x + w + pad > f.x && y < f.y + f.h + pad && y + h + pad > f.y)
+    if (!hit) return { x, y }
+    y = Math.round(hit.y + hit.h + ROW_GAP)
+  }
+  return freeSpotNear(b, x, root.y, w)
+}
+

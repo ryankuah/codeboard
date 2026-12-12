@@ -31,7 +31,6 @@ import {
   Undo2,
   X,
 } from 'lucide-react'
-import { cardKindForFile } from '../core/cards'
 import { annotationsHidden, annotationsOf, fromImageSpace, projectRelative, toImageSpace } from '../core/images'
 import type { Rect } from '../core/images'
 import type { Board, CardKind, DrawingShape, MessageRef } from '../core/model'
@@ -51,6 +50,51 @@ import type { Bounds } from './drawing-export'
 import { arrowHead, drawingPad, exportDrawingsPng, pointInShape, shapeBounds, smoothPath, TEXT_LINE, TEXT_SIZE, textBox, transformShape } from './drawing-export'
 import { editAnnotationText, setLiveAnnotation } from './image-annotations'
 import type { FrameActions } from './frames'
+
+
+/** Wheel events further apart than this (ms) start a new gesture; trackpad momentum events come every ~16ms. */
+const WHEEL_GESTURE_GAP = 180
+
+type ElectronWebviewLike = HTMLElement & { sendInputEvent?(event: Record<string, unknown>): void }
+
+/**
+ * Whether a wheel gesture starting on `t` belongs to a card rather than the board: it is inside a card and over
+ * something that scrolls (or handles the wheel itself), in the gesture's direction or the other.
+ */
+function wheelScrollsCard(t: HTMLElement, e: WheelEvent): boolean {
+  if (t.closest('.is-picked-up')) return true
+  const card = t.closest('.rf-card')
+  if (!card) return false
+  if (t.closest('.nowheel, .xterm, .rf-browser-viewport, .device-stream')) return true
+  for (let el: HTMLElement | null = t; el && el !== card.parentElement; el = el.parentElement) {
+    const cs = getComputedStyle(el)
+    const scrollsY = /(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 1
+    const scrollsX = /(auto|scroll|overlay)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 1
+    if (scrollsY || (scrollsX && Math.abs(e.deltaX) > Math.abs(e.deltaY))) return true
+  }
+  return false
+}
+
+/** Replay a wheel event into an Electron <webview>, at the same spot in the page (cards are drawn scaled). */
+function forwardWheelToWebview(webview: ElectronWebviewLike, e: WheelEvent) {
+  const r = webview.getBoundingClientRect()
+  const scale = webview.offsetWidth ? r.width / webview.offsetWidth : 1
+  const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1
+  try {
+    webview.sendInputEvent!({
+      type: 'mouseWheel',
+      x: Math.round((e.clientX - r.left) / scale),
+      y: Math.round((e.clientY - r.top) / scale),
+      // Chromium wheel deltas point the other way from DOM ones (positive scrolls up / left).
+      deltaX: -e.deltaX * unit,
+      deltaY: -e.deltaY * unit,
+      hasPreciseScrollingDeltas: e.deltaMode === 0,
+      canScroll: true,
+    })
+  } catch {
+    /* webview not attached yet */
+  }
+}
 
 export type Tool = 'select' | 'pan' | 'freehand' | 'rect' | 'ellipse' | 'arrow' | 'text' | 'eraser'
 
@@ -164,10 +208,13 @@ function BoardFlow(props: CanvasProps) {
     viewportRef.current = vp
     for (const fn of vpListenersRef.current) fn(vp)
   }, [])
-  // A move ends (React Flow debounces wheel and programmatic moves too): remember where the board was left.
+  // A move ends (React Flow debounces wheel and programmatic moves by 150ms): remember where the board was left.
+  // The end event carries the viewport from when its timer was set, which can be older than the board's current
+  // one, so read the live viewport; syncing the stale one snapped the cards back for a frame (the "flash").
   const projectId = board.projectId
   const endViewport = useCallback(
-    (vp: Viewport) => {
+    (_staleVp: Viewport) => {
+      const vp = rf.getViewport()
       syncViewport(vp)
       try {
         localStorage.setItem(vpKey(projectId), JSON.stringify(vp))
@@ -175,7 +222,7 @@ function BoardFlow(props: CanvasProps) {
         /* ignore */
       }
     },
-    [syncViewport, projectId],
+    [rf, syncViewport, projectId],
   )
   useOnViewportChange({
     onStart: syncViewport,
@@ -250,19 +297,26 @@ function BoardFlow(props: CanvasProps) {
     return () => wrap?.removeEventListener('scroll', pin, true)
   }, [])
 
-  // Wheel handling:
-  // - Pinch / Cmd+wheel anywhere zooms the board cleanly around the pointer.
-  // - Trackpad / wheel over unselected cards pans the board seamlessly (active cards scroll themselves).
+  // Wheel handling: one path for the whole board; React Flow never sees board wheel events. A gesture (a run of wheel
+  // events with no pause longer than WHEEL_GESTURE_GAP, trackpad momentum included) keeps the target it started on:
+  // - Pinch / Cmd+wheel anywhere zooms the board around the pointer.
+  // - Started on empty board: pans the board for the whole gesture, even as cards slide in under the pointer.
+  // - Started on a card over something that scrolls (a message list, the terminal, a doc, a page in a browser card):
+  //   scrolls that for the whole gesture and never pans the board. Over a card with nothing to scroll, it pans.
   useEffect(() => {
     const wrap = wrapRef.current
     if (!wrap) return
+    let gesture: { mode: 'board' | 'card'; last: number } | null = null
     const onWheel = (e: WheelEvent) => {
       const t = e.target as HTMLElement | null
-      const inCardStage = Boolean(t?.closest('.card-stage-item'))
-      const inNowheel = Boolean(t?.closest('.nowheel'))
+      // Toolbars and menus over the board keep their own behaviour.
+      if (!t?.closest('.react-flow, .card-stage')) return
+      const now = performance.now()
+      if (!gesture || now - gesture.last > WHEEL_GESTURE_GAP) gesture = { mode: wheelScrollsCard(t, e) ? 'card' : 'board', last: now }
+      gesture.last = now
       if (e.ctrlKey || e.metaKey) {
-        if (!inNowheel && !inCardStage) return
         e.preventDefault()
+        e.stopPropagation()
         const r = wrap.getBoundingClientRect()
         const vp = rf.getViewport()
         const factor = Math.pow(2, -e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.01))
@@ -273,12 +327,23 @@ function BoardFlow(props: CanvasProps) {
         void rf.setViewport(next)
         return
       }
-      if (inCardStage && !inNowheel && !t?.closest('.is-picked-up')) {
-        e.preventDefault()
-        const vp = rf.getViewport()
-        const next = { x: vp.x - e.deltaX, y: vp.y - e.deltaY, zoom: vp.zoom }
-        void rf.setViewport(next)
+      if (gesture.mode === 'card') {
+        // An unselected browser card's page doesn't take the pointer (a click selects the card first): hand it the wheel.
+        const webview = t.closest('.rf-browser-viewport.passive')?.querySelector('webview') as ElectronWebviewLike | null
+        if (webview?.sendInputEvent) {
+          e.preventDefault()
+          e.stopPropagation()
+          forwardWheelToWebview(webview, e)
+        }
+        // Otherwise the card scrolls natively. Wheel events that land outside the card mid-gesture are dropped.
+        else if (!t.closest('.rf-card')) e.preventDefault()
+        return
       }
+      e.preventDefault()
+      e.stopPropagation()
+      const scale = e.deltaMode === 1 ? 20 : 1
+      const vp = rf.getViewport()
+      void rf.setViewport({ x: vp.x - e.deltaX * scale, y: vp.y - e.deltaY * scale, zoom: vp.zoom })
     }
     wrap.addEventListener('wheel', onWheel, { passive: false, capture: true })
     return () => wrap.removeEventListener('wheel', onWheel, { capture: true })
@@ -827,16 +892,16 @@ function BoardFlow(props: CanvasProps) {
     if (!dropped.length) return
     e.preventDefault()
     const at = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY })
-    // Files a card type opens (documents, sheets, PDFs, code…) open in place as file cards. Images and videos from
-    // outside the project are copied into the board's assets (a Desktop screenshot may not stay there); images already
-    // in the project open in place.
+    // Files open in place as file cards. Images and videos from outside the project are copied into the board's
+    // assets (a Desktop screenshot may not stay there); ones already in the project open in place.
     const openPaths: string[] = []
     const media: File[] = []
     for (const f of dropped) {
       const p = boardStore.pathForFile(f)
       const isMedia = f.type.startsWith('image/') || f.type.startsWith('video/')
       const inProject = Boolean(p && codebasePath && projectRelative(codebasePath, p) !== undefined)
-      if (p && cardKindForFile(p) && (!isMedia || inProject)) openPaths.push(p)
+      // Any other file opens in place too (a viewer for its format, else the generic file view).
+      if (p && (!isMedia || inProject)) openPaths.push(p)
       else if (isMedia) media.push(f)
     }
     if (openPaths.length) props.openFilesAt(openPaths, at)
@@ -971,6 +1036,67 @@ function BoardFlow(props: CanvasProps) {
 
   // ─── Selection Bar ───────────────────────────────────────────────────────
 
+  // ─── Marquee selection (select tool, drag on empty board) ────────────────
+  // Cards are drawn in their own layer above React Flow, so React Flow's selection box would sit under them and
+  // only ever pick drawings. This box is drawn above the cards and selects cards and drawings it touches.
+  const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
+  const justMarqueed = useRef(false)
+  const startMarquee = (e: React.PointerEvent) => {
+    if (tool !== 'select' || e.button !== 0) return
+    if (!(e.target as HTMLElement).classList?.contains('react-flow__pane')) return
+    const wrap = wrapRef.current
+    if (!wrap) return
+    const r = wrap.getBoundingClientRect()
+    const sx = e.clientX - r.left
+    const sy = e.clientY - r.top
+    const base = e.shiftKey || e.metaKey || e.ctrlKey ? new Set(selectedIds) : new Set<string>()
+    let moved = false
+    const hits = (box: { x: number; y: number; w: number; h: number }) => {
+      const vp = rf.getViewport()
+      const fx0 = (box.x - vp.x) / vp.zoom
+      const fy0 = (box.y - vp.y) / vp.zoom
+      const fx1 = (box.x + box.w - vp.x) / vp.zoom
+      const fy1 = (box.y + box.h - vp.y) / vp.zoom
+      const touches = (x: number, y: number, w: number, h: number) => x < fx1 && x + w > fx0 && y < fy1 && y + h > fy0
+      const out: string[] = []
+      for (const c of boardRef.current.cards) {
+        if (c.parentId || c.archived || pickedUpRef.current[c.id]) continue
+        const m = cardMeasuredRef.current[c.id]
+        if (touches(c.x, c.y, m?.width ?? cardNodeWidth(c), m?.height ?? c.cardH ?? 420)) out.push(c.id)
+      }
+      for (const n of rf.getNodes()) {
+        const w = n.measured?.width ?? n.width ?? 0
+        const h = n.measured?.height ?? n.height ?? 0
+        if (touches(n.position.x, n.position.y, w, h)) out.push(n.id)
+      }
+      return out
+    }
+    const onMove = (ev: PointerEvent) => {
+      const x = ev.clientX - r.left
+      const y = ev.clientY - r.top
+      if (!moved && Math.hypot(x - sx, y - sy) < 4) return
+      moved = true
+      const box = { x: Math.min(sx, x), y: Math.min(sy, y), w: Math.abs(x - sx), h: Math.abs(y - sy) }
+      setMarquee(box)
+      const next = new Set(base)
+      for (const id of hits(box)) next.add(id)
+      setSelectedIds((old) => (old.size === next.size && [...next].every((id) => old.has(id)) ? old : next))
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      setMarquee(null)
+      if (!moved) return
+      // The release also clicks the pane, which would clear what was just selected.
+      justMarqueed.current = true
+      window.setTimeout(() => (justMarqueed.current = false), 0)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
+
   const selectedDrawings = board.drawings.filter((d) => selectedIds.has(d.id))
   const showSelectionBar = selectedIds.size > 1 || selectedDrawings.length > 0
   const showStyle = (isDrawingTool && tool !== 'eraser') || selectedDrawings.length > 0
@@ -1050,6 +1176,7 @@ function BoardFlow(props: CanvasProps) {
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
+      onPointerDown={startMarquee}
       onDoubleClick={(e) => {
         if (tool !== 'select' || !(e.target as HTMLElement).classList.contains('react-flow__pane')) return
         startText(rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }))
@@ -1066,7 +1193,7 @@ function BoardFlow(props: CanvasProps) {
         zoomOnPinch
         zoomOnDoubleClick={false}
         panOnDrag={tool === 'pan' ? true : [1]}
-        selectionOnDrag={tool === 'select'}
+        selectionOnDrag={false}
         selectionMode={SelectionMode.Partial}
         multiSelectionKeyCode={['Shift', 'Meta', 'Control']}
         nodesDraggable={!isDrawingTool}
@@ -1083,9 +1210,12 @@ function BoardFlow(props: CanvasProps) {
         onNodeDragStop={(_e, _node, dragged) => finishDrawingDrag(dragged)}
         onSelectionDragStart={() => setIsDraggingCanvas(true)}
         onSelectionDragStop={(_e, dragged) => finishDrawingDrag(dragged)}
-        onMoveStart={() => setIsDraggingCanvas(true)}
-        onMoveEnd={() => setIsDraggingCanvas(false)}
+        // Panning/zooming only toggles a class (iframes and webviews stop taking the pointer), so a move doesn't
+        // re-render every card when it starts and stops.
+        onMoveStart={() => wrapRef.current?.classList.add('is-moving')}
+        onMoveEnd={() => wrapRef.current?.classList.remove('is-moving')}
         onPaneClick={() => {
+          if (justMarqueed.current) return
           setRefMenuOpen(false)
           setSelectedIds(new Set())
           setAutoFocusId(null)
@@ -1188,6 +1318,10 @@ function BoardFlow(props: CanvasProps) {
           </>
         )}
       </div>
+
+      {marquee && (
+        <div className="board-marquee" style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }} aria-hidden="true" />
+      )}
 
       {showSelectionBar && (
         <div className="selection-bar" role="region" aria-label="Selection actions" onMouseDown={(e) => e.stopPropagation()}>

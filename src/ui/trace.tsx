@@ -149,6 +149,39 @@ function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
   )
 }
 
+/**
+ * A native subagent (Claude's Task/Agent tool, Codex's spawn_agent): one row with its step count; opened, the prompt,
+ * the steps it took (nested, any depth) and what it reported back.
+ */
+function SubagentRow({ item, steps, renderStep }: { item: Extract<TraceItem, { kind: 'tool' }>; steps: TraceItem[]; renderStep(it: TraceItem): React.ReactNode }) {
+  const [open, setOpen] = useState(false)
+  const isBusy = item.status === 'running' || item.status === 'pending'
+  const isError = item.status === 'failed' || item.status === 'declined'
+  const expandable = Boolean(steps.length || item.input || item.output)
+  return (
+    <div className={`trace-row subagent${isError ? ' err' : ''}`}>
+      <button type="button" className="trace-line" aria-expanded={expandable ? open : undefined} disabled={!expandable} onClick={() => expandable && setOpen((v) => !v)}>
+        <span className="trace-icon">{isBusy ? <Loader2 size={13} className="spin" /> : <Bot size={13} />}</span>
+        <span className={`trace-label${isBusy ? ' shimmer' : ''}`}>{item.title || item.name}</span>
+        {steps.length > 0 && (
+          <span className="trace-step-count">
+            {steps.length} step{steps.length === 1 ? '' : 's'}
+          </span>
+        )}
+        {isError && <XCircle size={12} className="trace-err-icon" />}
+        <span className="trace-chevron">{expandable ? open ? <ChevronDown size={12} /> : <ChevronRight size={12} /> : null}</span>
+      </button>
+      {open && (
+        <div className="trace-subagent-body">
+          {item.input && <pre className="trace-details trace-code-in nodrag nowheel">{item.input}</pre>}
+          {steps.length > 0 && <div className="trace-subagent-steps">{steps.map(renderStep)}</div>}
+          {item.output && <pre className="trace-details trace-code-out nodrag nowheel">{item.output}</pre>}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function FileChangeRow({ item }: { item: Extract<TraceItem, { kind: 'fileChange' }> }) {
   const [open, setOpen] = useState(false)
   const expandable = Boolean(item.patch)
@@ -481,10 +514,21 @@ export function MessageTrace({
 }) {
   const running = message.status === 'running'
   const items = message.items ?? EMPTY_ITEMS
-  const workItems = useMemo(
-    () => items.filter((it) => it.kind !== 'text' && it.kind !== 'plan' && !(it.kind === 'request' && it.status === 'pending')),
-    [items],
-  )
+  // Steps a native subagent took are listed under its row, not in the turn's own list.
+  const { workItems, stepsOf } = useMemo(() => {
+    // Only subagent rows list steps: a step pointing anywhere else stays in the turn's list instead of vanishing.
+    const ids = new Set(items.filter((it) => it.kind === 'tool' && it.category === 'subagent').map((it) => it.id))
+    const parentOf = (it: TraceItem) => ('parentId' in it && it.parentId && ids.has(it.parentId) ? it.parentId : undefined)
+    const steps = new Map<string, TraceItem[]>()
+    const top: TraceItem[] = []
+    for (const it of items) {
+      if (it.kind === 'text' || it.kind === 'plan' || (it.kind === 'request' && it.status === 'pending')) continue
+      const p = parentOf(it)
+      if (p) steps.set(p, [...(steps.get(p) ?? []), it])
+      else top.push(it)
+    }
+    return { workItems: top, stepsOf: steps }
+  }, [items])
   const pendingRequests = useMemo(
     () => items.filter((it): it is Extract<TraceItem, { kind: 'request' }> => it.kind === 'request' && it.status === 'pending'),
     [items],
@@ -504,8 +548,9 @@ export function MessageTrace({
       ? message.finishedAt - message.startedAt
       : undefined
 
-  const renderItem = (it: TraceItem) => {
+  const renderItem = (it: TraceItem): React.ReactNode => {
     if (it.kind === 'reasoning') return <ReasoningRow key={it.id} item={it} boardId={boardId} codebasePath={codebasePath} />
+    if (it.kind === 'tool' && it.category === 'subagent') return <SubagentRow key={it.id} item={it} steps={stepsOf.get(it.id) ?? EMPTY_ITEMS} renderStep={renderItem} />
     if (it.kind === 'tool') return <ToolRow key={it.id} item={it} />
     if (it.kind === 'fileChange') return <FileChangeRow key={it.id} item={it} />
     if (it.kind === 'notice') return <NoticeRow key={it.id} item={it} />

@@ -57,6 +57,8 @@ export function Sidebar(props: {
   newProject(): void
   projectMenu(p: Project, rect: DOMRect): void
   footer: React.ReactNode
+  /** Sits right after the window's traffic lights, in the sidebar's top row (the sidebar toggle). */
+  topControl?: React.ReactNode
 }) {
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
@@ -116,12 +118,14 @@ export function Sidebar(props: {
 
   return (
     <nav className="side" aria-label="Projects">
-      <div className="rail drag" />
-      <div className="brand">
-        <span className="brandicon">
-          <Network size={13} />
-        </span>
-        <span>Codeboard</span>
+      <div className="side-top drag">
+        {props.topControl}
+        <div className="brand">
+          <span className="brandicon">
+            <Network size={12} />
+          </span>
+          <span>Codeboard</span>
+        </div>
       </div>
       <div className="side-head">
         <span>Projects</span>

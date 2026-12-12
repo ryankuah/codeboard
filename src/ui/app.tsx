@@ -2,14 +2,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FolderPlus, Loader2, PanelLeft, Plus, Scan, Settings, X } from 'lucide-react'
 import {
+  addAgentCard,
   addCard,
   addDrawing,
   addThread,
   archiveCards,
   attachCard,
+  moveTab,
   convertForkToDoc,
   createCardFromChatDrop,
-  makeMainCard,
   forkThread,
   moveCard,
   moveDrawings,
@@ -21,11 +22,12 @@ import {
   resizeCard,
   restoreCard,
   selectCardChild,
+  setFileViewer,
   toggleCardSidebar,
   undoDrawing,
   updateDrawing,
 } from '../core/board'
-import { browserTitleFromUrl, cardKindForFile, getCardCore, normalizeBrowserUrl, openableExtensions } from '../core/cards'
+import { browserTitleFromUrl, cardKindForFile, defaultViewerFor, getCardCore, normalizeBrowserUrl, openableExtensions, viewersForFile } from '../core/cards'
 import {
   baseName,
   cardAbsPath,
@@ -33,6 +35,7 @@ import {
   FILES_DIR,
   findCardForFile,
   renamedFilePath,
+  isAbsolutePath,
   resolveFilePath,
   titleFromPath,
   toStoredPath,
@@ -54,13 +57,14 @@ import type { Board, Card, CardKind, MessageRef, Project } from '../core/model'
 import {
   ancestorsOf,
   cardKind,
+  cardLink,
   cardNodeWidth,
   cardOf,
   childrenOf,
   freeSpotNear,
+  spotBeside,
   isRunning,
   isThreadCard,
-  NODE_BROWSER_MOBILE_W,
   NODE_BROWSER_W,
   NODE_H,
   NODE_MEDIA_W,
@@ -81,6 +85,9 @@ import { ConnectionsModal } from './connections'
 import type { AgentControlProps } from './connections'
 import { Dialog, Menu } from './dialogs'
 import type { DialogState, MenuState } from './dialogs'
+import { installNativeDropRouting } from './drop-targets'
+import { classifyDropContent, commandOf } from '../core/drag'
+import { pendingWakes, wakeParent } from '../core/tasks'
 import { pickRelinkPath } from './file-doc'
 import { createFileSyncer } from './file-sync'
 import { imageFileOf, isLocalImage, markedCopyForAgent, writeFlattened } from './image-flatten'
@@ -119,10 +126,12 @@ async function renameCardAndFile(projectId: string, cardId: string, title: strin
 
 const agent = agentBridge()
 let currentConnection: Connection | undefined
+let savedConns: Connection[] = []
 
 const runner = new Runner({
   agent: () => agent,
   connection: () => currentConnection,
+  connections: () => savedConns,
   board: (id) => store.board(id),
   codebasePath: (id) => store.project(id)?.codebasePath,
   commit: (id, fn) => store.commit(id, fn),
@@ -143,8 +152,48 @@ const runner = new Runner({
 
 window.addEventListener('beforeunload', () => store.flush())
 
+// Delegated tasks that settled wake the thread that started them (one message for all that settled, once it's idle).
+let checkingWakes = false
+function wakeParents() {
+  if (checkingWakes) return
+  checkingWakes = true
+  // After the current commit's listeners: waking commits again.
+  queueMicrotask(() => {
+    checkingWakes = false
+    for (const [projectId, b] of Object.entries(store.getSnapshot().boards)) {
+      for (const w of pendingWakes(b)) {
+        let replyId = ''
+        store.commit(projectId, (cur) => {
+          const r = wakeParent(cur, w.parentId, w.tasks.map((t) => t.id))
+          replyId = r.replyId
+          return r.board
+        })
+        if (replyId) runner.startReply(projectId, w.parentId, replyId)
+      }
+    }
+  })
+}
+store.subscribe(wakeParents)
+
 const CONN_KEY = 'codeboard.canvas.connections.v1'
 type ConnState = { connections: Connection[]; activeConnection: string }
+
+type WindowChrome = { platform?: string; onFullScreen?(cb: (full: boolean) => void): () => void }
+
+/** True on macOS outside full screen, where the window's traffic lights sit over the top-left of the app. */
+function useMacChrome(): boolean {
+  const chrome = (window as unknown as { codeboardWindow?: WindowChrome }).codeboardWindow
+  const [full, setFull] = useState(false)
+  useEffect(() => chrome?.onFullScreen?.((f) => setFull(Boolean(f))), [chrome])
+  return chrome?.platform === 'darwin' && !full
+}
+
+/** A board point to put a new card at. `exact`: the user picked the spot, so it is the card's top-left corner. */
+type BoardPoint = { x: number; y: number; exact?: boolean }
+
+/** A new card's top-left for `at` with no collision check: the point itself if exact, else centred on it. */
+const spotAt = (at: BoardPoint, w: number) =>
+  at.exact ? { x: Math.round(at.x), y: Math.round(at.y) } : { x: Math.round(at.x - w / 2), y: Math.round(at.y - 40) }
 
 function loadConnections(): ConnState {
   try {
@@ -177,10 +226,13 @@ export function App() {
   const [dialog, setDialog] = useState<DialogState | null>(null)
 
   currentConnection = activeConnectionOf(connState)
+  savedConns = connState.connections
 
   useEffect(() => {
     void store.init()
   }, [])
+  // Selected reply text and Finder files dragged over a card that takes them go into it (a doc, a terminal, a thread…).
+  useEffect(() => installNativeDropRouting(boardStore.pathForFile), [])
   useEffect(() => {
     try {
       localStorage.setItem(CONN_KEY, JSON.stringify(connState))
@@ -193,7 +245,21 @@ export function App() {
   }, [])
 
   // Answer the Codeboard MCP server's board tools; agents see the board only through these.
-  useEffect(() => listenForBoardTools({ store, fileSync, renameCardAndFile }), [])
+  useEffect(
+    () =>
+      listenForBoardTools({
+        store,
+        fileSync,
+        renameCardAndFile,
+        tasks: {
+          connections: () => savedConns,
+          current: () => currentConnection,
+          start: (projectId, threadId, replyId) => runner.startReply(projectId, threadId, replyId),
+          cancel: (projectId, threadId, replyId) => runner.cancel(projectId, threadId, replyId),
+        },
+      }),
+    [],
+  )
 
   // Agent MCP `browser_open` requests spawn a live browser card on the calling thread's board (else the active one).
   useEffect(() => {
@@ -208,20 +274,16 @@ export function App() {
       }
       const url = normalizeBrowserUrl(ev.url)
       const preset = ev.viewportPreset === 'mobile' ? 'mobile' : 'desktop'
-      const cardW = preset === 'mobile' ? NODE_BROWSER_MOBILE_W : NODE_BROWSER_W
+      // Beside the calling thread (or the card it names); else beside the last browser card on the board.
       const existingBrowser = [...rootCards(curBoard)].reverse().find((c) => cardKind(c) === 'browser')
-      const base = existingBrowser
-        ? { x: existingBrowser.x + cardNodeWidth(existingBrowser) + ROW_GAP, y: existingBrowser.y }
-        : { x: 120, y: 120 }
       let createdId = ''
       store.commit(pid, (b) => {
-        const spot = freeSpotNear(b, base.x, base.y, cardW)
-        const r = addCard(b, {
+        const r = addAgentCard(b, ev.threadId, {
           kind: 'browser',
           title: ev.title?.trim() || browserTitleFromUrl(url),
           props: { url, viewportPreset: preset },
-          x: spot.x,
-          y: spot.y,
+          placement: ev.placement === 'subcard' ? 'subcard' : 'board',
+          near: ev.near || (ev.threadId ? undefined : existingBrowser?.id),
         })
         createdId = r.id
         return r.board
@@ -316,11 +378,18 @@ export function App() {
     [projectId, focusFrame],
   )
 
-  const spawnBrowser = (rawUrl: string, at: { x: number; y: number }) => {
+  /**
+   * Where a new card `w` wide goes for board point `at`. A spot the user picked (right-click ▸ New, `exact`) is the
+   * card's top-left corner, as is; otherwise (drops, pastes) the card is centred near the point on free space.
+   */
+  const spotFor = (b: Board, at: BoardPoint, w: number, dy = NODE_H / 2) =>
+    at.exact ? { x: Math.round(at.x), y: Math.round(at.y) } : freeSpotNear(b, at.x - w / 2, at.y - dy, w)
+
+  const spawnBrowser = (rawUrl: string, place: BoardPoint | ((b: Board) => { x: number; y: number })) => {
     const url = normalizeBrowserUrl(rawUrl)
     let id = ''
     commit((b) => {
-      const spot = freeSpotNear(b, at.x - NODE_BROWSER_W / 2, at.y - NODE_H / 2, NODE_BROWSER_W)
+      const spot = typeof place === 'function' ? place(b) : spotFor(b, place, NODE_BROWSER_W)
       const r = addCard(b, {
         kind: 'browser',
         title: browserTitleFromUrl(url),
@@ -334,7 +403,7 @@ export function App() {
     if (id) showNew(id)
   }
 
-  const addBrowserAt = (at: { x: number; y: number }, url?: string) => {
+  const addBrowserAt = (at: BoardPoint, url?: string) => {
     if (url) {
       spawnBrowser(url, at)
       return
@@ -349,10 +418,10 @@ export function App() {
     })
   }
 
-  const addTerminalAt = (at: { x: number; y: number }) => {
+  const addTerminalAt = (at: BoardPoint) => {
     let id = ''
     commit((b) => {
-      const spot = freeSpotNear(b, at.x - NODE_TERMINAL_W / 2, at.y - NODE_H / 2, NODE_TERMINAL_W)
+      const spot = spotFor(b, at, NODE_TERMINAL_W)
       const r = addCard(b, {
         kind: 'terminal',
         title: 'Terminal',
@@ -513,17 +582,59 @@ export function App() {
     attachCard: (cardId, parentId) => {
       commit((b) => attachCard(b, cardId, parentId))
     },
-    makeMain: (cardId) => {
-      commit((b) => makeMainCard(b, cardId))
+    moveTab: (cardId, parentId, index) => {
+      commit((b) => moveTab(b, cardId, parentId, index))
     },
     promoteCard: (cardId, at) => {
       commit((b) => promoteCard(b, cardId, at))
     },
-    openBrowserUrl: (url, nearCardId) => {
+    openFilesNear: async (paths, nearCardId) => {
+      const codebasePath = project?.codebasePath
+      const refs: MessageRef[] = []
+      for (const p of paths) {
+        const cur = store.board(projectId)
+        if (!cur) break
+        let id = findCardForFile(cur, codebasePath, p)?.id ?? ''
+        if (!id) {
+          commit((b) => {
+            const kind = defaultViewerFor(p)
+            const spot = spotBeside(b, nearCardId, getCardCore(kind).defaultWidth)
+            const r = addCard(b, { kind, title: titleFromPath(p), props: { file: toStoredPath(codebasePath, p) }, x: spot.x, y: spot.y })
+            id = r.id
+            return r.board
+          })
+        }
+        const c = id ? cardOf(store.board(projectId)!, id) : undefined
+        if (c) refs.push(cardRefOf(c))
+      }
+      return refs
+    },
+    takeImageCard: async (cardId, place) => {
       const b = store.board(projectId)
-      const near = b && nearCardId ? cardOf(b, nearCardId) : undefined
-      const base = near ? { x: near.x + cardNodeWidth(near) + ROW_GAP, y: near.y } : { x: 400, y: 260 }
-      spawnBrowser(url, base)
+      const c = b && cardOf(b, cardId)
+      if (!c || cardKind(c) !== 'image') return
+      const codebasePath = project?.codebasePath
+      try {
+        let file = cardFileOf(c)
+        let url: string | undefined
+        if (hasVisibleAnnotations(c)) {
+          // The marks belong to the card: keep them by inserting a copy with them drawn in.
+          const source = await imageFileOf(c, projectId, codebasePath)
+          if (!source) throw new Error('this image has no file on this computer')
+          file = toStoredPath(codebasePath, await writeFlattened(projectId, c, source))
+        } else if (!file && c.asset) {
+          if (isLocalImage(c)) file = toStoredPath(codebasePath, await boardStore.assetAbsPath(projectId, c.asset))
+          else url = c.asset
+        }
+        const absOrRel = file && !isAbsolutePath(file) && codebasePath ? resolveFilePath(codebasePath, file) : file
+        if (await place({ ...(absOrRel ? { file: absOrRel } : {}), ...(url ? { url } : {}), alt: c.title })) commit((x) => removeCard(x, cardId))
+      } catch (e) {
+        store.setNotice(`Couldn't move the picture: ${errorText(e)}`)
+      }
+    },
+    // A link clicked in a terminal (or any card) opens beside that card's top-level card, in line with it.
+    openBrowserUrl: (url, nearCardId) => {
+      spawnBrowser(url, (b) => spotBeside(b, nearCardId, NODE_BROWSER_W))
     },
     // "Ask agent" (header button or a widget's codeboard.askAgent(prompt)): reopen the card's thread, or attach a new
     // one, with the card referenced. A prompt is sent unless that thread is busy (so a widget can't pile up runs).
@@ -618,14 +729,15 @@ export function App() {
     if (id) showNew(id)
   }
 
-  const importMediaData = async (files: { dataUrl?: string; filePath?: string; filename: string }[], at: { x: number; y: number }) => {
+  const importMediaData = async (files: { dataUrl?: string; filePath?: string; filename: string }[], at: BoardPoint) => {
     if (!projectId || !boardStore.available()) return
+    let shift = 0
     for (const f of files) {
       try {
         const imported = await boardStore.importAsset({ projectId, filePath: f.filePath, dataUrl: f.dataUrl, filename: f.filename })
         const label = f.filename.replace(/\.[^.]+$/, '') || (imported.kind === 'video' ? 'Video' : 'Image')
         commit((b) => {
-          const spot = freeSpotNear(b, at.x - NODE_MEDIA_W / 2, at.y - NODE_H / 2, NODE_MEDIA_W)
+          const spot = spotFor(b, { ...at, x: at.x + shift, y: at.y + shift }, NODE_MEDIA_W)
           return addCard(b, {
             kind: imported.kind,
             title: label,
@@ -634,6 +746,7 @@ export function App() {
             y: spot.y,
           }).board
         })
+        if (at.exact) shift += 36
       } catch {
         /* skip unsupported file */
       }
@@ -643,11 +756,10 @@ export function App() {
   // ─── File-backed cards ─────────────────────────────────────────────────────
 
   /** Open files as cards (the extension picks the card type). A file that already has a card focuses that card. */
-  const openFilesAt = (paths: string[], at: { x: number; y: number }) => {
+  const openFilesAt = (paths: string[], at: BoardPoint) => {
     const codebasePath = project?.codebasePath
     let lastId = ''
     let shift = 0
-    const skipped: string[] = []
     for (const p of paths) {
       const cur = store.board(projectId)
       if (!cur) return
@@ -656,34 +768,31 @@ export function App() {
         lastId = existing.id
         continue
       }
-      const kind = cardKindForFile(p)
-      if (!kind) {
-        skipped.push(baseName(p))
-        continue
-      }
+      // Any file opens: a viewer for its format, else the generic file view.
+      const kind = defaultViewerFor(p)
       const w = getCardCore(kind).defaultWidth
       commit((b) => {
-        const spot = freeSpotNear(b, Math.round(at.x - w / 2 + shift), Math.round(at.y - 40 + shift), w)
+        const spot = spotFor(b, { ...at, x: at.x + shift, y: at.y + shift }, w, 40)
         const r = addCard(b, { kind, title: titleFromPath(p), props: { file: toStoredPath(codebasePath, p) }, x: spot.x, y: spot.y })
         lastId = r.id
         return r.board
       })
       shift += 36
     }
-    if (skipped.length) store.setNotice(`Codeboard can't open ${skipped.join(', ')} yet.`)
     if (lastId) focusFrame(lastId)
   }
 
+  /** Open… from the right-click menu (or the empty board): the files open where the user clicked. */
   const openFileDialog = (at: { x: number; y: number }) => {
     if (!cardFiles.available()) return
     void cardFiles
       .openDialog({ extensions: openableExtensions(), defaultPath: project?.codebasePath })
-      .then((paths) => paths.length && openFilesAt(paths, at))
+      .then((paths) => paths.length && openFilesAt(paths, { ...at, exact: true }))
       .catch((e) => store.setNotice(`Couldn't open the file: ${errorText(e)}`))
   }
 
   /** New ▸ Doc / Sheet: a new file in .codeboard/files/ (docs stay in board.json in projects without a folder). */
-  const newFileAt = async (kind: 'doc' | 'sheet', at: { x: number; y: number }) => {
+  const newFileAt = async (kind: 'doc' | 'sheet', at: BoardPoint) => {
     const codebasePath = project?.codebasePath
     const core = getCardCore(kind)
     if (!codebasePath || !cardFiles.available()) {
@@ -693,7 +802,7 @@ export function App() {
       }
       let id = ''
       commit((b) => {
-        const r = addCard(b, { kind, title: 'Untitled doc', x: Math.round(at.x - core.defaultWidth / 2), y: Math.round(at.y - 40) })
+        const r = addCard(b, { kind, title: 'Untitled doc', ...spotAt(at, core.defaultWidth) })
         id = r.id
         return r.board
       })
@@ -714,8 +823,7 @@ export function App() {
           kind,
           title: titleFromPath(created.path),
           props: { file: toStoredPath(codebasePath, created.path) },
-          x: Math.round(at.x - core.defaultWidth / 2),
-          y: Math.round(at.y - 40),
+          ...spotAt(at, core.defaultWidth),
         })
         id = r.id
         return r.board
@@ -760,9 +868,13 @@ export function App() {
     }
   }
 
-  /** Right-click add menu: create a card of `kind` at the clicked board point. Unknown kinds use the generic creator. */
-  const addCardAt = (kind: CardKind, at: { x: number; y: number }) => {
-    if (kind === 'thread') return newThreadAt(at.x - NODE_THREAD_W / 2, at.y - 60)
+  /**
+   * Right-click add menu (and the empty board's buttons): create a card of `kind` with its top-left corner at the
+   * clicked board point, where the user asked for it. Unknown kinds use the generic creator.
+   */
+  const addCardAt = (kind: CardKind, point: { x: number; y: number }) => {
+    const at: BoardPoint = { x: Math.round(point.x), y: Math.round(point.y), exact: true }
+    if (kind === 'thread') return newThreadAt(at.x, at.y)
     if (kind === 'doc' || kind === 'sheet') return void newFileAt(kind as 'doc' | 'sheet', at)
     if (kind === 'browser') return addBrowserAt(at)
     if (kind === 'terminal') return addTerminalAt(at)
@@ -772,7 +884,10 @@ export function App() {
       void boardStore
         .pickMedia()
         .then((paths) => {
-          const inPlace = paths.filter((p) => cardKindForFile(p) === 'image' && projectRelative(project?.codebasePath, p) !== undefined)
+          const inPlace = paths.filter((p) => {
+            const k = cardKindForFile(p)
+            return k === 'audio' || ((k === 'image' || k === 'video') && projectRelative(project?.codebasePath, p) !== undefined)
+          })
           if (inPlace.length) openFilesAt(inPlace, at)
           const copied = paths.filter((p) => !inPlace.includes(p))
           return importMediaData(copied.map((p) => ({ filePath: p, filename: p.split(/[\\/]/).pop() || 'media' })), at)
@@ -793,8 +908,8 @@ export function App() {
         kind,
         title: core.label,
         ...(starterHtml ? { body: starterHtml } : {}),
-        x: Math.round(at.x - w / 2),
-        y: Math.round(at.y - 40),
+        x: at.x,
+        y: at.y,
       })
       id = r.id
       return r.board
@@ -879,6 +994,23 @@ export function App() {
 
   /** A dropped reply becomes a card; an HTML card's body reaches its index.html through the file sync. */
   const dropChatToCard = async (content: string, at: { x: number; y: number }): Promise<string | undefined> => {
+    // A shell command opens a terminal with the command typed in, not run: you read it and press Enter.
+    const dropped = classifyDropContent(content)
+    if (dropped.type === 'code' && dropped.shell) {
+      let id = ''
+      commit((b) => {
+        const r = addCard(b, {
+          kind: 'terminal',
+          title: 'Terminal',
+          props: { ...(project?.codebasePath ? { cwd: project.codebasePath } : {}), draft: commandOf(dropped) },
+          x: at.x,
+          y: at.y,
+        })
+        id = r.id
+        return r.board
+      })
+      return id || undefined
+    }
     const images = await resolveDropImages(content)
     let createdId: string | undefined
     commit((b) => {
@@ -896,15 +1028,58 @@ export function App() {
     const kind = cardKind(item)
     const ref = cardRefOf(item)
     const fileOfItem = kind === 'html' || !cardFiles.available() ? undefined : cardAbsPath(item, project?.codebasePath)
+    const hasKids = childrenOf(b, id).length > 0
+    const panelOpen = Boolean(item.activeChildId)
+    // The file a card shows, for "Copy file path": its own file, an HTML element's index.html, or a media asset.
+    const htmlPath =
+      kind === 'html' && project?.codebasePath
+        ? resolveFilePath(project.codebasePath, item.htmlFile || `.codeboard/elements/${item.id}/index.html`)
+        : undefined
+    const pathOf = async () => fileOfItem ?? cardAbsPath(item, project?.codebasePath) ?? htmlPath ?? (item.asset ? await boardStore.assetAbsPath(projectId, item.asset).catch(() => undefined) : undefined)
+    const canCopyPath = Boolean(fileOfItem || cardAbsPath(item, project?.codebasePath) || htmlPath || item.asset)
+    // A file card can be shown with any viewer that fits its format (e.g. Markdown as a doc or as code).
+    const fileName = item.kind === 'file' ? (cardFileOf(item) ?? item.asset) : undefined
+    const openWith = fileName ? viewersForFile(fileName) : []
 
     setMenu({
       x,
       y,
       items: [
+        ...(hasKids
+          ? [{ label: panelOpen ? 'Close side panel' : 'Open side panel', onClick: () => actions.toggleSidebar(id) }]
+          : []),
         {
-          label: item.sidebarOpen ? 'Hide sidebar' : 'Show sidebar',
-          onClick: () => actions.toggleSidebar(id),
+          // Paste it into a thread's message box to attach the card (instead of dragging the card onto the thread).
+          label: 'Copy card reference',
+          onClick: () => void navigator.clipboard?.writeText(`[${item.title.replace(/[[\]]/g, '')}](${cardLink(item.id)})`),
         },
+        ...(canCopyPath
+          ? [
+              {
+                label: 'Copy file path',
+                onClick: () =>
+                  void pathOf().then((p) => {
+                    if (p) void navigator.clipboard?.writeText(p)
+                  }),
+              },
+            ]
+          : []),
+        ...(openWith.length > 1
+          ? [
+              {
+                label: 'Open with…',
+                onClick: () =>
+                  setMenu({
+                    x,
+                    y,
+                    items: openWith.map((v) => ({
+                      label: `${v === kind ? '✓ ' : ''}${getCardCore(v).label}`,
+                      onClick: () => commit((x2) => setFileViewer(x2, id, v)),
+                    })),
+                  }),
+              },
+            ]
+          : []),
         ...(isThreadCard(item) ? [{ label: 'Archive', onClick: () => actions.archiveCards([id]) }] : []),
         {
           label: 'Reference in new thread',
@@ -1075,11 +1250,27 @@ export function App() {
   }, [])
   const sidebarOpen = sidebarManual ?? !narrowWindow
 
+  // Like T3 Code: the sidebar toggle sits right after the macOS traffic lights, in the sidebar's top row while it's
+  // open and at the start of the board header while it's closed; both rows keep room for the lights.
+  const sidebarToggle = (
+    <button
+      type="button"
+      className="iconbtn crumb-sidebar-btn"
+      aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+      title={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+      aria-pressed={sidebarOpen}
+      onClick={() => setSidebarManual((prev) => !(prev ?? !narrowWindow))}
+    >
+      <PanelLeft size={15} />
+    </button>
+  )
+  const macChrome = useMacChrome()
+
   const focusedCard = board && focus ? cardOf(board, focus.id) : undefined
   const activeCardCount = board ? board.cards.filter((c) => !c.archived).length : 0
 
   return (
-    <div className={`shell${sidebarOpen ? '' : ' sidebar-collapsed'}`}>
+    <div className={`shell${sidebarOpen ? '' : ' sidebar-collapsed'}${macChrome ? ' mac-chrome' : ''}`}>
       {sidebarOpen && (
         <Sidebar
           projects={snap.projects}
@@ -1102,22 +1293,13 @@ export function App() {
           newProject={openAddProjectDialog}
           projectMenu={projectMenu}
           footer={sideFooter}
+          topControl={sidebarToggle}
         />
       )}
 
       <main className="center">
-        <div className="dragstrip drag" />
-        <header className="crumbs">
-          <button
-            type="button"
-            className="iconbtn crumb-sidebar-btn"
-            aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-            title={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-            aria-pressed={sidebarOpen}
-            onClick={() => setSidebarManual((prev) => !(prev ?? !narrowWindow))}
-          >
-            <PanelLeft size={15} />
-          </button>
+        <header className="crumbs drag">
+          {!sidebarOpen && sidebarToggle}
           {focusedCard ? (
             <>
               <button

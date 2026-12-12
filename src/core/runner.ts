@@ -95,6 +95,8 @@ export type AgentApi = {
 export type RunnerHost = {
   agent(): AgentApi | undefined
   connection(): Connection | undefined
+  /** Every saved connection: a thread on another agent (a delegated task's target) runs on that provider's. */
+  connections?(): Connection[]
   board(projectId: string): Board | undefined
   codebasePath(projectId: string): string | undefined
   /** Replace a board in memory (synchronously) and schedule a save. */
@@ -175,6 +177,11 @@ export class Runner {
       return r.board
     })
     if (replyId) void this.enqueueStart(projectId, threadId, replyId)
+  }
+
+  /** Start the turn for a reply that's already on the board (a delegated task's first message, a wake). */
+  startReply(projectId: string, threadId: string, replyId: string): void {
+    void this.enqueueStart(projectId, threadId, replyId)
   }
 
   retry(projectId: string, threadId: string, replyId: string): void {
@@ -364,7 +371,7 @@ export class Runner {
     for (const p of paths) this.fileLocks.set(p, replyId)
     const planDir = this.host.codebasePath(projectId) ?? ''
     const isWriter = Boolean(planDir)
-    if (isWriter && this.activeWriters.has(projectId)) {
+    if (isWriter && this.activeWriters.has(projectId) && !this.parentWaitsOn(projectId, threadId)) {
       const q = this.writeQueue.get(projectId) ?? []
       q.push({ replyId, run: () => void this.start(projectId, threadId, replyId) })
       this.writeQueue.set(projectId, q)
@@ -412,23 +419,27 @@ export class Runner {
 
   private async start(projectId: string, threadId: string, replyId: string): Promise<void> {
     const agent = this.host.agent()
-    const connection = this.host.connection()
     const board = this.host.board(projectId)
     const t = board && cardOf(board, threadId)
     if (!board || !t || !isThreadCard(t)) return this.releaseFiles(replyId)
     const tp = threadPropsOf(t)
+    const connection = this.connectionFor(tp)
     const idx = tp.messages.findIndex((m) => m.id === replyId)
     const ask = tp.messages[idx - 1]
     if (idx < 0 || !ask || ask.role !== 'user') return this.releaseFiles(replyId)
     if (!agent || !connection) {
       this.releaseFiles(replyId)
-      this.host.commit(projectId, (b) => failReply(b, threadId, replyId, 'Add an agent connection first, then retry.'))
+      const why = tp.agentConnection
+        ? `This thread runs on ${tp.agentConnection.provider}, which has no connection. Add it in Settings, then retry.`
+        : 'Add an agent connection first, then retry.'
+      this.host.commit(projectId, (b) => failReply(b, threadId, replyId, why))
       return
     }
 
     const planDir = this.host.codebasePath(projectId) ?? ''
     const readOnly = !planDir
-    const isWriter = !readOnly
+    // A task its waiting parent let run alongside it (see parentWaitsOn) doesn't take the parent's writer slot.
+    const isWriter = !readOnly && !this.activeWriters.has(projectId)
     if (isWriter) this.activeWriters.set(projectId, replyId)
 
     const hasEvents = this.ensureEventSubscription(agent)
@@ -564,6 +575,32 @@ export class Runner {
       this.replayEarlyEvents()
       this.host.commit(projectId, (b) => failReply(b, threadId, replyId, e instanceof Error ? e.message : String(e)))
     }
+  }
+
+  /**
+   * A delegate_task "wait" task whose parent holds the project's writer slot: the parent is blocked in the tool call
+   * waiting for it, so queued behind the parent it could never start.
+   */
+  private parentWaitsOn(projectId: string, threadId: string): boolean {
+    const board = this.host.board(projectId)
+    const task = board ? threadPropsOf(cardOf(board, threadId)).task : undefined
+    if (!task || task.mode !== 'wait') return false
+    const writer = this.activeWriters.get(projectId)
+    return Boolean(writer && this.active.get(writer)?.threadId === task.parentId)
+  }
+
+  /** The connection a thread runs on: its own agent if it has one (a delegated task's target), else the current one. */
+  private connectionFor(tp: ReturnType<typeof threadPropsOf>): Connection | undefined {
+    const target = tp.agentConnection
+    if (!target) return this.host.connection()
+    const current = this.host.connection()
+    const saved = this.host.connections?.() ?? []
+    const base =
+      (current?.provider === target.provider ? current : undefined) ??
+      saved.find((c) => c.provider === target.provider && c.enabled !== false) ??
+      saved.find((c) => c.provider === target.provider)
+    if (!base) return undefined
+    return { ...base, model: target.model || base.model, ...(target.effort !== undefined ? { effort: target.effort } : {}) }
   }
 
   private ensurePolling(intervalMs: number) {

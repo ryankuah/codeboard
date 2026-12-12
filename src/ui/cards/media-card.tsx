@@ -168,17 +168,20 @@ function ImageHeaderActions(props: CardHeaderProps) {
   )
 }
 
-function VideoCardBody({ board, card, active }: CardBodyProps) {
+/** A video file (shown where it lives, streamed by range), or an older card's copy in the board's assets. */
+function VideoCardBody({ board, card, codebasePath, active, actions }: CardBodyProps) {
+  const { abs, status, src } = useImageSrc(card, board.projectId, codebasePath)
   return (
     <div className="rf-media-preview" aria-label={card.title}>
-      {card.asset && <video src={resolveAssetUrl(board.projectId, card.asset)} controls={active} className="nodrag" />}
+      {status === 'missing' && <FileDocBanner doc={missingDoc} absPath={abs} onRelink={() => actions.relinkFile?.(card.id)} />}
+      {src && <video src={src} controls={active} className="nodrag" />}
     </div>
   )
 }
 
 registerCardUI({
   kind: 'image',
-  addMenu: { label: 'Image or video', hint: 'Pick files from disk', order: 60, keywords: 'picture photo media file' },
+  addMenu: { label: 'Image or video', hint: 'Pick files from disk', order: 60, keywords: 'picture photo media file audio sound music' },
   iconClass: 'media',
   icon: (size = 13) => <ImageIcon size={size} className="item-icon media" />,
   HeaderActions: ImageHeaderActions,
@@ -189,5 +192,6 @@ registerCardUI({
   kind: 'video',
   iconClass: 'media',
   icon: (size = 13) => <Film size={size} className="item-icon media" />,
+  HeaderActions: FileHeaderActions,
   Body: VideoCardBody,
 })

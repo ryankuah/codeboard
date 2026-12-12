@@ -14,7 +14,7 @@ Right-click empty space on the canvas to add a card, paste a URL or media clip (
 | **Doc** | `.md`, `.markdown`, `.txt` | TipTap Markdown editor live-synced to disk |
 | **Code** | 40+ text and source extensions | CodeMirror 6 editor live-synced to disk (syntax highlighting for JS/TS, Python, HTML/XML/SVG/Vue/Svelte, CSS/SCSS/LESS, and JSON) |
 | **Sheet & Word** | `.xlsx`, `.csv`, `.docx` | Embedded Univer spreadsheets and SuperDoc Word editor; cards lock read-only while a referencing agent turn is running |
-| **PDF & Slides** | `.pdf`, `.pptx` | Read-only `pdf.js` viewer; `.pptx` decks render via LibreOffice (`brew install --cask libreoffice`) with an automatic text-outline fallback |
+| **PDF & Slides** | `.pdf`, `.pptx` | Read-only `pdf.js` viewer; `.pptx` decks render in the card (view-only; agents edit them) with a text-outline fallback |
 | **Image & Video** | Local media or pasted clips | Non-destructive canvas annotations on images (flattened into a marked copy when dragged into a thread) plus Cropper crop/rotate/resize; local and pasted video playback |
 | **Browser & DevTools** | Embedded Chromium webview | Desktop and mobile viewport presets, attached DevTools subcard, automatic agent inspection on `localhost`, explicit **Allow agent** opt-in for external sites, and **Take over** pause guard |
 | **Device** | `expo-device-hub` + `agent-device` | Live iOS Simulator stream with interactive touch and keyboard input; Android Emulator boot, screenshots, and agent control |

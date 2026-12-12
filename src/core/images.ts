@@ -2,6 +2,7 @@
 // layer (marks drawn on top of the picture, kept apart from the file), and the geometry that maps marks between the
 // board and the picture. Pure helpers (no Node or DOM), shared by the renderer and unit tests.
 import type { Board, Card, DrawingShape } from './model.ts'
+import { cardKind } from './model.ts'
 import { FILES_DIR, baseName, dirName, isAbsolutePath } from './files.ts'
 
 /** Extensions an image card opens (SVG opens as code). */
@@ -48,7 +49,7 @@ export function soleImage(md: string): MarkdownImage | undefined {
 }
 
 /** Replace each image's link with `map(img)`; images it returns undefined for stay as they are. */
-function rewriteMarkdownImages(md: string, map: (img: MarkdownImage) => string | undefined): string {
+export function rewriteMarkdownImages(md: string, map: (img: MarkdownImage) => string | undefined): string {
   let out = ''
   let at = 0
   for (const img of markdownImages(md)) {
@@ -264,7 +265,7 @@ export function flattenShapes(card: Card | undefined, naturalW: number, naturalH
 function patchImageProps(b: Board, cardId: string, fn: (p: ImageProps) => ImageProps, now: number): Board {
   let changed = false
   const cards = b.cards.map((c) => {
-    if (c.id !== cardId || c.kind !== 'image') return c
+    if (c.id !== cardId || cardKind(c) !== 'image') return c
     changed = true
     return { ...c, props: fn({ ...((c.props ?? {}) as ImageProps) }) as Record<string, unknown>, updatedAt: now }
   })
@@ -283,7 +284,7 @@ export function updateAnnotation(b: Board, cardId: string, id: string, patch: Pa
 export function removeAnnotations(b: Board, cardId: string, ids: string[], now = Date.now()): Board {
   if (!ids.length) return b
   const drop = new Set(ids)
-  const cur = b.cards.find((c) => c.id === cardId && c.kind === 'image')
+  const cur = b.cards.find((c) => c.id === cardId && cardKind(c) === 'image')
   if (!cur || !annotationsOf(cur).some((a) => drop.has(a.id))) return b
   return patchImageProps(b, cardId, (p) => {
     const annotations = (p.annotations ?? []).filter((a) => !drop.has(a.id))

@@ -45,12 +45,23 @@ async function exportFrom(sd: SuperDoc): Promise<string> {
   }
 }
 
+/** What a drop can do to the open document. Inserts go at the cursor when you're editing it, else at the end. */
+export type DocxApi = {
+  insert(content: { markdown: string } | { text: string } | { html: string }): boolean
+}
+
+type PmLike = {
+  state: { doc: unknown; selection: { constructor: { atEnd(doc: unknown): unknown } }; tr: { setSelection(s: unknown): unknown } }
+  dispatch(tr: unknown): void
+}
+
 export default function DocxEditor({
   base64,
   version,
   name,
   editable,
   onChange,
+  onApi,
 }: {
   /** The file's bytes. Shown on mount, and again whenever `version` changes (the file was reloaded from disk). */
   base64: string
@@ -59,6 +70,8 @@ export default function DocxEditor({
   editable: boolean
   /** Called on every edit with a function that exports the document (base64 DOCX bytes). */
   onChange(exportDocx: () => Promise<string>): void
+  /** The document's insert API while it's open (null once closed). */
+  onApi?(api: DocxApi | null): void
 }) {
   // SuperDoc 1.x takes the toolbar as an element id.
   const toolbarId = `docx-toolbar-${useId().replace(/[^\w-]/g, '')}`
@@ -68,6 +81,8 @@ export default function DocxEditor({
   const readyRef = useRef(false)
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
+  const onApiRef = useRef(onApi)
+  onApiRef.current = onApi
   const latest = useRef({ base64, editable, name })
   latest.current = { base64, editable, name }
 
@@ -102,6 +117,29 @@ export default function DocxEditor({
         readyRef.current = true
         // The card may have been activated or deactivated while the document loaded.
         if (latest.current.editable !== startEditable) sd.setDocumentMode(latest.current.editable ? 'editing' : 'viewing')
+        onApiRef.current?.({
+          insert(content) {
+            const ed = sd.activeEditor as unknown as {
+              view?: PmLike
+              commands: { insertContent(v: string, o?: { contentType: string }): boolean }
+            } | null
+            if (!readyRef.current || inst.destroyed || !ed?.view) return false
+            // A card that isn't active shows the document read-only: the drop is an edit, so editing is on for it.
+            const wasEditable = latest.current.editable
+            if (!wasEditable) sd.setDocumentMode('editing')
+            try {
+              if (!wasEditable) {
+                const { state } = ed.view
+                ed.view.dispatch(state.tr.setSelection(state.selection.constructor.atEnd(state.doc)))
+              }
+              ready = true
+              const [value, type] = 'markdown' in content ? [content.markdown, 'markdown'] : 'html' in content ? [content.html, 'html'] : [content.text, 'text']
+              return ed.commands.insertContent(value, { contentType: type })
+            } finally {
+              if (!wasEditable) window.setTimeout(() => !inst.destroyed && !latest.current.editable && sd.setDocumentMode('viewing'), 0)
+            }
+          },
+        })
         // Layout passes right after loading aren't edits.
         window.setTimeout(() => (ready = true), 300)
       },
@@ -114,6 +152,7 @@ export default function DocxEditor({
     const inst: Instance = { sd, destroyed: false, exporting: null }
     instRef.current = inst
     return () => {
+      onApiRef.current?.(null)
       readyRef.current = false
       if (instRef.current === inst) instRef.current = null
       const destroy = () => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  addAgentCard,
   addCard,
   addDrawing,
   addThread,
@@ -11,9 +12,9 @@ import {
   createThreadSubcard,
   finishReplyDetailed,
   forkThread,
-  makeMainCard,
   moveCard,
   moveDrawings,
+  moveTab,
   promoteCard,
   recordReplyFileChange,
   removeCard,
@@ -25,6 +26,7 @@ import {
   retryReply,
   selectCardChild,
   sendMessage,
+  setFileViewer,
   settled,
   toggleCardSidebar,
   undoDrawing,
@@ -33,10 +35,16 @@ import {
   updateReplyUsage,
   upsertReplyItem,
 } from './board.ts'
-import { browserPropsOf, browserTitleFromUrl, isLocalhostUrl, normalizeBrowserUrl, registerCardCore } from './cards.ts'
+import { browserPropsOf, browserTitleFromUrl, isLocalhostUrl, normalizeBrowserUrl, registerCardCore, viewersForFile } from './cards.ts'
 import type { Board } from './model.ts'
+import { cellsOf, classifyDropContent, commandOf, composerTextOf, stripPrompts } from './drag.ts'
+import { delegateTask, markTaskCancelled, pendingWakes, runningTasksOf, taskStateOf, wakeParent } from './tasks.ts'
 import {
   archivedCards,
+  spotBeside,
+  cardIdFromLink,
+  cardLink,
+  extractCardLinks,
   cardKind,
   cardNodeWidth,
   cardOf,
@@ -183,11 +191,15 @@ test('any card can host subcards and lockedToParent cards (DevTools) cannot be p
   assert.equal(b, beforePromote)
   assert.equal(cardOf(b, dt.id)!.parentId, br.id)
 
-  // Explicit sidebar toggle persists open/closed state.
+  // The panel toggle closes the panel and reopens it on the same tab.
   b = toggleCardSidebar(b, br.id, false)
+  assert.equal(cardOf(b, br.id)!.activeChildId, undefined)
   assert.equal(cardOf(b, br.id)!.sidebarOpen, false)
   b = toggleCardSidebar(b, br.id)
+  assert.equal(cardOf(b, br.id)!.activeChildId, term.id, 'reopens on the last tab')
   assert.equal(cardOf(b, br.id)!.sidebarOpen, true)
+  // A card without subcards has no panel to open.
+  assert.equal(toggleCardSidebar(b, term.id), b)
 
   // Switching/clearing active child pane keeps state clean.
   b = selectCardChild(b, br.id, undefined)
@@ -473,11 +485,10 @@ test('delete and archive move subcards up one level; locked subcards go with the
   assert.equal(cardOf(arch, gk.id)!.parentId, k1.id)
 })
 
-test('make main swaps a subcard with its parent; forks and agent cards attach to the thread itself', () => {
+test('forks and agent cards attach to the thread itself; "board" placement puts them beside it and the reply links them', () => {
   let b: Board = emptyBoard('p')
   const root = addCard(b, { kind: 'doc', title: 'Root', x: 0, y: 0 }); b = root.board
-  let t = addThread(b, { parentId: root.id }); b = t.board
-  b = resizeCard(b, t.id, { w: 500, h: 600 })
+  const t = addThread(b, { parentId: root.id }); b = t.board
   b = chat(b, t.id, 'Q', 'A')
   const answer = threadPropsOf(cardOf(b, t.id)!).messages[1].id
 
@@ -485,39 +496,35 @@ test('make main swaps a subcard with its parent; forks and agent cards attach to
   const f = forkThread(b, t.id, answer, 'A'); b = f.board
   assert.equal(cardOf(b, f.id!)!.parentId, t.id)
 
-  // card_create attaches to the calling (nested) thread.
+  // card_create attaches to the calling (nested) thread by default.
   const sub = createThreadSubcard(b, t.id, { kind: 'html', title: 'Widget', content: '<p>w</p>' }); b = sub.board
   assert.equal(cardOf(b, sub.id)!.parentId, t.id)
+  assert.equal(sub.placement, 'subcard')
 
-  // Make main: the widget takes the thread's place (parent, size); the thread becomes its subcard, panel open,
-  // and keeps its other subcard (the fork).
-  b = resizeCard(b, sub.id, { w: 300, h: 200 })
-  b = makeMainCard(b, sub.id)
-  const w = cardOf(b, sub.id)!
-  const th = cardOf(b, t.id)!
-  assert.equal(w.parentId, root.id)
-  assert.equal(w.cardW, 500)
-  assert.equal(w.cardH, 600)
-  assert.equal(w.activeChildId, t.id)
-  assert.equal(w.sidebarOpen, true)
-  assert.equal(th.parentId, sub.id)
-  assert.equal(th.cardW, 300)
-  assert.equal(cardOf(b, f.id!)!.parentId, t.id)
-  assert.equal(cardOf(b, root.id)!.activeChildId, sub.id, 'grandparent now shows the new main card')
-  assert.equal(threadPropsOf(th).messages.length, 2, 'thread keeps its chat')
-
-  // placement "main" from card_create: a top-level thread hands its spot to the new card.
+  // "board" (and the old "main"): a top-level card right of the thread's top-level card and its open panels.
   let b2: Board = emptyBoard('p')
   const top = addThread(b2, { x: 300, y: 400 }); b2 = top.board
-  const app = createThreadSubcard(b2, top.id, { kind: 'html', title: 'Dashboard', content: '<p>d</p>', placement: 'main' }); b2 = app.board
-  assert.equal(cardOf(b2, app.id)!.parentId, undefined)
-  assert.equal(cardOf(b2, app.id)!.x, 300)
-  assert.equal(cardOf(b2, app.id)!.y, 400)
-  assert.equal(cardOf(b2, top.id)!.parentId, app.id)
-  assert.equal(cardOf(b2, app.id)!.activeChildId, top.id)
+  b2 = sendMessage(b2, top.id, 'Build a dashboard').board
+  const app = createThreadSubcard(b2, top.id, { kind: 'html', title: 'Dashboard', content: '<p>d</p>', placement: 'board' }); b2 = app.board
+  const appCard = cardOf(b2, app.id)!
+  assert.equal(app.placement, 'board')
+  assert.equal(appCard.parentId, undefined)
+  assert.equal(appCard.y, 400)
+  assert.ok(appCard.x >= 300 + cardNodeWidth(cardOf(b2, top.id)!), 'placed right of the thread')
+  assert.equal(cardOf(b2, top.id)!.parentId, undefined, 'the thread stays where it was')
+  const old = createThreadSubcard(b2, top.id, { kind: 'doc', title: 'Notes', content: 'n', placement: 'main' }); b2 = old.board
+  assert.equal(old.placement, 'board')
+  assert.equal(cardOf(b2, old.id)!.parentId, undefined)
+  const second = cardOf(b2, old.id)!
+  assert.ok(second.x !== appCard.x || second.y !== appCard.y, 'a second card does not land on the first')
 
-  // Locked or top-level cards can't be made main.
-  assert.equal(makeMainCard(b2, app.id), b2)
+  // The running reply records both cards, so it can link to them.
+  const reply = threadPropsOf(cardOf(b2, top.id)!).messages.find((m) => m.role === 'agent')!
+  assert.deepEqual(reply.createdCards, [app.id, old.id])
+  // A terminal near another card goes beside that card.
+  const term = addAgentCard(b2, top.id, { kind: 'terminal', title: 'Dev server', placement: 'board', near: app.id }); b2 = term.board
+  const termCard = cardOf(b2, term.id)!
+  assert.ok(termCard.x > appCard.x || termCard.y > appCard.y)
 })
 
 test('a section dragged out of a reply is named after its heading', () => {
@@ -535,8 +542,6 @@ test('edge cases: archived parent links, locked subcard descendants, HTML drops 
   const dt = addCard(b, { kind: 'devtools', title: 'DevTools', parentId: br.id, lockedToParent: true, x: 0, y: 0 }); b = dt.board
   const note = addCard(b, { kind: 'doc', title: 'Note', parentId: dt.id, x: 0, y: 0 }); b = note.board
   const sib = addCard(b, { kind: 'doc', title: 'Sib', parentId: br.id, x: 0, y: 0 }); b = sib.board
-  // Make main refuses to swap a child with a locked parent.
-  assert.equal(makeMainCard(b, note.id), b)
 
   const arch = archiveCards(b, [br.id], 50)
   assert.equal(cardOf(arch, dt.id)!.archived, true)
@@ -587,4 +592,184 @@ test('edge cases: archived parent links, locked subcard descendants, HTML drops 
   const parsed = parseReply('<<<ARTIFACT: "" >>>\n```Markdown\nBody\n```\n<<<END_ARTIFACT>>>')
   assert.equal(parsed.artifact?.title, 'Untitled')
   assert.equal(parsed.artifact?.body, 'Body')
+})
+
+test('card links: build, parse, and pull out of pasted text', () => {
+  assert.equal(cardLink('c_1'), 'codeboard://card/c_1')
+  assert.equal(cardIdFromLink('codeboard://card/c_1'), 'c_1')
+  assert.equal(cardIdFromLink('https://example.com'), undefined)
+  assert.deepEqual(extractCardLinks('[Dashboard](codeboard://card/h_1)'), { ids: ['h_1'], rest: '' })
+  assert.deepEqual(extractCardLinks('fix [A](codeboard://card/a) and codeboard://card/b please'), { ids: ['a', 'b'], rest: 'fix and please' })
+  assert.deepEqual(extractCardLinks('no links here'), { ids: [], rest: 'no links here' })
+})
+
+test('spotBeside: right of the card, level with it, else straight down that column', () => {
+  let b = emptyBoard('p', 1)
+  let r = addCard(b, { kind: 'terminal', title: 'T', x: 100, y: 100 }, 1)
+  b = r.board
+  const term = r.id
+  const x = 100 + 640 + 80
+  assert.deepEqual(spotBeside(b, term, 960), { x, y: 100 })
+  // Something already there: the next spot is right under it, in the same column (not across the board).
+  b = addCard(b, { kind: 'browser', title: 'B', x, y: 100 }, 1).board
+  const next = spotBeside(b, term, 960)
+  assert.equal(next.x, x)
+  assert.ok(next.y > 100 && next.y < 100 + 2000, `just below (${next.y})`)
+  // A subcard opens beside its top-level card.
+  r = addCard(b, { kind: 'terminal', title: 'child', parentId: term, x: 0, y: 0 }, 1)
+  assert.equal(spotBeside(r.board, r.id, 960).x >= x, true)
+})
+
+test('file cards: one stored kind, a viewer per format, old boards migrate, Open with', () => {
+  const raw = {
+    version: 5,
+    projectId: 'p',
+    updatedAt: 1,
+    drawings: [],
+    cards: [
+      { id: 'a', kind: 'sheet', title: 'Budget', body: '', props: { file: 'Budget.xlsx' }, x: 0, y: 0, createdAt: 1, updatedAt: 1 },
+      { id: 'b', kind: 'code', title: 'notes', body: '', props: { file: 'notes.md' }, x: 0, y: 0, createdAt: 1, updatedAt: 1 },
+      { id: 'c', kind: 'video', title: 'Clip', body: '', asset: 'clip-1.mp4', x: 0, y: 0, createdAt: 1, updatedAt: 1 },
+      { id: 'd', kind: 'doc', title: 'Note', body: '<p>hi</p>', format: 'html', x: 0, y: 0, createdAt: 1, updatedAt: 1 },
+      { id: 'e', kind: 'doc', title: 'Spec', body: '', props: { file: 'docs/spec.md' }, x: 0, y: 0, createdAt: 1, updatedAt: 1 },
+    ],
+  }
+  const b = normalizeBoard(raw, 'p')
+  const by = (id: string) => b.cards.find((c) => c.id === id)!
+  assert.equal(by('a').kind, 'file')
+  assert.equal(cardKind(by('a')), 'sheet')
+  // A .md file that was shown as code keeps that choice.
+  assert.equal(by('b').kind, 'file')
+  assert.equal(by('b').props?.viewer, 'code')
+  assert.equal(cardKind(by('b')), 'code')
+  assert.equal(cardKind(by('c')), 'video', 'a board-asset video becomes a file card too')
+  assert.equal(by('d').kind, 'doc', 'a note with no file yet stays a doc')
+  assert.equal(by('e').kind, 'file')
+  assert.equal(cardKind(by('e')), 'doc')
+
+  // New cards: a viewer kind with a file is stored as a file card; unknown formats use the generic view.
+  let r = addCard(b, { kind: 'pdf', title: 'Paper', props: { file: 'paper.pdf' }, x: 0, y: 0 })
+  assert.equal(cardOf(r.board, r.id)?.kind, 'file')
+  assert.equal(cardKind(cardOf(r.board, r.id)), 'pdf')
+  r = addCard(r.board, { kind: 'file', title: 'Archive', props: { file: 'dump.bin' }, x: 0, y: 0 })
+  assert.equal(cardKind(cardOf(r.board, r.id)), 'file')
+  r = addCard(r.board, { kind: 'file', title: 'Song', props: { file: 'song.mp3' }, x: 0, y: 0 })
+  assert.equal(cardKind(cardOf(r.board, r.id)), 'audio')
+
+  // Open with: Markdown as a doc or as code; the default clears the choice.
+  assert.deepEqual(viewersForFile('notes.md'), ['doc', 'code', 'file'])
+  assert.deepEqual(viewersForFile('data.csv').slice(0, 2), ['sheet', 'code'])
+  let nb = setFileViewer(b, 'e', 'code')
+  assert.equal(cardKind(cardOf(nb, 'e')), 'code')
+  nb = setFileViewer(nb, 'e', 'doc')
+  assert.equal(cardOf(nb, 'e')?.props?.viewer, undefined)
+})
+
+test('drag content: code, shell commands, pictures, quotes and cells', () => {
+  const sh = classifyDropContent('```bash\n$ npm install\n$ npm run dev\n```')
+  assert.equal(sh.type, 'code')
+  assert.ok(sh.type === 'code' && sh.shell)
+  assert.equal(sh.type === 'code' ? commandOf(sh) : '', 'npm install\nnpm run dev')
+  // A bare block of familiar tools is a command too; other code isn't.
+  const bare = classifyDropContent('```\ngit status\nnpm test\n```')
+  assert.ok(bare.type === 'code' && bare.shell)
+  const ts = classifyDropContent('```ts\nconst a = 1\n```')
+  assert.ok(ts.type === 'code' && !ts.shell)
+  assert.equal(stripPrompts('$ ls\nfile.txt\n$ pwd'), 'ls\npwd')
+  const img = classifyDropContent('![Chart](assets/chart.png)')
+  assert.equal(img.type, 'image')
+  assert.equal(img.type === 'image' ? img.src : '', 'assets/chart.png')
+  const prose = classifyDropContent('First line\n\nSecond')
+  assert.equal(prose.type, 'text')
+  assert.equal(composerTextOf(prose), '> First line\n>\n> Second')
+  assert.equal(composerTextOf(ts), ts.markdown)
+  assert.deepEqual(cellsOf(classifyDropContent('| Name | Qty |\n| --- | ---: |\n| **Apples** | 3 |\n| `Pears` | 5 |')), [
+    ['Name', 'Qty'],
+    ['Apples', '3'],
+    ['Pears', '5'],
+  ])
+  assert.deepEqual(cellsOf(classifyDropContent('```csv\na,b\n1,2\n```')), [['a', 'b'], ['1', '2']])
+  assert.deepEqual(cellsOf(classifyDropContent('- one\n- two')), [['one'], ['two']])
+})
+
+test('moveTab: reorder a side panel, attach at a spot, new tabs go last, order resets off the panel', () => {
+  let b = emptyBoard('p', 1)
+  let r = addCard(b, { kind: 'doc', title: 'Parent', x: 0, y: 0 }, 1)
+  b = r.board
+  const parent = r.id
+  const kids: string[] = []
+  for (const [i, t] of ['A', 'B', 'C'].entries()) {
+    r = addCard(b, { kind: 'doc', title: t, parentId: parent, x: 0, y: 0 }, 10 + i)
+    b = r.board
+    kids.push(r.id)
+  }
+  const titles = (x: Board) => childrenOf(x, parent).map((c) => c.title)
+  assert.deepEqual(titles(b), ['A', 'B', 'C'])
+  b = moveTab(b, kids[2], parent, 0, 20)
+  assert.deepEqual(titles(b), ['C', 'A', 'B'])
+  assert.equal(b.cards.find((c) => c.id === parent)?.activeChildId, kids[2])
+  b = moveTab(b, kids[2], parent, 99, 21)
+  assert.deepEqual(titles(b), ['A', 'B', 'C'])
+  // A board card dropped into the row goes where it was let go.
+  r = addCard(b, { kind: 'doc', title: 'D', x: 500, y: 0 }, 30)
+  b = moveTab(r.board, r.id, parent, 1, 31)
+  assert.deepEqual(titles(b), ['A', 'D', 'B', 'C'])
+  // A tab made later goes last.
+  r = addCard(b, { kind: 'doc', title: 'E', parentId: parent, x: 0, y: 0 }, 40)
+  b = r.board
+  assert.deepEqual(titles(b), ['A', 'D', 'B', 'C', 'E'])
+  // Taken off the panel, a card forgets its place.
+  b = promoteCard(b, kids[0], { x: 0, y: 900 }, 50)
+  assert.equal(b.cards.find((c) => c.id === kids[0])?.tabOrder, undefined)
+  // A card can't go into its own subtree.
+  assert.equal(moveTab(b, parent, kids[1], 0, 60), b)
+})
+
+test('delegated tasks: a linked child thread on its own agent; settled tasks wake the idle parent once', () => {
+  let b = emptyBoard('p', 1)
+  const t = addThread(b, { x: 0, y: 0 }, 1)
+  b = t.board
+  const parent = t.id
+  const r1 = delegateTask(b, parent, { task: 'Review the diff', title: 'Review', mode: 'async', target: { provider: 'codex', model: 'gpt-5.5' } }, 10)
+  b = r1.board
+  const child = b.cards.find((c) => c.id === r1.id)!
+  assert.equal(child.parentId, parent, 'a tab in the parent\'s side panel by default')
+  const ctp = child.props as { task: { parentId: string }; agentConnection: { provider: string }; messages: { role: string; text: string; status?: string }[] }
+  assert.equal(ctp.task.parentId, parent)
+  assert.equal(ctp.agentConnection.provider, 'codex')
+  assert.deepEqual(ctp.messages.map((m) => [m.role, m.status ?? '']), [['user', ''], ['agent', 'running']])
+  assert.equal(ctp.messages[0].text, 'Review the diff')
+  // On the board, beside the parent, when asked.
+  const r2 = delegateTask(b, parent, { task: 'Write tests', title: 'Tests', mode: 'async', placement: 'board' }, 11)
+  b = r2.board
+  assert.equal(b.cards.find((c) => c.id === r2.id)?.parentId, undefined)
+  assert.deepEqual(runningTasksOf(b, parent).map((c) => c.id), [r1.id, r2.id])
+  assert.deepEqual(pendingWakes(b), [], 'nothing settled yet')
+
+  // One finishes: the parent (idle) is woken about it; the other is still running.
+  b = finishReplyDetailed(b, r1.id, r1.replyId, 'Looks good. One nit in parse.ts.', 20).board
+  assert.equal(taskStateOf(b.cards.find((c) => c.id === r1.id)!).status, 'completed')
+  let wakes = pendingWakes(b)
+  assert.deepEqual(wakes.map((w) => [w.parentId, w.tasks.map((c) => c.id)]), [[parent, [r1.id]]])
+  const woke = wakeParent(b, parent, [r1.id], 30)
+  b = woke.board
+  const pmsgs = (b.cards.find((c) => c.id === parent)!.props as { messages: { role: string; text: string; wake?: { tasks: { id: string; status: string }[] }; status?: string }[] }).messages
+  const wakeMsg = pmsgs[pmsgs.length - 2]
+  assert.deepEqual(wakeMsg.wake?.tasks.map((x) => [x.id, x.status]), [[r1.id, 'completed']])
+  assert.match(wakeMsg.text, /Task \[Review\]\(codeboard:\/\/card\/.+\) finished\.\nSummary:\nLooks good/)
+  assert.equal(pmsgs[pmsgs.length - 1].status, 'running', 'the wake starts a parent turn')
+  assert.deepEqual(pendingWakes(b), [], 'reported once')
+
+  // The other settles while the parent is busy: it waits until the parent's turn is done.
+  b = finishReplyDetailed(b, r2.id, r2.replyId, 'Added 4 tests.', 40).board
+  assert.deepEqual(pendingWakes(b), [], 'not while the parent is busy')
+  b = finishReplyDetailed(b, parent, woke.replyId, 'Noted.', 50).board
+  wakes = pendingWakes(b)
+  assert.deepEqual(wakes.map((w) => w.tasks.map((c) => c.id)), [[r2.id]])
+
+  // A task the parent cancels doesn't wake it.
+  const r3 = delegateTask(b, parent, { task: 'Explore', title: 'Explore', mode: 'async' }, 60)
+  b = markTaskCancelled(r3.board, r3.id, 61)
+  assert.equal(taskStateOf(b.cards.find((c) => c.id === r3.id)!).status, 'cancelled')
+  assert.ok(!pendingWakes(b).some((w) => w.tasks.some((c) => c.id === r3.id)))
 })

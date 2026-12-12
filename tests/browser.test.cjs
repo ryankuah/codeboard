@@ -109,6 +109,15 @@ test('browser MCP server enforces Bearer auth and serves initialize, tools/list,
         'browser_act',
         'browser_console',
         'browser_open',
+        'terminal_open',
+        'terminal_run',
+        'terminal_read',
+        'terminal_write',
+        'terminal_interrupt',
+        'orchestrator_capabilities',
+        'delegate_task',
+        'task_status',
+        'task_cancel',
       ],
     )
 
@@ -127,6 +136,7 @@ test('browser MCP server enforces Bearer auth and serves initialize, tools/list,
       arguments: { url: 'http://localhost:3000/mobile', viewportPreset: 'mobile' },
     })
     assert.match(opened.result.content[0].text, /br-2/)
+    assert.match(opened.result.content[0].text, /codeboard:\/\/card\/br-2/, 'card tools return a link to the card')
 
     // Empty JSON-RPC batch returns -32600 Invalid Request.
     const emptyBatch = await fetch(cfg.url, {
@@ -137,6 +147,58 @@ test('browser MCP server enforces Bearer auth and serves initialize, tools/list,
     assert.equal(emptyBatch.status, 200)
     assert.equal((await emptyBatch.json()).error.code, -32600)
   } finally {
+    await mcp.stop()
+  }
+})
+
+test('terminal MCP tools open a terminal card and run commands in its real shell', async () => {
+  const os = require('node:os')
+  const { terminalOps } = require('../electron/terminal.cjs')
+  const calls = []
+  const boardBridge = {
+    call: async ({ op, args }) => {
+      calls.push({ op, args })
+      if (op === 'terminal_open') return { id: 'term-mcp-1', title: args.title || 'Terminal', link: 'codeboard://card/term-mcp-1', placement: args.placement || 'subcard', cwd: os.tmpdir() }
+      if (op === 'terminal_lookup') {
+        if (args.id !== 'term-mcp-1') throw new Error(`Terminal card not found: ${args.id}`)
+        return { id: args.id, title: 'Dev server', link: 'codeboard://card/term-mcp-1', cwd: os.tmpdir() }
+      }
+      throw new Error(`unexpected op ${op}`)
+    },
+  }
+  const mcp = createBrowserMcpServer({ list: () => [] }, { boardBridge, terminal: terminalOps })
+  const cfg = await mcp.start()
+  const call = async (name, args) => {
+    const res = await fetch(cfg.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    const data = await res.json()
+    const text = data.result.content[0].text
+    if (data.result.isError) throw new Error(text)
+    return JSON.parse(text)
+  }
+  try {
+    const opened = await call('terminal_open', { title: 'Dev server', placement: 'board', command: 'echo mcp-$((20+1))', waitSeconds: 15 })
+    assert.equal(opened.id, 'term-mcp-1')
+    assert.equal(opened.link, 'codeboard://card/term-mcp-1')
+    assert.equal(opened.finished, true)
+    assert.equal(opened.exitCode, 0)
+    assert.match(opened.output, /mcp-21/)
+    assert.deepEqual(calls[0], { op: 'terminal_open', args: { title: 'Dev server', placement: 'board', near: undefined } })
+
+    const ran = await call('terminal_run', { id: 'term-mcp-1', command: 'exit_code_test() { return 3; }; exit_code_test', waitSeconds: 15 })
+    assert.equal(ran.exitCode, 3)
+
+    await call('terminal_run', { id: 'term-mcp-1', command: 'sleep 20', waitSeconds: 0 })
+    const busy = await call('terminal_read', { id: 'term-mcp-1' })
+    assert.equal(busy.running, true)
+    const stopped = await call('terminal_interrupt', { id: 'term-mcp-1' })
+    assert.equal(typeof stopped.text, 'string')
+    await assert.rejects(call('terminal_read', { id: 'nope' }), /Terminal card not found/)
+  } finally {
+    terminalOps.dispose({ cardId: 'term-mcp-1' })
     await mcp.stop()
   }
 })

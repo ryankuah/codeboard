@@ -288,6 +288,25 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
           }`
         : ''
 
+      // A reply with prose, a shell command and a table: blocks to drag into docs, terminals and sheets.
+      if (/\bsetup steps\b/i.test(userMsg)) {
+        const reply = [
+          'Install once, then start the server.',
+          '',
+          '```bash',
+          'echo drop-ok-$((6*7))',
+          '```',
+          '',
+          '| Step | Minutes |',
+          '| --- | --- |',
+          '| Install | 3 |',
+          '| Start | 1 |',
+        ].join('\n')
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
+        return
+      }
+
       // A reply with a screenshot: the picture is written into the project, and the reply shows it by path.
       if (/\bscreenshot\b/i.test(userMsg) && ctx.codebasePath) {
         const rel = 'screens/login.png'
@@ -432,6 +451,40 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
         const reply = 'Added the landing ring indicator in src/plop.ts:2 and verified all checks.'
         emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
         finishTurn(th, runId, reply, provider, model, ['src/plop.ts'])
+        return
+      }
+
+      // Delegates a review to a task thread (delegate_task), and checks a file with a native subagent (grouped steps).
+      if (/\bdelegate\b/i.test(userMsg) && hasMcp) {
+        const caps = await callMcpTool(ctx, 'orchestrator_capabilities', {})
+        emitItem({ id: 'tool:sub-1', kind: 'tool', category: 'subagent', name: 'Task', title: 'Check the config', input: 'Look at the config file.', status: 'running', at: Date.now() })
+        emitItem({ id: 'tool:sub-1-read', kind: 'tool', category: 'read', name: 'Read', title: 'Read config.json', status: 'completed', parentId: 'tool:sub-1', at: Date.now() })
+        emitItem({ id: 'tool:sub-1', kind: 'tool', category: 'subagent', name: 'Task', status: 'completed', output: 'Config is fine.' })
+        const task = await callMcpTool(ctx, 'delegate_task', { task: 'Review the toss physics for bugs', title: 'Review toss physics' })
+        const reply = `Delegated [${task.title}](${task.link}) (${caps.providers.length} provider(s) available). ${task.next}`
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
+        return
+      }
+      // Woken by a finished task.
+      if (/^Task \[.+\]\(codeboard:\/\/card\/.+\) finished\./.test(userMsg)) {
+        const reply = 'The review came back clean; nothing to change.'
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
+        return
+      }
+
+      if (WANTS_TERMINAL.test(userMsg) && hasMcp) {
+        // Runs it in a terminal card on the board (not in the background) and links the card in the reply.
+        const term = await callMcpTool(ctx, 'terminal_open', {
+          title: 'Dev server',
+          command: 'echo fake-dev-server-$((40+2)) ready',
+          waitSeconds: 10,
+          placement: 'board',
+        })
+        const reply = `Started the [Dev server](${term.link}) in a terminal on the board; it printed \`${/fake-dev-server-\d+/.exec(term.output || '')?.[0] || 'nothing yet'}\`.`
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
         return
       }
 
@@ -683,6 +736,7 @@ const topicOf = (msg) =>
       .trim(),
   ).slice(0, 60) || 'More'
 
+const WANTS_TERMINAL = /\b(dev server|in a terminal)\b/i
 const WANTS_DOC = /\b(plan|document|doc|write[- ]?up|report)\b/i
 const WANTS_HTML = /\b(html|button|script|editor|widget|map editor|cms)\b/i
 const CHANGE = /^(add|change|update|remove|rewrite|expand)\b/i

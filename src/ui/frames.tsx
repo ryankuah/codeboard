@@ -26,7 +26,7 @@ export type FrameActions = {
   toggleBrowserDevTools(browserCardId: string): void
   /** Delete any card. */
   deleteCard(cardId: string): void
-  /** Toggle a card's floating top-right subcard bar (never auto-closes on deselect). */
+  /** Open or close a card's side panel of subcards (reopens on the tab that was open last). */
   toggleSidebar(cardId: string, open?: boolean): void
   /** Select which subcard is open in a parent's attached side panel (undefined hides the panel). */
   selectChild(parentId: string, childId: string | undefined): void
@@ -34,10 +34,12 @@ export type FrameActions = {
   addChildCard(parentId: string, kind: CardKind, opts?: { title?: string; url?: string; lockedToParent?: boolean }): string | undefined
   /** Attach an existing card as a subcard of `parentId`. */
   attachCard(cardId: string, parentId: string): void
-  /** "Make main": swap a subcard with its parent (it takes the parent's place; the parent becomes its subcard). */
-  makeMain(cardId: string): void
+  /** Put a card among a parent's side-panel tabs at `index` (reorders a tab already there). */
+  moveTab?(cardId: string, parentId: string, index: number): void
   /** Promote a non-locked subcard out of its parent onto the board at `at` (its subtree comes with it). */
   promoteCard(cardId: string, at: { x: number; y: number }): void
+  /** Open files (by path) as cards beside `nearCardId` (one already on the board is reused); returns refs to them. */
+  openFilesNear?(paths: string[], nearCardId: string): Promise<MessageRef[]>
   /** Open a localhost or web URL in a new browser card on the board. */
   openBrowserUrl?(url: string, nearCardId?: string): void
   /** Save a PNG data URL as a board asset and attach it as an image subcard of `parentId`. */
@@ -61,6 +63,11 @@ export type FrameActions = {
   removeAnnotations?(cardId: string, ids: string[]): void
   /** Write a copy of an image with its marks drawn in; asks whether the card should show it or a new card should. */
   flattenImage?(cardId: string): void
+  /**
+   * Move an image card into a document: `place` gets the picture (project-relative file, marks flattened into a copy
+   * first) and puts it in; when it did, the card leaves the board (its file stays).
+   */
+  takeImageCard?(cardId: string, place: (img: { file?: string; url?: string; alt: string }) => Promise<boolean>): Promise<void>
 }
 
 /** Renders the registered Body component for any card kind. */

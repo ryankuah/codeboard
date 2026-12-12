@@ -138,7 +138,17 @@ export type BrowserDiagnostics = {
 export type BrowserEvent =
   | { type: 'activity'; artifactId: string; active: boolean; label: string }
   | { type: 'devtools'; artifactId: string; open: boolean }
-  | { type: 'open-card'; requestId: string; projectId?: string; url: string; title?: string; viewportPreset?: 'desktop' | 'mobile' }
+  | {
+      type: 'open-card'
+      requestId: string
+      projectId?: string
+      threadId?: string
+      placement?: 'subcard' | 'board'
+      near?: string
+      url: string
+      title?: string
+      viewportPreset?: 'desktop' | 'mobile'
+    }
 
 export const browserBridge = {
   available: () => Boolean(raw('browser')),
@@ -173,18 +183,39 @@ export type TerminalSnapshot = TerminalContextSnapshot & {
   cardId: string
 }
 
+/** What a terminal card needs to show a session: its state and the raw output to replay into xterm. */
+export type TerminalSession = {
+  cardId: string
+  cwd: string
+  running: boolean
+  command: string
+  exitCode: number | null
+  exited: boolean
+  /** Raw pty output (bounded); `seq` counts every character ever emitted, so live chunks can be lined up after it. */
+  buffer: string
+  seq: number
+}
+
+export type TerminalRunResult = TerminalSnapshot & { finished: boolean; output?: string }
+
 export type TerminalEvent =
-  | { type: 'output'; cardId: string; chunk: string }
-  | { type: 'state'; cardId: string; cwd: string; running: boolean; command: string; exitCode: number | null }
-  | { type: 'clear'; cardId: string }
+  | { type: 'output'; cardId: string; chunk: string; end: number }
+  | { type: 'state'; cardId: string; cwd: string; running: boolean; command: string; exitCode: number | null; exited: boolean }
+  | { type: 'clear'; cardId: string; seq: number }
 
 export const terminalBridge = {
   available: () => Boolean(raw('terminal')),
-  ensure: (cardId: string, cwd?: string) => call<TerminalSnapshot>('terminal', 'ensure', { cardId, cwd }),
-  read: (cardId: string) => call<TerminalSnapshot | null>('terminal', 'read', { cardId }),
-  run: (cardId: string, command: string, cwd?: string) => call<TerminalSnapshot>('terminal', 'run', { cardId, command, cwd }),
+  ensure: (cardId: string, cwd?: string, size?: { cols: number; rows: number }) =>
+    call<TerminalSession>('terminal', 'ensure', { cardId, cwd, ...size }),
+  read: (cardId: string, lines?: number) => call<TerminalSnapshot | null>('terminal', 'read', { cardId, lines }),
+  /** Type a command at the prompt and press Enter; with waitMs, resolve when it finishes or the wait runs out. */
+  run: (cardId: string, command: string, opts?: { cwd?: string; waitMs?: number }) =>
+    call<TerminalRunResult>('terminal', 'run', { cardId, command, ...opts }),
   write: (cardId: string, data: string) => call<{ ok: boolean }>('terminal', 'write', { cardId, data }),
-  interrupt: (cardId: string) => call<{ ok: boolean; signal?: string }>('terminal', 'interrupt', { cardId }),
+  /** Put text at the prompt without running it (waits for the shell to be ready). */
+  paste: (cardId: string, text: string, cwd?: string) => call<{ ok: boolean }>('terminal', 'paste', { cardId, text, cwd }),
+  resize: (cardId: string, cols: number, rows: number) => call<{ ok: boolean }>('terminal', 'resize', { cardId, cols, rows }),
+  interrupt: (cardId: string) => call<{ ok: boolean }>('terminal', 'interrupt', { cardId }),
   clear: (cardId: string) => call<{ ok: boolean }>('terminal', 'clear', { cardId }),
   dispose: (cardId: string) => call<{ ok: boolean }>('terminal', 'dispose', { cardId }),
   onEvent: (cb: (event: TerminalEvent) => void): (() => void) => {
@@ -233,11 +264,11 @@ export const cardFiles = {
   createFile: (opts: { dir: string; stem: string; ext: string; text?: string; base64?: string; kind?: string }) =>
     call<{ path: string; hash: string }>('cardfiles', 'createFile', opts),
   reveal: (path: string) => call<{ ok: boolean }>('cardfiles', 'reveal', { path }),
+  openPath: (path: string) => call<boolean>('cardfiles', 'openPath', { path }),
   /** Move a file in .codeboard/files/ to the Trash (main refuses files anywhere else). */
   trash: (path: string) => call<{ ok: boolean }>('cardfiles', 'trash', { path }),
   sheetRead: (path: string) => call<SheetData & { hash: string }>('cardfiles', 'sheetRead', { path }),
   sheetWrite: (path: string, data: SheetData) => call<{ path: string; hash: string }>('cardfiles', 'sheetWrite', { path, data }),
-  slidesPreview: (path: string) => call<{ ok: true; pdfPath: string } | { ok: false; reason: string }>('cardfiles', 'slidesPreview', { path }),
   fileText: (path: string, offset = 0, limit = 20000) =>
     call<{ path: string; text: string; offset: number; total: number; hasMore: boolean }>('cardfiles', 'fileText', { path, offset, limit }),
   onEvent: (cb: (event: FileEvent) => void): (() => void) => {
