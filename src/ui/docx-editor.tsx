@@ -2,6 +2,7 @@
 // proprietary @superdoc/docx-engine, which may not be redistributed, so stay on 1.x. Edits are written back as
 // DOCX bytes; SuperDoc keeps the OOXML, so formatting it doesn't show survives. Loaded lazily (it's large).
 import React, { useEffect, useId, useRef } from 'react'
+import { useSelectionMenu } from './card-selection'
 import { SuperDoc } from 'superdoc'
 import 'superdoc/style.layered.css'
 import { base64ToBytes, blobToBase64 } from './file-doc'
@@ -171,10 +172,16 @@ export default function DocxEditor({
     if (readyRef.current) instRef.current?.sd.setDocumentMode(editable ? 'editing' : 'viewing')
   }, [editable])
 
+  const selectionMenu = useSelectionMenu(() => {
+    const state = instRef.current?.sd.activeEditor?.view?.state
+    if (!state || state.selection.empty) return
+    const { from, to } = state.selection
+    return state.doc.textBetween(from, to, '\n')
+  })
   return (
     <div className="docx-editor nokey">
       <div id={toolbarId} className="docx-toolbar" hidden={!editable} />
-      <div ref={host} className="docx-page" />
+      <div ref={host} className="docx-page" onContextMenuCapture={selectionMenu} />
     </div>
   )
 }

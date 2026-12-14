@@ -5,7 +5,7 @@
 //   finishes, its exit code and the working directory. Other shells still work; "running" then falls back to
 //   asking the pty for its foreground process.
 // Sessions are keyed by card id, so dev servers and scrollback survive sidebar toggles, pickup and promotion.
-const { BrowserWindow, ipcMain } = require('electron')
+const { BrowserWindow, ipcMain, session } = require('electron')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -46,7 +46,7 @@ const sessions = new Map()
 function broadcast(payload) {
   try {
     for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('terminal:event', payload)
+      if (!win.isDestroyed() && win.webContents.session === session.defaultSession) win.webContents.send('terminal:event', payload)
     }
   } catch {
     /* outside Electron (tests) */

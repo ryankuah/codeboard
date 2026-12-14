@@ -2,7 +2,9 @@
 // reload-vs-conflict rule, Office file locks, and how agents are pointed at a file.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addCard, addThread, createThreadSubcard, sendMessage, updateCardContent } from './board.ts'
+import { setImmediate as tick } from 'node:timers/promises'
+import { delegateTask } from './tasks.ts'
+import { addCard, addThread, createThreadSubcard, forkThread, sendMessage, updateCardContent } from './board.ts'
 import { cardKindForFile, getCardCore, openableExtensions } from './cards.ts'
 import type { Connection } from './connections.ts'
 import {
@@ -174,14 +176,14 @@ function boardWithSheet(): { b: Board; sheet: string; t1: string; t2: string } {
   return { b, sheet: s.id, t1: t1.id, t2: t2.id }
 }
 
-test('Office file lock: the running turn that references the file holds it; the earliest one wins', () => {
+test('Office editor shows the earliest active thread referencing the file', () => {
   const { b: start, sheet, t1, t2 } = boardWithSheet()
   const ref = { kind: 'card' as const, id: sheet, title: 'Budget', cardKind: 'sheet' }
   assert.equal(fileLockOf(start, sheet), undefined)
   let b = sendMessage(start, t1, 'Add a totals row', undefined, [ref], 1000).board
   assert.equal(fileLockOf(b, sheet)?.threadId, t1)
   b = sendMessage(b, t2, 'Sort by amount', undefined, [ref], 2000).board
-  assert.equal(fileLockOf(b, sheet)?.threadId, t1, 'the later turn waits, so it does not hold the lock')
+  assert.equal(fileLockOf(b, sheet)?.threadId, t1, 'the first thread remains visible while both run')
   assert.equal(fileLockOf(b, sheet, t1)?.threadId, t2)
 })
 
@@ -196,11 +198,13 @@ test('agents get a pointer to a file card’s absolute path and edit it with the
   assert.doesNotMatch(msg, /card_read/)
 })
 
-test('runner: a turn that references an Office file another running turn references waits for it', async () => {
+test('project threads, forks, and delegates run concurrently even on the same Office file', async (t) => {
   const { b: start, sheet, t1, t2 } = boardWithSheet()
-  const boards: Record<string, Board> = { p: start }
+  let board = start
   const started: string[] = []
-  let emit: (ev: AgentEvent) => void = () => {}
+  const cancelled: string[] = []
+  const steered: string[] = []
+  let emit: (ev: AgentEvent) => void
   const agent: AgentApi = {
     async start(a) {
       started.push(a.cardThreadId!)
@@ -213,9 +217,8 @@ test('runner: a turn that references an Office file another running turn referen
     async show(a) {
       return { thread: { threadId: a.thread, status: 'running' }, messages: [] }
     },
-    async cancel() {
-      return undefined
-    },
+    async steer(a) { steered.push(a.thread + ':' + a.message) },
+    async cancel(id, run) { cancelled.push(id + ':' + run) },
     onEvent(cb) {
       emit = cb
       return () => {}
@@ -223,33 +226,39 @@ test('runner: a turn that references an Office file another running turn referen
   }
   const connection: Connection = { id: 'c', provider: 'claude', name: 'Claude', model: 'x' }
   const runner = new Runner({
-    agent: () => agent,
-    connection: () => connection,
-    board: (id) => boards[id],
-    // No project folder: the one-writer-per-project rule doesn't apply, so only the file lock orders these turns.
-    codebasePath: () => undefined,
-    commit: (id, fn) => {
-      boards[id] = fn(boards[id])
-    },
+    agent: () => agent, connection: () => connection, board: () => board, codebasePath: () => '/data',
+    commit: (_, fn) => { board = fn(board) },
   })
+  t.after(() => runner.dispose())
   const ref = { kind: 'card' as const, id: sheet, title: 'Budget', cardKind: 'sheet' }
+  const props = (id: string) => threadPropsOf(cardOf(board, id))
+  const last = (id: string) => props(id).messages.at(-1)!
   runner.send('p', t1, 'Add a totals row', undefined, [ref])
   runner.send('p', t2, 'Sort by amount', undefined, [ref])
-  await new Promise((r) => setTimeout(r, 20))
-  assert.deepEqual(started, [t1], 'the second turn waits for the file')
-  const waiting = threadPropsOf(cardOf(boards.p, t2)!).messages.at(-1)!
-  assert.equal(runner.isWaitingForFile(waiting.id), true)
-
-  emit({ type: 'completed', threadId: `agent-${t1}`, runId: 'r1', text: 'Added.' })
-  await new Promise((r) => setTimeout(r, 20))
-  assert.deepEqual(started, [t1, t2], 'it starts once the first turn is done with the file')
-  assert.equal(runner.isWaitingForFile(waiting.id), false)
-
-  // A turn that doesn't reference the file isn't held up.
-  const other = addThread(boards.p, { x: 0, y: 0 })
-  boards.p = other.board
-  runner.send('p', other.id, 'Unrelated question')
-  await new Promise((r) => setTimeout(r, 20))
-  assert.ok(started.includes(other.id))
-  runner.dispose()
+  const fork = forkThread(board, t1, last(t1).id, 'Totals')
+  board = fork.board
+  runner.send('p', fork.id!, 'Check totals', undefined, [ref])
+  const task = delegateTask(board, t1, { task: 'Review', title: 'Review', mode: 'async' })
+  board = task.board
+  runner.startReply('p', task.id, task.replyId)
+  runner.send('p', t2, 'Second step')
+  await tick()
+  assert.deepEqual(new Set(started), new Set([t1, t2, fork.id, task.id]))
+  assert.equal(started.length, 4)
+  await runner.steer('p', t2, last(t2).id, 'Check the formulas', [ref])
+  assert.equal(steered.length, 1)
+  assert.ok(steered[0].startsWith('agent-' + t2 + ':Check the formulas'))
+  assert.match(steered[0], /preserve concurrent edits/)
+  runner.cancel('p', t1, last(t1).id)
+  assert.deepEqual(cancelled, [`agent-${t1}:r1`])
+  assert.equal(last(t1).status, 'cancelled')
+  assert.equal(fileLockOf(board, sheet)?.threadId, t2)
+  for (const id of [t2, fork.id!, task.id]) assert.equal(last(id).status, 'running')
+  emit!({ type: 'completed', threadId: `agent-${t2}`, runId: 'r1', text: 'Sorted.' })
+  await tick()
+  assert.equal(started.length, 5)
+  assert.equal(started.at(-1), t2)
+  assert.equal(last(t2).status, 'running')
+  assert.equal(last(fork.id!).status, 'running')
+  assert.equal(last(task.id).status, 'running')
 })

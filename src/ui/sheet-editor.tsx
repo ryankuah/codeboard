@@ -2,6 +2,7 @@
 // and export are paid server features, so files are read and written in the main process with ExcelJS
 // (electron/sheet-io.cjs); this grid exchanges the small SheetData shape with it. Loaded lazily (it's large).
 import React, { useEffect, useRef } from 'react'
+import { useForkSelection } from './card-selection'
 import { CommandType, createUniver, LocaleType, mergeLocales } from '@univerjs/presets'
 import type { FUniver } from '@univerjs/presets'
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core'
@@ -189,8 +190,9 @@ export default function SheetEditor({
   onChangeRef.current = onChange
   const onApiRef = useRef(onApi)
   onApiRef.current = onApi
-  const latest = useRef({ data, editable })
-  latest.current = { data, editable }
+  const fork = useForkSelection()
+  const latest = useRef({ data, editable, fork })
+  latest.current = { data, editable, fork }
   // The grid as last read back, and whether it was edited since. A save can still be waiting when the grid closes (one
   // was in flight), so closing reads it a last time and a later read gets that, never the data the grid opened with.
   const lastRead = useRef<SheetData | null>(null)
@@ -228,6 +230,22 @@ export default function SheetEditor({
     })
     apiRef.current = univerAPI
     load(univerAPI)
+    // Cell selections are painted on canvas. Keep the grid's own copy, paste and formatting actions.
+    univerAPI.createMenu({
+      id: 'codeboard.fork-selection',
+      title: 'Fork selection',
+      action: () => {
+        const sheet = univerAPI.getActiveWorkbook()?.getActiveSheet()
+        const range = sheet?.getActiveRange()?.getRange()
+        if (!sheet || !range) return
+        const { startRow, endRow, startColumn, endColumn } = range
+        const rows = Math.min(endRow, sheet.getLastRow()) - startRow + 1
+        const cols = Math.min(endColumn, sheet.getLastColumn()) - startColumn + 1
+        if (rows <= 0 || cols <= 0) return
+        const cells = sheet.getRange(startRow, startColumn, rows, cols).getDisplayValues()
+        latest.current.fork?.(cells.map(row => row.join('\t')).join('\n'))
+      },
+    }).appendTo(['contextMenu.mainArea', 'contextMenu.others'])
     onApiRef.current?.({
       insertCells(rows) {
         const wb = apiRef.current?.getActiveWorkbook()

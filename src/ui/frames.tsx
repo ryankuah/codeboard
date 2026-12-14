@@ -1,11 +1,14 @@
 // Unified actions and card body dispatcher via the Card UI Registry.
 import type { CardKind, DrawingShape, MessageRef } from '../core/model'
+import { ForkSelectionProvider, type ForkSelection } from './card-selection'
 import { cardKind } from '../core/model'
 import { getCardUI } from './card-registry'
 import type { CardBodyProps } from './card-registry'
 
 export type FrameActions = {
-  send(threadId: string, text: string, quote?: string, refs?: MessageRef[]): void
+  send(threadId: string, text: string, quote?: string, refs?: MessageRef[], steerReplyId?: string, skillPath?: string): Promise<boolean>
+  resumeQueue(threadId: string): void
+  removeQueued(threadId: string, id: string): void
   retry(threadId: string, replyId: string): void
   cancel(threadId: string, replyId: string): void
   respondRequest?(
@@ -15,7 +18,7 @@ export type FrameActions = {
     response: { decision?: string; answers?: Record<string, string | string[]>; feedback?: string; label?: string },
   ): void
   /** Creates a fork attached in parent's subcard panel and returns its id. */
-  fork(threadId: string, messageId: string, quote: string): string | undefined
+  fork(cardId: string, messageId: string | undefined, quote: string, plainText?: boolean): string | undefined
   /** Reply blocks/text dragged onto empty canvas: creates a standalone Doc/HTML/Chart card (not a fork). */
   dropChatBlock?(content: string, point: { x: number; y: number }): void
   /** Archive cards (off the board, into the sidebar's Archived list). */
@@ -31,6 +34,9 @@ export type FrameActions = {
   /** Select which subcard is open in a parent's attached side panel (undefined hides the panel). */
   selectChild(parentId: string, childId: string | undefined): void
   /** Create a new subcard attached to `parentId`. */
+  ensureWidgetChildren(hostId: string, children: import('../core/board').WidgetChild[]): void
+  newThreadNear(id: string): void
+  clearThread(id: string, cleared: () => void): void
   addChildCard(parentId: string, kind: CardKind, opts?: { title?: string; url?: string; lockedToParent?: boolean }): string | undefined
   /** Attach an existing card as a subcard of `parentId`. */
   attachCard(cardId: string, parentId: string): void
@@ -71,12 +77,14 @@ export type FrameActions = {
 }
 
 /** Renders the registered Body component for any card kind. */
-export function CardBodyView(props: CardBodyProps) {
+export function CardBodyView({ onForkSelection, ...props }: CardBodyProps & { onForkSelection: ForkSelection }) {
   const kind = cardKind(props.card)
   const Body = getCardUI(kind)?.Body
   return (
     <div className={`element-card kind-${kind}`}>
-      <div className="element-pane">{Body && <Body {...props} />}</div>
+      <ForkSelectionProvider value={onForkSelection}>
+        <div className="element-pane">{Body && <Body {...props} />}</div>
+      </ForkSelectionProvider>
     </div>
   )
 }

@@ -365,7 +365,7 @@ function providerStatus(p, bin, catalog, extra = {}) {
     statusDetail: extra.statusDetail || defaultDetail,
     capabilities: extra.capabilities || {
       nativeFork: p.id === 'claude' || p.id === 'codex',
-      midTurnSteer: p.id === 'claude',
+      midTurnSteer: p.id === 'claude' || p.id === 'codex',
       fullModelCatalog: true,
     },
     defaultModel: preferred?.id || '',
@@ -410,7 +410,7 @@ async function probeProviderLiveStatus(p, customCommand) {
   let statusDetail
   let capabilities = {
     nativeFork: p.id === 'claude' || p.id === 'codex',
-    midTurnSteer: p.id === 'claude',
+    midTurnSteer: p.id === 'claude' || p.id === 'codex',
     fullModelCatalog: true,
   }
 
@@ -665,6 +665,7 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
     const ordinal = ++th.runs
     const runId = `run:thread:${th.id}:ordinal:${ordinal}`
     th.latestRunId = runId
+    th.steer = null
     th.activeRunId = runId
     th.status = 'running'
     const abortController = new AbortController()
@@ -684,6 +685,7 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
       remember('assistant', text)
       th.finishedAt = Date.now()
       if (th.activeRunId !== runId) return
+      th.steer = null
       th.activeRunId = null
       th.status = status
     }
@@ -700,13 +702,19 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
         command: conn.command || '',
         mcpConfig,
         signal: abortController.signal,
+        onSteer: (send) => {
+          if (th.activeRunId === runId && !abortController.signal.aborted) th.steer = send
+        },
+        onSession: (id) => {
+          if (th.activeRunId === runId && id) th.sessionId = id
+        },
         onItem: (item, mode) => emit({ type: 'item', item, mode: mode || 'upsert' }),
         onUsage: (usage, model) => emit({ type: 'usage', usage, model }),
         onFileChange: (file) => emit({ type: 'file_change', file }),
       })
       .then(
         (res) => {
-          if (res.sessionId) th.sessionId = res.sessionId
+          if (th.activeRunId === runId && res.sessionId) th.sessionId = res.sessionId
           settle('completed', res.text)
           emitAgentEvent?.({
             type: 'completed',
@@ -827,9 +835,18 @@ function createAgentBridge({ getMcpConfig, emitAgentEvent } = {}) {
             }),
           }
         }
+        if (op === 'steer') {
+          const th = threads.get(String(args.thread))
+          if (!th || th.activeRunId !== args.runId || !th.steer || th.running.get(args.runId)?.signal.aborted) {
+            throw new Error('Steering is unavailable for this turn. Queue the message instead.')
+          }
+          await th.steer(String(args.message))
+          return { ok: true }
+        }
         if (op === 'cancel') {
           const th = threads.get(String(args.thread))
-          for (const controller of th?.running.values() ?? []) controller.abort()
+          if (args.runId) th?.running.get(args.runId)?.abort()
+          else for (const controller of th?.running.values() ?? []) controller.abort()
           return { ok: true, value: true }
         }
         if (op === 'show') {

@@ -1,19 +1,21 @@
 // A chat column: the messages of one thread (or fork), reference chips, and its message box.
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowUp, Bot, Code2, FileText, GitBranch, Loader2, MessageSquare, Paperclip, PenTool, X } from 'lucide-react'
+import { ArrowUp, Bot, Code2, FileText, GitBranch, Loader2, MessageSquare, Paperclip, PenTool, Square, X } from 'lucide-react'
 import { htmlToPlainText, markdownBlocks, markdownToHtml } from '../core/html'
-import type { Board, Card, Message, MessageRef, TaskStatus } from '../core/model'
+import type { Board, Card, Draft, Message, MessageRef, TaskStatus } from '../core/model'
 import { runningTasksOf } from '../core/tasks'
-import { cardKind, cardOf, deviceRefOf, extractCardLinks, isRunning, refCardKind, rootCards, threadPropsOf } from '../core/model'
+import { cardKind, cardOf, isRunning, refCardKind, rootCards, threadPropsOf } from '../core/model'
 import { cardRefOf } from './card-ref'
 import { dragBlocks, overEmptyBoard } from './block-drag'
 import { dropTargetAt, onComposerDrop, setNativeDrag, showDropHint } from './drop-targets'
-import type { DropHit, DropPayload } from './drop-targets'
+import { createMessageEditor, editorState, inlineParts, insertRefs, readDraft, removeRef } from './message-editor'
+import type { ComposerDrop, DropHit, DropPayload } from './drop-targets'
 import { classifyDropContent } from '../core/drag'
 import { renderCardIcon } from './card-registry'
 import { ComposerAgentControls } from './connections'
 import type { AgentControlProps } from './connections'
+import { useSlashCommands } from './slash-commands'
 import { RichBody } from './rich'
 import { MessageTrace } from './trace'
 import type { RequestResponseHandler } from './trace'
@@ -85,28 +87,17 @@ export type DragTurnPayload = {
   quote: string
 }
 
-export type ForkPromptState = { threadId: string; messageId: string; quote: string; x: number; y: number }
-
-/**
- * A small text box that opens where a reply was right-clicked. The fork is only created when the
- * message is sent with Enter; Esc or clicking elsewhere closes it without forking.
- */
-export function ForkPrompt({
+/** Ask about selected content in a non-chat card. */
+export function CardQuestionPrompt({
   x,
   y,
   quote,
-  title = 'Fork from here',
-  placeholder = 'Ask a follow-up… (Enter to fork)',
-  inputLabel = 'Fork message',
   onSubmit,
   onClose,
 }: {
   x: number
   y: number
   quote: string
-  title?: string
-  placeholder?: string
-  inputLabel?: string
   onSubmit(text: string): void
   onClose(): void
 }) {
@@ -135,7 +126,7 @@ export function ForkPrompt({
       ref={boxRef}
       className="fork-prompt nodrag nowheel"
       role="dialog"
-      aria-label={title}
+      aria-label="Ask about this"
       style={{ left, top, width }}
       // Rendered from inside board cards: keep keys and clicks from reaching React Flow's node handlers.
       onKeyDown={(e) => e.stopPropagation()}
@@ -149,14 +140,14 @@ export function ForkPrompt({
       }}
     >
       <div className="fork-prompt-head">
-        <GitBranch size={12} /> {title}
+        <GitBranch size={12} /> Ask about this
       </div>
       <blockquote className="fork-prompt-quote">{plainQuote}</blockquote>
       <textarea
         ref={inputRef}
         rows={2}
-        aria-label={inputLabel}
-        placeholder={placeholder}
+        aria-label="Question"
+        placeholder="Ask about it… (Enter to open attached thread)"
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
@@ -179,12 +170,18 @@ export function ForkPrompt({
 }
 
 export type ChatActions = {
-  send(text: string, refs?: MessageRef[]): void
+  send(text: string, refs?: MessageRef[], steerReplyId?: string, skillPath?: string): Promise<boolean>
+  newThread(): void
+  clear(done: () => void): void
+  toggleHistory(): void
+  saveDraft(draft?: Draft): void
+  resumeQueue(): void
+  removeQueued(id: string): void
   retry(replyId: string): void
   cancel(replyId: string): void
   respondRequest?: RequestResponseHandler
-  /** Right-click on a reply: asks for the fork's first message at `point` (nothing is created until Enter). */
-  onRightClickFork?(message: Message, passage: string, point: { x: number; y: number }): void
+  /** Right-click opens a fork in the side panel with the passage quoted. */
+  onRightClickFork?(message: Message, passage: string): void
   /** Picked blocks of a reply were dragged out and let go over empty board at this screen point. */
   dropBlock?(message: Message, quote: string, point: { x: number; y: number }): void
   openFork?(forkId: string): void
@@ -197,8 +194,17 @@ type BlockPick = { msgId: string; ids: string[]; md: string }
 // Clicking these does their own thing instead of picking the block they sit in.
 const INTERACTIVE = 'a, button, input, textarea, select, video, iframe, summary, [contenteditable="true"]'
 
+function ForkLinks({ forks, actions }: { forks?: Card[]; actions: ChatActions }) {
+  return forks?.map((f) => (
+    <button key={f.id} type="button" className="chip fork-chip" title="Jump to fork" onClick={() => actions.openFork?.(f.id)}>
+      <GitBranch size={12} /> {f.title}
+    </button>
+  ))
+}
+
 function Reply({
   m,
+  hideHistory,
   threadId,
   board,
   boardId,
@@ -209,6 +215,7 @@ function Reply({
   onPick,
 }: {
   m: Message
+  hideHistory?: boolean
   threadId: string
   board?: Board
   boardId: string
@@ -273,26 +280,32 @@ function Reply({
       <div className="msg agent running" role="status" data-msg-id={m.id}>
         <MessageTrace
           message={m}
+          hideHistory={hideHistory}
           boardId={boardId}
           codebasePath={codebasePath}
-          onCancel={() => actions.cancel(m.id)}
           onRespondRequest={actions.respondRequest}
-        />
-        {m.text && (
-          <div className="msg-body streaming">
-            <RichBody boardId={boardId} codebasePath={codebasePath} html={html} onOpenCard={openCard} />
-          </div>
-        )}
+        >
+          {m.text && (
+            <div className="msg-body streaming">
+              <RichBody boardId={boardId} codebasePath={codebasePath} html={html} onOpenCard={openCard} />
+            </div>
+          )}
+        </MessageTrace>
+        <div className="msg-working">
+          <Loader2 size={13} className="spin" aria-hidden="true" />
+          {m.items?.some((item) => item.kind === 'request' && item.status === 'pending') ? 'Waiting for input' : 'Working…'}
+        </div>
       </div>
     )
   }
   if (m.status) {
     return (
       <div className="msg agent failed" data-msg-id={m.id}>
-        <MessageTrace message={m} boardId={boardId} codebasePath={codebasePath} onRespondRequest={actions.respondRequest} />
+        <MessageTrace message={m} hideHistory={hideHistory} boardId={boardId} codebasePath={codebasePath} onRespondRequest={actions.respondRequest} />
+        {m.text && <div className="msg-body"><RichBody boardId={boardId} codebasePath={codebasePath} html={html} onOpenCard={openCard} /></div>}
         <div className="failed-row">
           <span>{m.status === 'cancelled' ? 'Stopped.' : m.error || 'The agent failed.'}</span>
-          <button type="button" className="linkish" onClick={() => actions.retry(m.id)}>
+          <button type="button" className="linkish" disabled={isRunning(board && cardOf(board, threadId))} onClick={() => actions.retry(m.id)}>
             Retry
           </button>
         </div>
@@ -318,7 +331,7 @@ function Reply({
 
   return (
     <div className="msg agent" data-msg-id={m.id}>
-      <MessageTrace message={m} boardId={boardId} codebasePath={codebasePath} onRespondRequest={actions.respondRequest} />
+      <MessageTrace message={m} hideHistory={hideHistory} boardId={boardId} codebasePath={codebasePath} onRespondRequest={actions.respondRequest} />
       <div
         ref={ref}
         className="msg-body"
@@ -384,7 +397,7 @@ function Reply({
               : !textSelected() && el && blocks[el.dataset.block!]
                 ? blocks[el.dataset.block!].md
                 : passageAt(ref.current, e.target)
-          actions.onRightClickFork(m, passage, { x: e.clientX, y: e.clientY })
+          actions.onRightClickFork(m, passage)
         }}
       >
         <RichBody boardId={boardId} codebasePath={codebasePath} html={html} onOpenCard={openCard} />
@@ -423,17 +436,7 @@ function Reply({
           )}
         </span>
       )}
-      {forks.map((f) => (
-        <button
-          key={f.id}
-          type="button"
-          className="chip fork-chip"
-          title="Jump to fork"
-          onClick={() => actions.openFork?.(f.id)}
-        >
-          <GitBranch size={12} /> {f.title}
-        </button>
-      ))}
+      <ForkLinks forks={forks} actions={actions} />
     </div>
   )
 }
@@ -449,9 +452,8 @@ export function Chat({
   head,
   initialRefs,
   onConsumedInitialRefs,
-  onEscapeEmpty,
   autoFocus,
-  composer = true,
+  active,
   label,
   scrollClassName = '',
 }: {
@@ -466,10 +468,8 @@ export function Chat({
   head?: React.ReactNode
   initialRefs?: MessageRef[]
   onConsumedInitialRefs?(): void
-  onEscapeEmpty?(): void
   autoFocus?: boolean
-  /** Show the message box (board cards show it only while selected). */
-  composer?: boolean
+  active: boolean
   label: string
   /** Extra classes for the message list (board cards use React Flow's nodrag / nowheel). */
   scrollClassName?: string
@@ -480,53 +480,135 @@ export function Chat({
     () => (board && !tp.messages.some((m) => m.status === 'running') ? runningTasksOf(board, thread.id) : EMPTY_FORKS),
     [board, thread.id, tp.messages],
   )
-  const [text, setText] = useState('')
-  const [refs, setRefs] = useState<MessageRef[]>(initialRefs ?? [])
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pick, setPick] = useState<BlockPick | null>(null)
-  const box = useRef<HTMLTextAreaElement>(null)
+  const [drop, setDrop] = useState<ComposerDrop>()
+  const box = useRef<HTMLDivElement>(null)
+  const editor = useRef<ReturnType<typeof createMessageEditor> | null>(null)
   const scroll = useRef<HTMLDivElement>(null)
   const pickerRef = useRef<HTMLDivElement>(null)
-  const busy = isRunning(thread)
+  const running = tp.messages.find((m) => m.status === 'running')
+  const busy = Boolean(running)
   const count = tp.messages.length
+  const refs = tp.draft?.refs ?? []
+  const submitting = useRef(false)
+  const replaceDraft = (text: string) => {
+    const draft = text ? { text } : undefined
+    editor.current?.updateState(editorState(draft))
+    actions.saveDraft(draft)
+    editor.current?.focus()
+  }
+  const provider = tp.agentConnection?.provider ?? agentControls?.connections.find(c => c.id === agentControls.activeId)?.provider ?? 'codex'
+  const lastReply = useMemo(() => {
+    for (let i = tp.messages.length - 1; i >= 0; i--) {
+      const m = tp.messages[i]
+      if (m.role === 'agent' && m.text.trim() && m.status !== 'running') return m
+    }
+  }, [tp.messages])
+  const commands = useSlashCommands(box, boardId, provider, active, { stop: busy, fork: Boolean(lastReply) }, tp.draft?.text ?? '', replaceDraft, (key) => {
+    if (key === 'clear') {
+      actions.clear(() => replaceDraft(''))
+      return
+    }
+    replaceDraft('')
+    if (key === 'attach') setPickerOpen(true)
+    if (key === 'history') actions.toggleHistory()
+    if (key === 'stop' && running) actions.cancel(running.id)
+    if (key === 'new') actions.newThread()
+    if (key === 'fork' && lastReply) actions.onRightClickFork?.(lastReply, lastReply.text)
+  })
+  const send = async (steer = false) => {
+    const view = editor.current
+    if (!view || submitting.current) return
+    const doc = view.state.doc
+    const draft = readDraft(doc)
+    if (!draft.text.trim()) return
+    submitting.current = true
+    try {
+      const command = await commands.submit()
+      if (command.handled) return
+      const accepted = await actions.send(draft.text, draft.refs, steer ? running?.id : undefined, command.path)
+      if (accepted && editor.current === view && view.state.doc === doc) {
+        view.updateState(editorState())
+        actions.saveDraft()
+        if (view.dom.closest('.rf-card.active')) view.focus()
+      }
+    } finally {
+      submitting.current = false
+    }
+  }
+  // Keep the editor and selection stable across streamed updates, toolbar clicks and card drags.
+  const latest = useRef({ board, actions, send, commands })
+  latest.current = { board, actions, send, commands }
+  useLayoutEffect(() => {
+    if (!box.current) return
+    const view = createMessageEditor(box.current, tp.draft, {
+      board: () => latest.current.board,
+      change: (draft) => latest.current.actions.saveDraft(draft.text.trim() || draft.refs?.length ? draft : undefined),
+      commandKey: (e) => latest.current.commands.key(e),
+      send: (steer) => void latest.current.send(steer),
+    })
+    editor.current = view
+    return () => {
+      editor.current = null
+      view.destroy()
+    }
+  }, [thread.id])
 
-  useEffect(() => {
+  useEffect(() => onComposerDrop(thread.id, setDrop), [thread.id])
+  useLayoutEffect(() => {
+    const view = editor.current
+    if (!view) return
     if (initialRefs?.length) {
-      setRefs((old) => {
-        const seen = new Set(old.map((r) => `${r.kind}:${r.id}`))
-        const added = initialRefs.filter((r) => !seen.has(`${r.kind}:${r.id}`))
-        return added.length ? [...old, ...added] : old
-      })
+      insertRefs(view, initialRefs.filter((r) => !refs.some((old) => old.kind === r.kind && old.id === r.id)))
       onConsumedInitialRefs?.()
     }
-  }, [initialRefs, onConsumedInitialRefs])
+    if (drop) {
+      if (drop.text) {
+        const end = view.state.doc.content.size
+        view.dispatch(view.state.tr.insertText((end ? '\n\n' : '') + drop.text, end).scrollIntoView())
+        view.focus()
+      }
+      if (drop.refs) insertRefs(view, drop.refs, drop.point)
+      setDrop(undefined)
+    }
+  }, [initialRefs, drop])
 
-  // Things dropped onto the thread card (reply text, files) land in the message box.
-  useEffect(
-    () =>
-      onComposerDrop(thread.id, (d) => {
-        if (d.text) setText((old) => (old.trim() ? `${old.replace(/\s+$/, '')}\n\n${d.text}` : d.text!))
-        if (d.refs?.length) {
-          setRefs((old) => {
-            const seen = new Set(old.map((r) => `${r.kind}:${r.id}`))
-            return [...old, ...d.refs!.filter((r) => !seen.has(`${r.kind}:${r.id}`))]
-          })
-        }
-        window.setTimeout(() => box.current?.focus(), 80)
-      }),
-    [thread.id],
-  )
-
-  useEffect(() => {
-    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
+  const following = useRef(true)
+  const lastBottom = useRef(0)
+  const followReply = () => {
+    const el = scroll.current
+    if (!el || !following.current) return
+    const bottom = el.scrollHeight - el.clientHeight
+    // A streamed update can arrive before Chromium dispatches a pending manual scroll event.
+    if (el.scrollTop < Math.min(lastBottom.current, bottom) - 32) {
+      following.current = false
+      return
+    }
+    el.scrollTop = bottom
+    lastBottom.current = el.scrollTop
+  }
+  useLayoutEffect(() => {
+    following.current = true
+    lastBottom.current = 0
   }, [count, thread.id])
-  useEffect(() => {
-    if (autoFocus && composer) return focusSoon(box)
-  }, [autoFocus, composer])
+  useLayoutEffect(() => {
+    const el = scroll.current
+    if (!el) return
+    const observer = new ResizeObserver(followReply)
+    observer.observe(el)
+    if (el.lastElementChild) observer.observe(el.lastElementChild)
+    return () => observer.disconnect()
+  }, [count, thread.id, busy])
+  useLayoutEffect(followReply, [tp.messages, thread.id])
 
   useEffect(() => {
-    if (!composer) setPickerOpen(false)
-  }, [composer])
+    if (autoFocus && active && editor.current) return focusSoon({ current: editor.current.dom })
+  }, [autoFocus, active])
+
+  useEffect(() => {
+    if (!active) setPickerOpen(false)
+  }, [active])
 
   // Picked blocks stay picked until you press somewhere else, or Esc. ⌘C copies them as Markdown.
   useEffect(() => {
@@ -570,7 +652,7 @@ export function Chat({
   }, [pick])
 
   useEffect(() => {
-    if (!pickerOpen || !composer) return
+    if (!pickerOpen || !active) return
     const down = (e: MouseEvent) => {
       if (!pickerRef.current?.contains(e.target as Node)) setPickerOpen(false)
     }
@@ -587,7 +669,7 @@ export function Chat({
       window.removeEventListener('mousedown', down)
       window.removeEventListener('keydown', key, true)
     }
-  }, [pickerOpen, composer])
+  }, [pickerOpen, active])
 
   const forksByMessage = useMemo(() => {
     const map = new Map<string, Card[]>()
@@ -605,42 +687,28 @@ export function Chat({
     if (!board) return []
     const out: MessageRef[] = []
     for (const c of rootCards(board)) {
-      if (c.id === thread.id || c.id === thread.parentId) continue
-      const ck = cardKind(c)
-      const device = ck === 'device' ? deviceRefOf(c) : undefined
-      out.push({
-        kind: 'card',
-        id: c.id,
-        title: c.title,
-        cardKind: ck,
-        artifactKind: ck,
-        ...(c.asset ? { asset: c.asset } : {}),
-        ...(device ? { device } : {}),
-      })
+      if (c.id === thread.id) continue
+      out.push(cardRefOf(c))
     }
     return out
-  }, [board, thread.id, thread.parentId])
+  }, [board, thread.id])
 
-  const toggleRef = (item: MessageRef) => {
-    setRefs((old) => {
-      const key = `${item.kind}:${item.id}`
-      if (old.some((r) => `${r.kind}:${r.id}` === key)) return old.filter((r) => `${r.kind}:${r.id}` !== key)
-      return [...old, item]
-    })
-  }
-
-  const send = () => {
-    if (!text.trim() || busy) return
-    actions.send(text, refs.length ? refs : undefined)
-    setText('')
-    setRefs([])
-  }
+  const refButton = (r: MessageRef, i: number) => (
+    <button key={i} type="button" className="ref-pill" onClick={() => actions.openRef?.(r)} title={`Open ${r.title}`}>
+      {refIcon(r)}<span>{r.title}</span>
+    </button>
+  )
 
   return (
     <section className="chat" aria-label={label}>
       {head}
       <div
         ref={scroll}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32
+          if (following.current) lastBottom.current = el.scrollTop
+        }}
         className={`chat-scroll${scrollClassName ? ` ${scrollClassName}` : ''}`}
         onDragStart={(e) => {
           // Dragging selected reply text carries where it came from, so dropping it on the board forks there.
@@ -665,7 +733,7 @@ export function Chat({
         {tp.messages.map((m, i) =>
           m.role === 'user' && m.wake ? (
             // Codeboard's own message: delegated tasks that finished woke this thread.
-            <div key={m.id} className="msg wake" role="note" data-turn-of={tp.messages[i + 1]?.role === 'agent' ? tp.messages[i + 1].id : undefined}>
+            <div key={m.id} className="msg wake" data-msg-id={m.id} role="note" data-turn-of={tp.messages[i + 1]?.role === 'agent' ? tp.messages[i + 1].id : undefined}>
               <Bot size={12} className="wake-icon" />
               <span className="wake-text">
                 {m.wake.tasks.map((t, k) => (
@@ -681,30 +749,19 @@ export function Chat({
             </div>
           ) : m.role === 'user' ? (
             // A turn is a message and its reply.
-            <div key={m.id} className="msg user" data-turn-of={tp.messages[i + 1]?.role === 'agent' ? tp.messages[i + 1].id : undefined}>
-              {m.refs && m.refs.length > 0 && (
-                <div className="msg-refs">
-                  {m.refs.map((r) => (
-                    <button
-                      key={`${r.kind}:${r.id}`}
-                      type="button"
-                      className="ref-pill"
-                      onClick={() => actions.openRef?.(r)}
-                      title={`Open ${r.title}`}
-                    >
-                      {refIcon(r)}
-                      <span>{r.title}</span>
-                    </button>
-                  ))}
-                </div>
+            <div key={m.id} className="msg user" data-msg-id={m.id} data-turn-of={tp.messages[i + 1]?.role === 'agent' ? tp.messages[i + 1].id : undefined}>
+              {m.refs?.some((r) => r.offset === undefined) && (
+                <div className="msg-refs">{m.refs.filter((r) => r.offset === undefined).map(refButton)}</div>
               )}
               {m.quote && <blockquote className="msg-quote">{m.quote}</blockquote>}
-              <p>{m.text}</p>
+              <p>{inlineParts(m).map((part, i) => typeof part === 'string' ? part : refButton(part, i))}</p>
+              <ForkLinks forks={forksByMessage.get(m.id)} actions={actions} />
             </div>
           ) : (
             <Reply
               key={m.id}
               m={m}
+              hideHistory={tp.hideWorkHistory}
               threadId={thread.id}
               board={board}
               boardId={boardId}
@@ -733,73 +790,29 @@ export function Chat({
           </div>
         )}
       </div>
-      {composer && (
+      {Boolean(tp.queue?.length) && (
+        <div className="message-queue nowheel nodrag" aria-label="Queued messages">
+          {tp.queue?.map((entry, i) => (
+            <div className="queued-message" key={entry.id}>
+              <span>Queued</span>
+              <span title={entry.text}>{entry.text}</span>
+              {!busy && !i && <button type="button" className="linkish" onClick={actions.resumeQueue}>Resume</button>}
+              <button type="button" className="iconbtn" aria-label="Remove queued message" onClick={() => actions.removeQueued(entry.id)}>
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       <form
         className="composer nodrag"
         onSubmit={(e) => {
           e.preventDefault()
-          send()
+          void send()
         }}
       >
-        {refs.length > 0 && (
-          <div className="composer-refs" aria-label="Attached references">
-            {refs.map((r) => (
-              <span key={`${r.kind}:${r.id}`} className="ref-pill">
-                {refIcon(r)}
-                <span>{r.title}</span>
-                <button
-                  type="button"
-                  className="ref-x"
-                  aria-label={`Remove reference ${r.title}`}
-                  onClick={() => setRefs((old) => old.filter((x) => `${x.kind}:${x.id}` !== `${r.kind}:${r.id}`))}
-                >
-                  <X size={11} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-        <div className="composer-input-row">
-          <textarea
-            ref={box}
-            rows={1}
-            aria-label="Message"
-            value={text}
-            placeholder={busy ? 'Waiting for the reply…' : 'Reply…'}
-            onChange={(e) => setText(e.target.value)}
-            onPaste={(e) => {
-              // A copied card reference ([Title](codeboard://card/<id>)) attaches that card instead of pasting text.
-              if (!board) return
-              const pasted = e.clipboardData.getData('text/plain')
-              const { ids, rest } = extractCardLinks(pasted)
-              const found = ids.map((id) => cardOf(board, id)).filter((c): c is Card => Boolean(c && !c.archived))
-              if (!found.length) return
-              e.preventDefault()
-              setRefs((old) => {
-                const seen = new Set(old.map((r) => `${r.kind}:${r.id}`))
-                return [...old, ...found.map(cardRefOf).filter((r) => !seen.has(`${r.kind}:${r.id}`))]
-              })
-              if (rest) {
-                const el = e.currentTarget
-                const start = el.selectionStart ?? text.length
-                const end = el.selectionEnd ?? text.length
-                setText(text.slice(0, start) + rest + text.slice(end))
-              }
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && !text.trim() && count === 0 && onEscapeEmpty) {
-                e.preventDefault()
-                e.stopPropagation()
-                onEscapeEmpty()
-                return
-              }
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault()
-                send()
-              }
-            }}
-          />
-        </div>
+        {commands.menu}
+        <div ref={box} className={`composer-input-row${refs.length ? ' composer-refs' : ''}`} data-placeholder={tp.draft ? undefined : busy ? 'Queue a message or steer…' : 'Reply…'} />
         <div className="composer-bar">
           {board && (
             <div className="ref-anchor" ref={pickerRef}>
@@ -826,7 +839,8 @@ export function Chat({
                         aria-checked={active}
                         className={active ? 'on' : ''}
                         onClick={() => {
-                          toggleRef(c)
+                          const view = editor.current
+                          if (view) active ? removeRef(view, c) : insertRefs(view, [c])
                           setPickerOpen(false)
                         }}
                       >
@@ -841,12 +855,19 @@ export function Chat({
           )}
           <span className="grow" />
           {agentControls && <ComposerAgentControls {...agentControls} />}
-          <button type="submit" className="send" aria-label="Send" disabled={!text.trim() || busy}>
-            <ArrowUp size={16} />
+          {running && (
+            <>
+              <button type="button" className="turn-action" title="Steer the current turn (⌘Enter)" disabled={!tp.draft} onClick={() => void send(true)}>Steer</button>
+              <button type="button" className="send stop-turn" aria-label="Stop turn" title="Stop turn" onClick={() => actions.cancel(running.id)}>
+                <Square size={11} fill="currentColor" />
+              </button>
+            </>
+          )}
+          <button type="submit" className={busy ? 'turn-action' : 'send'} aria-label={busy ? 'Queue message' : 'Send'} disabled={!tp.draft}>
+            {busy ? 'Queue' : <ArrowUp size={16} />}
           </button>
         </div>
       </form>
-      )}
     </section>
   )
 }

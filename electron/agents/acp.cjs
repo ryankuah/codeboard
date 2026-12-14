@@ -811,6 +811,8 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
       onItem,
       onUsage,
       onFileChange,
+      onSteer,
+      onSession,
       signal,
     }) {
       const key = cardThreadId || sessionId || 'acp-default'
@@ -930,16 +932,21 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
           })
         }
 
-        const prompt = async () => {
-          acpSessionId = await ensureAcpSession(state, { sessionId: resumeId, cwd, mcpConfig })
-          await applySelection(state, { model, effort })
-          if (turnState.settled) return
+        // On 1.5+ a replacement prompt takes over this session's stream. Only its response can settle the turn.
+        let latest = 0
+        const prompt = async (text) => {
+          const index = ++latest
+          turnState.idle = null
+          turnState.onIdle = null
           // No deadline: a turn runs as long as the agent keeps working (the quiet watchdog catches a hung one).
           const res = await state.client.request(
             'session/prompt',
-            { sessionId: acpSessionId, prompt: [{ type: 'text', text: message }] },
+            { sessionId: acpSessionId, prompt: [{ type: 'text', text }] },
             { timeoutMs: 0 },
-          )
+          ).catch((err) => {
+            if (index === latest) turnState.end(err)
+          })
+          if (index !== latest || turnState.settled) return
           if (state.v2 && !res?.stopReason) {
             if (turnState.idle) finishPrompt(turnState.idle)
             else turnState.onIdle = finishPrompt
@@ -947,7 +954,15 @@ function createAcpRuntime({ resolveCommand, envForCli, providerId = 'antigravity
             finishPrompt(res)
           }
         }
-        prompt().catch((err) => turnState.end(err))
+        const start = async () => {
+          acpSessionId = await ensureAcpSession(state, { sessionId: resumeId, cwd, mcpConfig })
+          onSession?.(acpSessionId)
+          await applySelection(state, { model, effort })
+          if (turnState.settled) return
+          if (state.supportsMidTurnSteer) onSteer?.((text) => { void prompt(text).catch((err) => turnState.end(err)) })
+          await prompt(message)
+        }
+        start().catch((err) => turnState.end(err))
       })
     },
 

@@ -121,6 +121,29 @@ export function setFileViewer(b: Board, id: string, viewer: string, now = Date.n
   return touch({ ...b, cards: b.cards.map((x) => (x.id === id ? { ...x, props, updatedAt: now } : x)) }, now)
 }
 
+export type WidgetChild = { key: string; kind: 'doc' | 'thread'; title: string; body: string }
+
+/** Persist the binding on the widget. A rerun must never overwrite an edited document or recreate a removed card. */
+export function ensureWidgetChildren(board: Board, hostId: string, children: WidgetChild[]): Board {
+  const host = cardOf(board, hostId)
+  if (!host || (host.kind !== 'html' && !isThreadCard(host)) || host.archived) return board
+  const bindings = { ...(host.props?.widgetCards as Record<string, string>) }
+  let next = board
+  for (const child of children) {
+    if (!child.key || Object.hasOwn(bindings, child.key) || Object.keys(bindings).length >= 64) continue
+    const { id, board: added } = addCard(next, {
+      kind: child.kind, parentId: hostId, x: 0, y: 0,
+      title: child.title || (child.kind === 'doc' ? 'Notes' : NEW),
+      body: child.kind === 'doc' ? child.body : '',
+    })
+    Object.defineProperty(bindings, child.key, { value: id, enumerable: true })
+    next = added
+  }
+  return next === board ? board : patchCard(next, hostId, () => ({
+    ...host, props: { ...host.props, widgetCards: bindings }, updatedAt: next.updatedAt,
+  }))
+}
+
 export function addThread(
   b: Board,
   at: { x: number; y: number } | { parentId: string },
@@ -540,9 +563,13 @@ export function sendMessage(
   quote?: string,
   refs?: MessageRef[],
   now = Date.now(),
+  skillPath?: string,
 ): { board: Board; replyId: string } {
   const replyId = newId('m')
-  const cleanRefs = refs?.length ? refs.map(normalizeRef) : undefined
+  const leading = text.length - text.trimStart().length
+  const cleanRefs = refs?.length ? refs.map((ref) => normalizeRef(
+    ref.offset === undefined ? ref : { ...ref, offset: ref.offset - leading },
+  )) : undefined
   const board = patchCard(
     b,
     threadId,
@@ -554,7 +581,7 @@ export function sendMessage(
         ...tp,
         messages: [
           ...tp.messages,
-          { id: newId('m'), role: 'user', text: text.trim(), at: now, ...(quote ? { quote } : {}), ...(cleanRefs ? { refs: cleanRefs } : {}) },
+          { id: newId('m'), role: 'user', text: text.trim(), at: now, ...(skillPath ? { skillPaths: [skillPath] } : {}), ...(quote ? { quote } : {}), ...(cleanRefs ? { refs: cleanRefs } : {}) },
           { id: replyId, role: 'agent', text: '', at: now, startedAt: now, status: 'running', items: [] },
         ],
       }
@@ -576,54 +603,37 @@ export function settled(messages: Message[]): Message[] {
   return out
 }
 
-/**
- * Fork a thread at one of its replies.
- * Always attaches as a subcard in the parent thread's attached panel (and records provider message/turn IDs
- * for native exact-message session forking). Dragging the fork panel out promotes it into a standalone thread card.
- */
+/** Open an unsent, quoted thread beside a card. Only a message has a provider session fork point. */
 export function forkThread(
   b: Board,
-  threadId: string,
-  messageId: string,
+  cardId: string,
+  messageId: string | undefined,
   quote: string,
   now = Date.now(),
+  plainText = messageId === undefined,
 ): { board: Board; id?: string } {
-  const parent = cardOf(b, threadId)
-  if (!parent || !isThreadCard(parent)) return { board: b }
-  const tp = threadPropsOf(parent)
-  const idx = tp.messages.findIndex((m) => m.id === messageId)
-  if (idx < 0) return { board: b }
-  const targetMsg = tp.messages[idx]
-  const upTo = settled(tp.messages.slice(0, idx + 1))
-  const context = [tp.context, transcript(upTo)].filter(Boolean).join('\n\n')
-  const short = htmlToPlainText(markdownToHtml(quote)).replace(/\s+/g, ' ').trim()
+  const parent = cardOf(b, cardId)
+  if (!parent || parent.archived || !quote.trim()) return { board: b }
+  const short = (plainText ? quote : htmlToPlainText(markdownToHtml(quote))).replace(/\s+/g, ' ').trim()
   const title = short.length > 50 ? short.slice(0, 47).trimEnd() + '…' : short || 'Fork'
-  // A fork attaches to the thread it was forked from (subcards nest at any depth).
-  const hostParentId = parent.id
-  const forkProps: ThreadProps = {
-    messages: [],
-    forkOf: {
-      threadId,
-      messageId,
-      quote,
-      ...(targetMsg.providerMessageId ? { providerMessageId: targetMsg.providerMessageId } : {}),
-      ...(targetMsg.providerTurnId ? { providerTurnId: targetMsg.providerTurnId } : {}),
-    },
-    ...(tp.agentProvider ? { agentProvider: tp.agentProvider } : {}),
-    context,
+  const props: ThreadProps = { messages: [], forkOf: { cardId, quote, plainText: true } }
+  if (messageId !== undefined) {
+    if (!isThreadCard(parent)) return { board: b }
+    const tp = threadPropsOf(parent)
+    const idx = tp.messages.findIndex((m) => m.id === messageId)
+    if (idx < 0) return { board: b }
+    const target = tp.messages[idx]
+    props.forkOf = {
+      threadId: cardId, messageId, quote,
+      ...(plainText ? { plainText: true } : {}),
+      ...(target.providerMessageId ? { providerMessageId: target.providerMessageId } : {}),
+      ...(target.providerTurnId ? { providerTurnId: target.providerTurnId } : {}),
+    }
+    if (tp.agentProvider) props.agentProvider = tp.agentProvider
+    const upTo = settled(tp.messages.slice(0, idx + 1))
+    props.context = [tp.context, transcript(upTo)].filter(Boolean).join('\n\n')
   }
-  return addCard(
-    b,
-    {
-      kind: 'thread',
-      title,
-      props: forkProps as unknown as Record<string, unknown>,
-      parentId: hostParentId,
-      x: 0,
-      y: 0,
-    },
-    now,
-  )
+  return addCard(b, { kind: 'thread', title, props, parentId: cardId, x: 0, y: 0 }, now)
 }
 
 /** Promote a fork card into an editable Doc card. */

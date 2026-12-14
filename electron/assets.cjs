@@ -21,7 +21,75 @@ const CSP = {
 }
 
 // The app's look and capability SDK, injected into served HTML elements.
-const BASE = `<!doctype html><meta charset="utf-8"><style>
+const WIDGET_HEAD = `<!doctype html><meta charset="utf-8"><script>
+  // Widget selections live in an isolated frame. Only forward the highlighted passage, never a prompt.
+  addEventListener('contextmenu', (e) => {
+    if (!e.isTrusted) return
+    const el = e.target
+    const field = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+    if (field && (el.type === 'password' || el.selectionStart == null)) return
+    const text = field ? el.value.slice(el.selectionStart, el.selectionEnd) : getSelection()?.toString()
+    if (!text?.trim()) return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    parent.postMessage({ codeboard: true, forkSelection: text }, '*')
+  }, true)
+</script><style>codeboard-card { display:block; min-width:0; height:320px; overflow:hidden; color:var(--muted-foreground); }
+codeboard-card[kind="thread"] { height:440px; }
+codeboard-card::before { content:"Card unavailable"; }
+</style><script>(() => {
+  const root = document.documentElement, post = data => parent.postMessage({ codeboard:true, ...data }, '*')
+  // The frame only describes rectangles. Native editors, conversations and input stay in the host.
+  let scheduled = false, previous = ''
+  const schedule = () => {
+    if (scheduled) return
+    scheduled = true
+    requestAnimationFrame(() => {
+      scheduled = false
+      const cardSlots = Array.from(document.querySelectorAll('codeboard-card')).slice(0, 32).map(el => {
+        const { x, y, width: w, height: h } = el.getBoundingClientRect()
+        let left = 0, top = 0, right = innerWidth, bottom = innerHeight
+        for (let p = el.parentElement; p && p !== root; p = p.parentElement) {
+          const style = getComputedStyle(p)
+          if (style.overflowX === 'visible' && style.overflowY === 'visible') continue
+          const rect = p.getBoundingClientRect()
+          if (style.overflowX !== 'visible') { left = Math.max(left, rect.left); right = Math.min(right, rect.right) }
+          if (style.overflowY !== 'visible') { top = Math.max(top, rect.top); bottom = Math.min(bottom, rect.bottom) }
+        }
+        return { x, y, w, h, left, top, right, bottom,
+          id: el.getAttribute('card-id'), key: el.getAttribute('key'), kind: el.getAttribute('kind'),
+          title: el.title, body: el.textContent.slice(0, 65536) }
+      })
+      const signature = JSON.stringify(cardSlots)
+      if (previous !== signature) post({ cardSlots })
+      previous = signature
+    })
+  }
+  const sizes = new ResizeObserver(schedule)
+  customElements.define('codeboard-card', class extends HTMLElement {
+    connectedCallback() { sizes.observe(this); schedule() }
+    disconnectedCallback() { sizes.unobserve(this); schedule() }
+  })
+  new MutationObserver(() => { if (previous && previous !== '[]') schedule() })
+    .observe(root, { subtree: true, attributes: true, childList: true, characterData: true })
+  sizes.observe(root)
+  addEventListener('scroll', schedule, true)
+  addEventListener('resize', schedule)
+  addEventListener('load', schedule)
+  window.codeboard = {
+    embedCard(container, options) {
+      const el = document.createElement('codeboard-card')
+      const opts = typeof options === 'string' ? { cardId: options } : options
+      for (const key of ['cardId', 'key', 'kind', 'title']) {
+        if (opts[key]) el.setAttribute(key === 'cardId' ? 'card-id' : key, opts[key])
+      }
+      if (opts.text) el.textContent = opts.text
+      container.append(el)
+      return el
+    },
+  }
+})()</script>`
+const BASE = `${WIDGET_HEAD}<style>
 :root { color-scheme: dark; --background: #141517; --foreground: #eeeff1; --card: #1d1e22; --card-foreground: #eeeff1;
   --muted: #26272c; --muted-foreground: #96979e; --border: #38393f; --ring: #f2ab74; --primary: #f2ab74; --primary-foreground: #26211d;
   --accent: #332a24; --accent-foreground: #f0c29f; --destructive: #e5736b; --warning: #e0b050; --success: #7fb685; --info: #7aa8dd;
@@ -38,7 +106,22 @@ button, input, select, textarea { font: inherit; color: inherit; }
   let last, reqSeq = 0
   const pending = new Map()
   addEventListener('message', (e) => {
-    if (e.source !== parent || !e.data?.codeboardReply) return
+    if (e.source !== parent) return
+    // Inactive widgets leave clicks to the board. Scroll the pane at the gesture's starting point.
+    if (e.data?.codeboardWheel) {
+      const { x, y, dx, dy } = e.data.codeboardWheel
+      for (let el = document.elementFromPoint(x, y); el && el !== root; el = el.parentElement) {
+        const style = getComputedStyle(el)
+        if ((el.scrollHeight > el.clientHeight && /auto|scroll/.test(style.overflowY)) ||
+            (el.scrollWidth > el.clientWidth && /auto|scroll/.test(style.overflowX))) {
+          el.scrollBy(dx, dy)
+          return
+        }
+      }
+      window.scrollBy(dx, dy)
+      return
+    }
+    if (!e.data?.codeboardReply) return
     const p = pending.get(e.data.id)
     if (!p) return
     pending.delete(e.data.id)
@@ -52,7 +135,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
       post({ rpc: { id, kind, payload } })
     })
   }
-  window.codeboard = {
+  Object.assign(window.codeboard, {
     peek(targetId, label) { post({ peek: String(targetId || ''), label: label ? String(label) : '' }) },
     setContext(context) { post({ context }) },
     setStatus(status) { post({ status }) },
@@ -74,7 +157,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
     exec(command, args) {
       return rpc('exec', { command: String(command || ''), ...(Array.isArray(args) ? { args } : {}) })
     },
-  }
+  })
   const measure = () => {
     const height = Math.ceil(Math.max(root.getBoundingClientRect().height, (document.body?.scrollHeight ?? 0) + 20))
     if (height !== last) post({ height: last = height })
@@ -85,6 +168,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 })()</script>
 `
 const BASE_BUF = Buffer.from(BASE)
+const INLINE_HEAD_BUF = Buffer.from(WIDGET_HEAD)
 
 /** Call before the app is ready. */
 function registerAssets() {
@@ -179,7 +263,7 @@ function boardAssetResponse(url, rangeHeader) {
       })
     }
     if (file) content = fs.readFileSync(file)
-    return new Response(html && !inline ? Buffer.concat([BASE_BUF, content]) : content, {
+    return new Response(html ? Buffer.concat([inline ? INLINE_HEAD_BUF : BASE_BUF, content]) : content, {
       headers: baseHeaders,
     })
   } catch {

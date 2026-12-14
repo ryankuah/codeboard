@@ -37,7 +37,7 @@ await record({
     await h.moveTo(rb.x + 120, rb.y + 30, 18)
     await h.wait(200)
     await page.mouse.click(rb.x + 120, rb.y + 30, { button: 'right' })
-    const forkInput = page.getByLabel('Fork message')
+    const forkInput = page.locator('.rf-thread-card.is-fork .message-editor:focus')
     await forkInput.waitFor()
     await h.wait(250)
     await h.type('Would a slider read better than a toggle?')

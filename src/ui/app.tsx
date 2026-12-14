@@ -5,6 +5,7 @@ import {
   addAgentCard,
   addCard,
   addDrawing,
+  ensureWidgetChildren,
   addThread,
   archiveCards,
   attachCard,
@@ -175,6 +176,20 @@ function wakeParents() {
 }
 store.subscribe(wakeParents)
 
+/** Remove a card and stop its live resources. Only the manual delete dialog can also remove files. */
+function removeBoardCard(pid: string, cardId: string) {
+  const board = store.board(pid)
+  const item = board && cardOf(board, cardId)
+  if (!item) return
+  if (isThreadCard(item)) {
+    for (const m of threadPropsOf(item).messages) if (m.status === 'running') runner.cancel(pid, cardId, m.id)
+  }
+  store.commit(pid, (b) => removeCard(b, cardId))
+  if (item.kind === 'terminal' && terminalBridge.available()) {
+    void terminalBridge.dispose(cardId).catch(() => {})
+  }
+}
+
 const CONN_KEY = 'codeboard.canvas.connections.v1'
 type ConnState = { connections: Connection[]; activeConnection: string }
 
@@ -251,6 +266,7 @@ export function App() {
         store,
         fileSync,
         renameCardAndFile,
+        removeBoardCard,
         tasks: {
           connections: () => savedConns,
           current: () => currentConnection,
@@ -300,7 +316,7 @@ export function App() {
 
   const commit = useCallback((fn: (b: Board) => Board) => store.commit(projectId, fn), [projectId])
 
-  /** If leaving an empty newly created loose thread, remove it automatically. */
+  /** If leaving a new thread without messages, a draft or subcards, remove it automatically. */
   const discardEmptyThread = useCallback(
     (id: string | undefined) => {
       if (!id) return
@@ -308,7 +324,9 @@ export function App() {
       const c = b && cardOf(b, id)
       if (!c || !isThreadCard(c)) return
       const tp = threadPropsOf(c)
-      if (!tp.forkOf && tp.messages.length === 0 && !childrenOf(b, c.id).length) {
+      const bindings = c.parentId ? cardOf(b, c.parentId)?.props?.widgetCards : undefined
+      if (tp.cleared || (bindings && Object.values(bindings).includes(c.id))) return
+      if (!tp.draft && !tp.queue?.length && tp.messages.length === 0 && !childrenOf(b, c.id).length) {
         store.commit(projectId, (cur) => removeCard(cur, id))
       }
     },
@@ -445,24 +463,17 @@ export function App() {
     // Files Codeboard made in .codeboard/files/ go to the Trash with their card; the user's own files stay put.
     const ownedFile = fileAbs && cardFileOf(item)?.startsWith(`${FILES_DIR}/`) ? fileAbs : undefined
     const perform = () => {
-      // A reply still running is stopped first, so the agent doesn't keep working for a card that's gone.
-      const cur = cardOf(store.board(pid)!, cardId)
-      if (cur && isThreadCard(cur)) {
-        for (const m of threadPropsOf(cur).messages) if (m.status === 'running') runner.cancel(pid, cardId, m.id)
-      }
-      store.commit(pid, (x) => removeCard(x, cardId))
+      removeBoardCard(pid, cardId)
       if (ownedFile && cardFiles.available()) {
         void cardFiles.trash(ownedFile).catch((e) => store.setNotice(`Couldn't move ${baseName(ownedFile)} to the Trash: ${errorText(e)}`))
       }
       if (item.kind === 'html' && boardStore.available()) {
         void boardStore.deleteElementFiles(pid, cardId).catch(() => {})
       }
-      if (item.kind === 'terminal' && terminalBridge.available()) {
-        void terminalBridge.dispose(cardId).catch(() => {})
-      }
     }
     // An empty thread goes without asking.
-    if (isThreadCard(item) && threadPropsOf(item).messages.length === 0) {
+    const thread = isThreadCard(item) ? threadPropsOf(item) : undefined
+    if (thread && !thread.draft && !thread.queue?.length && !thread.messages.length) {
       perform()
       return
     }
@@ -485,13 +496,12 @@ export function App() {
   }, [])
 
   const actions: FrameActions = {
-    send: (threadId, text, quote, refs) => {
-      if (!ensureConnection()) return
+    send: async (threadId, text, quote, refs, steerReplyId, skillPath) => {
+      if (!ensureConnection()) return false
       const b = store.board(projectId)
       const marked = (refs ?? []).filter((r) => r.kind === 'card' && r.cardKind === 'image' && b && hasVisibleAnnotations(cardOf(b, r.id)))
-      if (!marked.length) return runner.send(projectId, threadId, text, quote, refs)
       // An image with marks goes to the agent as a copy with the marks drawn in (the original stays as it is).
-      void Promise.all(
+      const withMarks = !marked.length ? refs : await Promise.all(
         (refs ?? []).map(async (r) => {
           const c = marked.includes(r) && b ? cardOf(b, r.id) : undefined
           if (!c || !isLocalImage(c)) return r
@@ -503,19 +513,30 @@ export function App() {
             return r
           }
         }),
-      ).then((withMarks) => runner.send(projectId, threadId, text, quote, withMarks))
+      )
+      try {
+        if (steerReplyId) await runner.steer(projectId, threadId, steerReplyId, text, withMarks, skillPath)
+        else runner.send(projectId, threadId, text, quote, withMarks, skillPath)
+        return true
+      } catch (err) {
+        store.setNotice(errorText(err))
+        return false
+      }
     },
+    resumeQueue: (threadId) => ensureConnection() && runner.resumeQueue(projectId, threadId),
+    removeQueued: (threadId, id) => runner.removeQueued(projectId, threadId, id),
     retry: (threadId, replyId) => ensureConnection() && runner.retry(projectId, threadId, replyId),
     cancel: (threadId, replyId) => runner.cancel(projectId, threadId, replyId),
     respondRequest: (threadId, replyId, requestId, response) =>
       runner.respondRequest(projectId, threadId, replyId, requestId, response),
-    fork: (threadId, messageId, quote) => {
+    fork: (cardId, messageId, quote, plainText) => {
       let id: string | undefined
       commit((b) => {
-        const r = forkThread(b, threadId, messageId, quote, Date.now())
+        const r = forkThread(b, cardId, messageId, quote, Date.now(), plainText)
         id = r.id
         return r.board
       })
+      if (id) showNew(id)
       return id
     },
     archiveCards: (cardIds) => {
@@ -555,6 +576,36 @@ export function App() {
     },
     selectChild: (parentId, childId) => {
       commit((b) => selectCardChild(b, parentId, childId))
+    },
+    ensureWidgetChildren: (hostId, children) => commit((b) => ensureWidgetChildren(b, hostId, children)),
+    newThreadNear: (id) => {
+      const board = store.board(projectId)
+      if (!board) return
+      const spot = spotBeside(board, id, NODE_THREAD_W)
+      newThreadAt(spot.x, spot.y)
+    },
+    clearThread: (id, cleared) => {
+      const current = () => {
+        const board = store.board(projectId)
+        return threadPropsOf(board && cardOf(board, id))
+      }
+      const busy = () => current().messages.some((m) => m.status === 'running') || current().queue?.length
+      const warn = () => store.setNotice('Stop the running turn and finish or remove queued messages before clearing history.')
+      if (busy()) return warn()
+      const messages = current().messages
+      setDialog({
+        kind: 'confirm', title: 'Clear thread history?',
+        body: 'Remove all messages and quoted context in this thread and start a fresh agent session. Other cards and files will stay intact.',
+        submit: 'Clear history', danger: true,
+        onSubmit: () => {
+          if (busy() || current().messages !== messages) return warn()
+          commit((b) => patchCard(b, id, (c) => {
+            const { agentConnection, task, hideWorkHistory } = threadPropsOf(c)
+            return { ...c, props: { messages: [], agentConnection, task, hideWorkHistory, cleared: true }, updatedAt: Date.now() }
+          }))
+          cleared()
+        },
+      })
     },
     addChildCard: (parentId, kind: CardKind, opts) => {
       let id: string | undefined

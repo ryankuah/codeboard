@@ -29,7 +29,7 @@ const META = {
     label: 'Codex',
     command: 'codex',
     version: '0.172.0',
-    capabilities: { nativeFork: true, midTurnSteer: false, fullModelCatalog: true },
+    capabilities: { nativeFork: true, midTurnSteer: true, fullModelCatalog: true },
   },
   claude: {
     label: 'Claude Code',
@@ -265,6 +265,24 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
         }
         return
       }
+      if (userMsg === 'test card deletion' && hasMcp) {
+        try {
+          const doc = await callMcpTool(ctx, 'card_create', { kind: 'doc', title: 'Temporary note', content: 'Keep this file.' })
+          const widget = await callMcpTool(ctx, 'card_create', { kind: 'html', title: 'Temporary widget', content: '<p>Keep this widget.</p>' })
+          for (const card of [doc, widget]) {
+            const result = await callMcpTool(ctx, 'card_delete', { id: card.id })
+            if (!result.deleted || result.id !== card.id) throw new Error('Unexpected deletion result')
+          }
+          const after = await callMcpTool(ctx, 'board_list')
+          if (after.cards.some((c) => c.id === doc.id || c.id === widget.id)) throw new Error('Deleted card still present')
+          const missing = await callMcpTool(ctx, 'card_delete', { id: doc.id }).catch((e) => e.message)
+          if (!String(missing).includes('Card not found')) throw new Error('Missing id was not rejected')
+          finishTurn(th, runId, JSON.stringify({ file: doc.path, widgetId: widget.id }), provider, model)
+        } catch (err) {
+          finishTurn(th, runId, `Delete test failed: ${err.message}`, provider, model)
+        }
+        return
+      }
       if (/\bmcp\b/i.test(userMsg) && hasMcp) {
         try {
           const reply = await runMcpBrowserFlow(ctx, userMsg)
@@ -364,6 +382,60 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
           finishTurn(th, runId, reply, provider, model)
         }
         return
+      }
+
+      if (userMsg === 'test inline embed') {
+        const reply = '```widget\n<codeboard-card key="inline" kind="doc" style="height:170px">Inline notes</codeboard-card>\n```'
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
+        return
+      }
+
+      if (userMsg === 'test inline selection') {
+        const reply = '```widget\n<p>Choose the inline passage here</p>\n```'
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
+        return
+      }
+
+      if (userMsg.startsWith('Check wrapping https://example.com/')) {
+        const url = userMsg.slice('Check wrapping '.length)
+        const reply = [
+          '| Company | Role | Salary |', '| --- | --- | --- |', '| ' + url + ' | Developer | $95k |',
+          '', '```js', 'const url = "' + url + '"', '```', '', 'Read [' + url + '](' + url + ')',
+          '', 'More text.\n\n'.repeat(60),
+        ].join('\n')
+        emitItem({ id: 'text-main', kind: 'text', text: reply, streaming: false })
+        finishTurn(th, runId, reply, provider, model)
+        return
+      }
+
+      if (userMsg === 'stream long reply') {
+        let text = ''
+        for (let i = 1; i <= 10; i++) {
+          if (th.activeRunId !== runId) return
+          const delta = ('Paragraph ' + i + '. This is streamed text.\n\n').repeat(8)
+          text += delta
+          emitItem({ id: 'text-main', kind: 'text', text: delta, streaming: true }, 'append_text')
+          await new Promise((r) => setTimeout(r, 120))
+        }
+        finishTurn(th, runId, text, provider, model)
+        return
+      }
+
+      // Repeated MCP calls from mixed providers, interrupted by a web search and a user question.
+      if (userMsg === 'ask question with tools') {
+        emitItem({ id: 'plan', kind: 'plan', tasks: [{ id: 'browse', text: 'Review pages', status: 'running' }] })
+        for (let i = 0; i < 24; i++) {
+          if (i === 6) emitItem({ id: 'search', kind: 'tool', category: 'web', name: 'Search pages', status: 'completed' })
+          emitItem({
+            id: 'call-' + i, kind: 'tool', category: 'mcp',
+            name: ['aria.snapshot', 'aria.read_page', 'mcp__aria__navigate'][i % 3],
+            input: JSON.stringify({ tab: i + 1 }), output: 'Result from tab ' + (i + 1),
+            status: i === 7 ? 'failed' : 'completed',
+          })
+        }
+        emitItem({ id: 'text-main', kind: 'text', text: 'I checked the pages.', streaming: true })
       }
 
       // Interactive user question test flow
@@ -597,9 +669,15 @@ function createFakeRunner({ getMcpConfig, emitAgentEvent } = {}) {
         }
         return { ok: true, value: queueRun(th, String(args.message || ''), args.connection, ctx) }
       }
+      if (op === 'steer') {
+        const th = threads.get(args.thread)
+        if (!th || th.activeRunId !== args.runId) return { ok: false, error: 'Turn ended' }
+        th.messages.push({ role: 'user', runId: args.runId, text: args.message })
+        return { ok: true }
+      }
       if (op === 'cancel') {
         const th = threads.get(args.thread)
-        if (th) {
+        if (th && (!args.runId || args.runId === th.activeRunId)) {
           clearTimeout(th.timer)
           // A stopped run's open approval or question is answered as cancelled, like the real runtimes do.
           for (const [reqId, req] of pendingRequests) {

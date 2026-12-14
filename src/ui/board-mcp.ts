@@ -1,7 +1,8 @@
-// The Codeboard MCP server's board tools (board_list, card_read, thread_read, card_create, card_update, and the card
+// The Codeboard MCP server's board tools (board_list, card_read, thread_read, card_create, card_update, card_delete, and the card
 // side of terminal_*), answered from the renderer's board state. This is the only way agents see the board.
 import { addAgentCard, createThreadSubcard, updateCardContent } from '../core/board'
-import { cardAbsPath, docFileFormat, FILES_DIR, resolveFilePath, slugForFile, toStoredPath } from '../core/files'
+import { defaultViewerFor } from '../core/cards'
+import { cardAbsPath, docFileFormat, FILES_DIR, resolveFilePath, slugForFile, titleFromPath, toStoredPath } from '../core/files'
 import { isHtmlBody } from '../core/html'
 import { cardKind, cardLink, cardOf, isThreadCard, terminalPropsOf, threadPropsOf } from '../core/model'
 import { boardStore, browserBridge, cardFiles, terminalBridge } from './bridge'
@@ -17,6 +18,7 @@ import { delegateTask, markTaskCancelled, markTasksReported, taskOf, taskStateOf
 export type BoardToolDeps = {
   store: AppStore
   fileSync: FileSyncer
+  removeBoardCard(projectId: string, cardId: string): void
   /** Rename a card; a file-backed card's file is renamed with it. */
   renameCardAndFile(projectId: string, cardId: string, title: string): Promise<void>
   /** Delegated tasks: the agents there are, and starting or stopping a thread's turn. */
@@ -87,7 +89,7 @@ export function listenForBoardTools(deps: BoardToolDeps): () => void {
   return boardStore.onMcpRequest((req) => void answer(deps, req))
 }
 
-async function answer({ store, fileSync, renameCardAndFile, tasks }: BoardToolDeps, req: McpRequest): Promise<void> {
+async function answer({ store, fileSync, renameCardAndFile, removeBoardCard, tasks }: BoardToolDeps, req: McpRequest): Promise<void> {
   const reply = (ok: boolean, value?: unknown, error?: string) =>
     void boardStore.mcpReply({ requestId: req.requestId, ok, value, error })
   try {
@@ -299,6 +301,32 @@ async function answer({ store, fileSync, renameCardAndFile, tasks }: BoardToolDe
       return reply(true, { ...taskStateOf(cardOf(store.board(pid)!, id) ?? c), status: 'cancelled' })
     }
 
+    if (req.op === 'card_create' && typeof args.file === 'string' && args.file.trim()) {
+      // A file the agent made (a sheet, Word doc, slides…), shown as a card backed by it in its format's viewer.
+      const abs = codebasePath ? resolveFilePath(codebasePath, args.file.trim()) : args.file.trim()
+      const viewer = defaultViewerFor(abs)
+      const title = String(args.title || '').trim() || titleFromPath(abs)
+      const placement = args.placement === 'board' || args.placement === 'main' ? 'board' : 'subcard'
+      const near = typeof args.near === 'string' ? args.near.trim() : undefined
+      let createdId = ''
+      let placed: 'subcard' | 'board' = placement
+      store.commit(pid, (b) => {
+        const res = addAgentCard(b, req.threadId, { kind: viewer, title, props: { file: toStoredPath(codebasePath, abs) }, placement, near })
+        createdId = res.id
+        placed = res.placement
+        return res.board
+      })
+      return reply(true, {
+        id: createdId,
+        kind: viewer,
+        title,
+        link: cardLink(createdId),
+        path: abs,
+        placement: placed,
+        ...(placed === 'subcard' && req.threadId ? { attachedToThread: req.threadId } : {}),
+      })
+    }
+
     if (req.op === 'card_create') {
       const kind = args.kind === 'html' ? 'html' : 'doc'
       const title = String(args.title || '').trim() || (kind === 'html' ? 'HTML Element' : 'Document')
@@ -366,6 +394,15 @@ async function answer({ store, fileSync, renameCardAndFile, tasks }: BoardToolDe
       const c = cardOf(curBoard, id)
       if (!c || c.archived || cardKind(c) !== 'terminal') throw new Error(`Terminal card not found: ${id}. Open one with terminal_open.`)
       return reply(true, { id, title: c.title, link: cardLink(id), cwd: terminalPropsOf(c).cwd || codebasePath || '' })
+    }
+
+    if (req.op === 'card_delete') {
+      const id = typeof args.id === 'string' ? args.id.trim() : ''
+      if (!id) throw new Error('card_delete requires a card id.')
+      const c = cardOf(curBoard, id)
+      if (!c) throw new Error(`Card not found: ${id}`)
+      removeBoardCard(pid, id)
+      return reply(true, { id, title: c.title, kind: cardKind(c), deleted: true })
     }
 
     if (req.op === 'card_update') {

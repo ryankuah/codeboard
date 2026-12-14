@@ -2,8 +2,10 @@
 // The window.codeboard SDK is defined once, in electron/assets.cjs, and injected when the board-asset protocol
 // serves the element; this side answers its postMessage calls. Widgets are always allowed: exec, fs and fetch run
 // without prompts.
+import { useWidgetLayout } from './widget-cards'
 import { useEffect, useRef } from 'react'
 import type { Card, CardStatusBadge } from '../core/model'
+import { useForkSelection } from './card-selection'
 import { boardStore } from './bridge'
 
 export type ElementFrameProps = {
@@ -29,9 +31,10 @@ export function ElementFrame({
   onAskAgent,
   onOpenTarget,
 }: ElementFrameProps) {
+  const onForkSelection = useForkSelection()
   const frameRef = useRef<HTMLIFrameElement>(null)
-  const latestRef = useRef({ artifact, onContextUpdate, onStatusUpdate, onAskAgent, onOpenTarget })
-  latestRef.current = { artifact, onContextUpdate, onStatusUpdate, onAskAgent, onOpenTarget }
+  const latestRef = useRef({ artifact, onContextUpdate, onStatusUpdate, onAskAgent, onForkSelection, onOpenTarget })
+  latestRef.current = { artifact, onContextUpdate, onStatusUpdate, onAskAgent, onForkSelection, onOpenTarget }
 
   useEffect(() => {
     function onMsg(event: MessageEvent) {
@@ -39,6 +42,10 @@ export function ElementFrame({
       if (!win || event.source !== win || !event.data?.codeboard) return
       const cur = latestRef.current
 
+      if (typeof event.data.forkSelection === 'string') {
+        cur.onForkSelection?.(event.data.forkSelection)
+        return
+      }
       if (typeof event.data.peek === 'string' && event.data.peek.trim()) {
         cur.onOpenTarget?.(event.data.peek.trim())
       }
@@ -120,6 +127,7 @@ export function ElementFrame({
     return () => window.removeEventListener('message', onMsg)
   }, [projectId])
 
+  useWidgetLayout(frameRef, reloadToken)
   // Widgets run only in the desktop app, where the board-asset protocol injects the SDK and main answers exec/fs/fetch.
   if (!boardStore.available()) {
     return <div className={`el-iframe el-unavailable ${className}`.trim()}>HTML widgets run in the Codeboard desktop app.</div>

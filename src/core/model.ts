@@ -71,6 +71,8 @@ export type DeviceProps = {
 }
 
 export type MessageRef = {
+  /** UTF-16 offset of the inline title in the message. Older attachments have no offset. */
+  offset?: number
   kind: 'card' | 'artifact' | 'thread' | 'drawing'
   id: string
   title: string
@@ -187,6 +189,7 @@ export type TurnUsage = {
 }
 
 export type Message = {
+  skillPaths?: string[]
   id: string
   role: 'user' | 'agent'
   /** Markdown. */
@@ -222,17 +225,29 @@ export type Message = {
 
 export type TaskStatus = 'running' | 'completed' | 'failed' | 'cancelled'
 
-export type Fork = {
-  threadId: string
-  messageId: string
-  /** The part of the reply the fork came from. */
+export type Fork = (
+  | { threadId: string; messageId: string; cardId?: never }
+  | { cardId: string; threadId?: never; messageId?: never }
+) & {
   quote: string
+  /** Highlighted text is already rendered. Do not interpret it again as Markdown. */
+  plainText?: boolean
   /** Provider-native message or turn id at the fork point. */
   providerMessageId?: string
   providerTurnId?: string
 }
 
+export type Draft = { text: string; refs?: MessageRef[] }
+export type QueuedMessage = Draft & { id: string; quote?: string; skillPath?: string }
+
 export type ThreadProps = {
+  widgetCards?: Record<string, string>
+  cleared?: boolean
+  hideWorkHistory?: boolean
+  draft?: Draft
+  queue?: QueuedMessage[]
+  /** Only this reply can advance the queue automatically. */
+  queueAfter?: string
   messages: Message[]
   /** The agent session the chat runs in, and the CLI/SDK session id behind it. */
   agentThread?: string
@@ -352,6 +367,11 @@ export function emptyBoard(projectId: string, now = Date.now()): Board {
 export function threadPropsOf(c: Card | undefined): ThreadProps {
   const p = (c?.props ?? {}) as Partial<ThreadProps>
   return {
+    ...(p.widgetCards ? { widgetCards: p.widgetCards } : {}),
+    ...(p.cleared ? { cleared: true } : {}),
+    ...(p.hideWorkHistory === true ? { hideWorkHistory: true } : {}),
+    ...(typeof p.draft?.text === 'string' ? { draft: p.draft } : {}),
+    ...(Array.isArray(p.queue) && p.queue.length ? { queue: p.queue, queueAfter: p.queueAfter } : {}),
     messages: Array.isArray(p.messages) ? p.messages : [],
     ...(p.agentThread ? { agentThread: p.agentThread } : {}),
     ...(p.agentSession ? { agentSession: p.agentSession } : {}),
@@ -681,7 +701,7 @@ export function promoteCardRecord(c: Card, at?: { x: number; y: number }): Card 
   if (c.kind === 'thread') {
     const tp = threadPropsOf(c)
     if (tp.forkOf) {
-      const passage = htmlToPlainText(markdownToHtml(tp.forkOf.quote)).replace(/\s+/g, ' ').trim()
+      const passage = (tp.forkOf.plainText ? tp.forkOf.quote : htmlToPlainText(markdownToHtml(tp.forkOf.quote))).replace(/\s+/g, ' ').trim()
       const first = tp.messages.findIndex((m) => m.role === 'user')
       const messages =
         first >= 0 && !tp.messages[first].quote && passage

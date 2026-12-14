@@ -79,7 +79,7 @@ function CodeCardBody({ card, codebasePath, active, actions }: CardBodyProps) {
   const doc = useFileDoc(abs, textIO)
   useFlushOnBlur(active, doc.flush)
   return (
-    <div className={`file-card code-card nodrag${active ? ' nowheel' : ''}`}>
+    <div className="file-card code-card nodrag nowheel">
       <FileDocBanner doc={doc} absPath={abs} onRelink={() => actions.relinkFile?.(card.id)} />
       {doc.status === 'loading' && <Loading />}
       {doc.status === 'ready' && doc.content !== undefined && (
@@ -91,16 +91,16 @@ function CodeCardBody({ card, codebasePath, active, actions }: CardBodyProps) {
 
 // ─── PDF ───
 
-function PdfCardBody({ card, codebasePath, active, isCanvasDragging, actions }: CardBodyProps) {
+function PdfCardBody({ card, codebasePath, isCanvasDragging, actions }: CardBodyProps) {
   const abs = useCardPath(card, codebasePath)
   const w = useFileWatch(abs)
   return (
-    <div className={`file-card pdf-card nodrag${active ? ' nowheel' : ''}`}>
+    <div className="file-card pdf-card nodrag nowheel">
       {w.status === 'missing' && <FileDocBanner doc={missingDoc} absPath={abs} onRelink={() => actions.relinkFile?.(card.id)} />}
       {w.status === 'loading' && <Loading />}
       {w.status === 'ready' && abs && (
         <Suspense fallback={<Loading />}>
-          <PdfViewer absPath={abs} version={w.version} interactive={active && !isCanvasDragging} />
+          <PdfViewer absPath={abs} version={w.version} interactive={!isCanvasDragging} />
         </Suspense>
       )}
     </div>
@@ -110,14 +110,14 @@ function PdfCardBody({ card, codebasePath, active, isCanvasDragging, actions }: 
 // ─── Slides (.pptx): a preview; agents do the editing ───
 // Drawn in the browser with pptx-preview; if a deck can't be drawn, the card shows its text instead.
 
-function SlidesCardBody({ card, codebasePath, active, isCanvasDragging, actions }: CardBodyProps) {
+function SlidesCardBody({ card, codebasePath, isCanvasDragging, actions }: CardBodyProps) {
   const abs = useCardPath(card, codebasePath)
   const w = useFileWatch(abs)
   // The deck's text, once drawing it failed (cleared when the file changes, so the next version gets a fresh try).
   const [outline, setOutline] = useState<string | null>(null)
   useEffect(() => setOutline(null), [abs, w.version])
   return (
-    <div className={`file-card slides-card nodrag${active ? ' nowheel' : ''}`}>
+    <div className="file-card slides-card nodrag nowheel">
       {w.status === 'missing' && <FileDocBanner doc={missingDoc} absPath={abs} onRelink={() => actions.relinkFile?.(card.id)} />}
       {w.status === 'loading' && <Loading label="Rendering slides…" />}
       {w.status === 'ready' && abs && outline === null && (
@@ -125,7 +125,7 @@ function SlidesCardBody({ card, codebasePath, active, isCanvasDragging, actions 
           <PptxViewer
             absPath={abs}
             version={w.version}
-            interactive={active && !isCanvasDragging}
+            interactive={!isCanvasDragging}
             onError={() => {
               void cardFiles.fileText(abs, 0, 20000).then(
                 (t) => setOutline(t.text),
@@ -167,7 +167,7 @@ function SheetCardBody({ board, card, codebasePath, active, isCanvasDragging, ac
   const lockedBy = lockedByOf(board, card)
   const doc = useFileDoc(abs, sheetIO, { locked: Boolean(lockedBy) })
   useFlushOnBlur(active, doc.flush)
-  const interactive = active && !isCanvasDragging
+  const interactive = !isCanvasDragging
   // Reply tables, CSV and lists dropped here fill cells from the selected one (A1 if none).
   const api = useRef<SheetApi | null>(null)
   useDropTarget(card.id, {
@@ -182,7 +182,7 @@ function SheetCardBody({ board, card, codebasePath, active, isCanvasDragging, ac
     },
   })
   return (
-    <div className={`file-card sheet-card nodrag${active ? ' nowheel' : ''}${interactive ? '' : ' passive'}`}>
+    <div className={`file-card sheet-card nodrag nowheel${interactive ? '' : ' passive'}`}>
       <FileDocBanner doc={doc} absPath={abs} lockedBy={lockedBy} onRelink={() => actions.relinkFile?.(card.id)} />
       {doc.status === 'loading' && <Loading />}
       {doc.status === 'ready' && doc.content && (
@@ -242,7 +242,7 @@ function DocxCardBody({ board, card, codebasePath, active, isCanvasDragging, act
   // Exporting DOCX is heavier than serializing text: wait a little longer after typing stops.
   const doc = useFileDoc(abs, binaryIO, { locked: Boolean(lockedBy), saveAfterMs: 1200 })
   useFlushOnBlur(active, doc.flush)
-  const interactive = active && !isCanvasDragging
+  const interactive = !isCanvasDragging
   // Reply text and pictures, image cards (moved in) and pictures from Finder go in at the cursor, or at the end.
   const api = useRef<DocxApi | null>(null)
   const canDropRef = useRef(false)
@@ -291,7 +291,7 @@ function DocxCardBody({ board, card, codebasePath, active, isCanvasDragging, act
     },
   })
   return (
-    <div className={`file-card docx-card nodrag${active ? ' nowheel' : ''}${interactive ? '' : ' passive'}`}>
+    <div className={`file-card docx-card nodrag nowheel${interactive ? '' : ' passive'}`}>
       <FileDocBanner doc={doc} absPath={abs} lockedBy={lockedBy} onRelink={() => actions.relinkFile?.(card.id)} />
       {doc.status === 'loading' && <Loading />}
       {doc.status === 'ready' && doc.content !== undefined && (

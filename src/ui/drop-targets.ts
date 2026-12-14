@@ -89,7 +89,7 @@ export function currentNativeDrag(): DropPayload | null {
 
 // ─── A thread's message box, filled from outside (a drop) ───
 
-type ComposerDrop = { text?: string; refs?: MessageRef[] }
+export type ComposerDrop = { text?: string; refs?: MessageRef[]; point?: { x: number; y: number } }
 const composerListeners = new Map<string, Set<(d: ComposerDrop) => void>>()
 
 /** Put text (and refs) into a thread's message box. */

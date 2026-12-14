@@ -813,6 +813,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
   function threadConfigFor(mcpConfig) {
     const cfg = {
       'tools.update_plan.enabled': true,
+      'features.default_mode_request_user_input': true,
       'features.concurrent_reasoning_summaries': true,
       mcp_optional_startup_grace_ms: 10_000,
     }
@@ -846,6 +847,8 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
       onItem,
       onUsage,
       onFileChange,
+      onSteer,
+      onSession,
       signal,
     }) {
       await ensureStarted(command)
@@ -873,6 +876,7 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
         threadMcpKeys.set(threadId, mcpKey)
       }
 
+      onSession?.(threadId)
       return new Promise((resolve, reject) => {
         const turnState = {
           turnId: '',
@@ -950,6 +954,11 @@ function createCodexAppServerRuntime({ resolveCommand, envForCli }) {
             turnState.turnId = res?.turn?.id || ''
             // Stopped before Codex answered: stop the turn it just started.
             if (turnState.stopped) interrupt()
+            else if (!turnState.settled && turnState.turnId) {
+              onSteer?.((text) => rpc('turn/steer', {
+                threadId, expectedTurnId: turnState.turnId, input: [{ type: 'text', text }],
+              }, { logger }))
+            }
           })
           .catch((err) => turnState.end(err))
       })

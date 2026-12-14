@@ -21,6 +21,34 @@ Right-click empty space on the canvas to add a card, paste a URL or media clip (
 | **Terminal** | Project shell | Per-command shell runner (non-PTY) that keeps `cwd` and scrollback across commands, with ANSI output, `⌃C` interrupt, command history, and clickable `localhost` URLs; output readable by agents via MCP |
 | **HTML Widget** | `.codeboard/elements/<id>/index.html` | HTML/CSS/JS card running in an isolated iframe with your permissions via `window.codeboard` and a **Live** / **Code** toggle |
 
+## Thread controls
+
+Drafts and queued messages stay with their thread. Drop a card on the message to insert a reference at the pointer, or elsewhere on the thread to use the last caret position. Click the reference in a sent message to open the card.
+
+Highlight text in a card and right-click the selection to open a fork beside it. The fork quotes the selection and waits for your message. You can also right-click a reply without selecting text to quote the block under the pointer. Forks have the same composer, drafts and controls as the main thread.
+
+Use the history icon in the thread header to hide or show all work history. Click **Working** or **Worked** to toggle one turn. Expand an MCP server, tool and numbered call to inspect its input and output. Questions and approvals remain visible.
+
+Threads, forks and delegated tasks can work in the same project and on the same file concurrently. Agents are instructed to re-read files and preserve concurrent changes. Simultaneous writes can still conflict.
+
+While the agent works, **Enter** queues a follow-up. **Steer** sends it to the current turn on supported providers. **Stop** interrupts that turn and leaves queued messages available to resume or remove. Scroll up to pause automatic scrolling and return to the bottom to follow the reply again.
+
+### Slash commands
+
+Type `/` or enter `/help` in a main, forked or embedded chat. Use ↑ and ↓ to choose a command, Tab or Enter to select it, and Esc to close the menu.
+
+| Command | Action |
+| --- | --- |
+| `/skill` | Pick a local skill. Add your request after its name, then send. You can also type `/skill name request` or `/name request`. |
+| `/attach` | Open the board reference picker. |
+| `/fork` | Quote the latest completed reply in a fork. |
+| `/history` | Toggle the visibility of all work history. |
+| `/new` | Start a separate thread beside this one. |
+| `/stop` | Cancel the current turn and leave the queue paused. |
+| `/clear` | Confirm removal of this thread’s messages and quoted context. Its next message starts a fresh agent session. Finish or stop any running turn and resolve the queue first. Other cards, files and provider-side logs remain. |
+
+The picker finds `SKILL.md` files one folder below project and home skill directories. It checks `.agents/skills` and the selected provider’s directory (`.codex/skills`, `.claude/skills` or `.agent/skills`), plus Codex’s `.system` and Antigravity’s `~/.gemini/antigravity/skills`. A project skill takes precedence over a user skill with the same name. The agent receives the selected manifest path and instructions to read and follow it.
+
 ## Keyboard shortcuts and canvas controls
 
 | Action | Shortcut / Gesture |
@@ -30,8 +58,12 @@ Right-click empty space on the canvas to add a card, paste a URL or media clip (
 | Rectangle / Ellipse / Arrow / Text / Eraser | <kbd>R</kbd> / <kbd>O</kbd> / <kbd>A</kbd> / <kbd>T</kbd> / <kbd>E</kbd> |
 | Undo last drawing | <kbd>⌘</kbd><kbd>Z</kbd> |
 | Exit tool / deselect / close picker | <kbd>Esc</kbd> |
+| Scroll a card | Start scrolling over it, selected or unselected. Start on empty space to pan the board. |
 | Zoom around pointer | Trackpad pinch or <kbd>⌘</kbd> + scroll |
 | Quick-pick model (when model picker is open) | <kbd>⌘</kbd><kbd>1</kbd> – <kbd>⌘</kbd><kbd>9</kbd> |
+| Send a message or queue it while working | <kbd>Enter</kbd> |
+| Steer the current turn | <kbd>⌘</kbd><kbd>Enter</kbd> |
+| New line in a message | <kbd>Shift</kbd><kbd>Enter</kbd> |
 | Copy selected reply blocks as Markdown | <kbd>⌘</kbd><kbd>C</kbd> |
 | Interrupt running command in Terminal card | <kbd>⌃</kbd><kbd>C</kbd> |
 | Open link from a Doc card in your default browser | <kbd>⌘</kbd> + click |
@@ -47,6 +79,7 @@ Every agent thread connects automatically to Codeboard's local Streamable HTTP M
   - `thread_read` — read paginated messages from another thread card
   - `card_create` — create a `doc` (saved to `.codeboard/files/<title>.md`) or `html` widget (`.codeboard/elements/<id>/index.html`) as a `subcard` or `main` card
   - `card_update` — update an existing `doc` or `html` card in place
+  - `card_delete` — remove a card by ID and keep its backing files. Running work on that card stops. Ordinary subcards move up one level and locked subcards close with the card.
   - `file_read` — extract readable text from source files, `.docx`, `.xlsx`, `.pdf`, and `.pptx`
 - **Live browsers:**
   - `browser_list` — list open browser cards, URLs, error counts, and agent-control state
@@ -56,6 +89,21 @@ Every agent thread connects automatically to Codeboard's local Streamable HTTP M
   - `browser_open` — open a new desktop or mobile browser card on the canvas
 - **Mobile devices:**
   - Threads referencing a Device card automatically receive an `agent_device` stdio MCP server (via `agent-device`) pinned to that iOS Simulator or Android Emulator.
+
+## Embedding live cards in widgets
+
+In an HTML card, open **Code**, place the caret and choose **Insert card…**. Select a new document, a new chat or an existing card, then **Save & run**. The same markup works in inline `widget` replies.
+
+```html
+<codeboard-card kind="doc" key="notes" title="Notes" style="height:220px">Initial text</codeboard-card>
+<codeboard-card kind="thread" key="chat" title="Discuss" style="height:420px"></codeboard-card>
+```
+
+A stable key creates one real subcard. The title and initial text apply only on creation. Rerunning the widget keeps edits, conversations and drafts. Removing a slot leaves the card accessible from the board tree. Use a new key to replace a deleted card.
+
+Use `<codeboard-card card-id="CARD_ID"></codeboard-card>` for an existing card. Its single live view moves into the slot and returns to its usual placement when the slot is removed. A card can appear in one slot at a time. HTML cards, locked panels and circular layouts are excluded. Slots follow CSS layout and scrolling. The widget receives no access to the embedded editor or chat DOM.
+
+For dynamic layouts, `codeboard.embedCard(container, { kind: 'doc', key: 'notes', title: 'Notes', text: 'Initial text' })` or `codeboard.embedCard(container, cardId)` appends and returns the slot element.
 
 ## HTML widget API (`window.codeboard`)
 
@@ -75,7 +123,7 @@ Custom HTML widgets live in `.codeboard/elements/<id>/index.html`. They render i
 - **Electron renderer:** Runs with `sandbox: true`, `contextIsolation: true`, and `nodeIntegration: false`. External navigation in the main window is blocked.
 - **Local MCP server:** Binds strictly to `127.0.0.1` on an ephemeral port and requires `Authorization: Bearer <token>` (using per-thread tokens plus a launch token).
 - **Widget execution boundary:** Widgets run without confirmation prompts, so only open or create widgets you trust. `exec` spawns binaries directly with `shell: false` (60s timeout; shell metacharacters in string commands are rejected), but subprocesses still run with your full OS user permissions and can read or modify files outside the project (including `.git`). The separate `fs` helper resolves symlinks, confines paths to the project folder, and blocks writes/mkdir/deletes inside `.git`. `fetch` restricts requests to `http://` and `https://` with a 2 MB response cap; optional per-project widget secrets configured in **Settings → Secrets** are encrypted via the macOS Keychain (`safeStorage`) when available and substituted via `{{secret:NAME}}` only when the destination hostname (including redirects) matches the secret's bound host. Because `board.json` is gitignored, `.codeboard/elements/` files in a cloned repository do not run automatically unless referenced by a card on your board.
-- **Browser cards:** Agents can inspect and drive `localhost` URLs automatically; external sites remain blocked until you opt in with **Allow agent**, and **Take over** pauses agent control at any time.
+- **Browser cards:** Cards share a persistent browser session. If a site blocks embedded sign-in, use **Open in default browser** on the site before starting sign-in. That session stays in the default browser. Agents can inspect and drive `localhost` URLs automatically; external sites remain blocked until you opt in with **Allow agent**, and **Take over** pauses agent control at any time.
 - **Network and updates:** Codeboard sends no analytics or telemetry. The only automatic internet requests the app itself makes are checking for and downloading updates from GitHub Releases via `electron-updater` (agent CLIs, device tooling on localhost, browser/media cards, and widgets make their own requests).
 
 ### Git storage

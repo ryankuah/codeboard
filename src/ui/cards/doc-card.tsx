@@ -29,10 +29,9 @@ function docImageUrl(projectId: string, codebasePath: string | undefined, docAbs
 }
 
 function DocShell({ card, active, onAsk, children }: Pick<CardBodyProps, 'card' | 'active' | 'onAsk'> & { children: React.ReactNode }) {
-  const scrollCls = `nodrag${active ? ' nowheel' : ''}`
   return (
     <article
-      className={`rf-doc-preview${active ? ' editable' : ''} ${scrollCls}`}
+      className={`rf-doc-preview${active ? ' editable' : ''} nodrag nowheel`}
       aria-label={card.title}
       onContextMenu={(e) => {
         e.preventDefault()

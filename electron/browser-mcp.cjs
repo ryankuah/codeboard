@@ -1,5 +1,5 @@
 // Unified local Streamable HTTP MCP server exposing Codeboard board cards, threads,
-// card creation/editing, and live browser cards to Claude Agent SDK & Codex app-server.
+// card creation/editing/deletion, and live browser cards to Claude Agent SDK & Codex app-server.
 // Binds strictly to 127.0.0.1 with per-thread Bearer tokens (plus a default launch token).
 const crypto = require('node:crypto')
 const http = require('node:http')
@@ -8,10 +8,11 @@ const path = require('node:path')
 const MAX_BODY_BYTES = 1024 * 1024
 
 const MCP_INSTRUCTIONS =
-  'You are working inside Codeboard, a canvas of cards. Use board_list, card_read, thread_read, card_create, card_update, file_read, and browser_* tools when the user refers to board cards or asks to create or update documents or interactive HTML panels. ' +
+  'You are working inside Codeboard, a canvas of cards. Use board_list, card_read, thread_read, card_create, card_update, card_delete, file_read, and browser_* tools when the user refers to board cards or asks to create or update documents or interactive HTML panels. ' +
+  'Other threads can edit the same files concurrently. Re-read files before writing, preserve other changes, and verify your edits afterward. If edits conflict, reconcile them against the latest version. ' +
   'When the user asks for an app, tool or dashboard, create it with card_create placement "board" so it gets its own card next to this thread. ' +
   'Run dev servers, watchers, long builds or test runs, and anything the user should see or interact with, in a terminal card (terminal_open, then terminal_run / terminal_read) instead of in the background; quick one-off commands can stay in your own shell. ' +
-  'Every card tool result has a "link"; to point the user at a card in your reply, write a Markdown link to it, e.g. [Dev server](codeboard://card/<id>). ' +
+  'Use a card result\'s "link" to point the user at a card in your reply with a Markdown link, e.g. [Dev server](codeboard://card/<id>). ' +
   'To hand work to another agent or model, use delegate_task (call orchestrator_capabilities first to see the providers and models); for work on your own provider and model, use your native subagent tool instead. ' +
   'Delegated tasks run on their own: completion wakes this thread with a message, so do not wait on them or poll task_status; carry on or end your turn. Cancel tasks you no longer need with task_cancel. ' +
   'If you are a delegated task yourself, do your task and do not delegate further unless your task says to.'
@@ -26,6 +27,7 @@ const NEAR_SCHEMA = { type: 'string', description: 'With placement "board": a ca
 
 const HTML_PANEL_API_DOC =
   'For kind="html", write a self-contained HTML snippet (HTML + <style> + <script>). It is saved to .codeboard/elements/<id>/index.html and runs in a sandboxed frame. ' +
+  'Embed live, editable cards inside HTML with <codeboard-card kind="doc" key="notes" title="Notes">Initial text</codeboard-card> or <codeboard-card kind="thread" key="chat"></codeboard-card>. Keep keys stable across edits. Use <codeboard-card card-id="ID"></codeboard-card> for an existing non-HTML card (temporarily moves its single view into the widget). Set heights in CSS. ' +
   'Theme CSS vars: --background, --card, --foreground, --muted, --muted-foreground, --border, --primary, --primary-foreground, --accent, --destructive, --warning, --success, --info, --radius, --font-sans, --font-mono, --chart-1..--chart-6. ' +
   'window.codeboard (all async calls return Promises; widgets are always allowed, no prompts): ' +
   'exec(command, args[]) runs a program in the project folder with an argv array, no shell, and resolves {code, stdout, stderr, durationMs}; ' +
@@ -143,17 +145,19 @@ const TOOLS = [
       'In a project with a folder, a doc is saved as a Markdown file in .codeboard/files/<title>.md and the result gives its path; later edits can go straight to that file with your own tools. ' +
       'placement "subcard" (default) attaches it to the thread and opens it in the thread\'s side panel; "board" gives it its own card on the board beside the thread (use it for apps, tools and dashboards). ' +
       'The result includes the card id and a "link" (codeboard://card/<id>) you can use in a Markdown link in your reply. ' +
+      'To show a file you made (a spreadsheet, Word doc, slides, PDF, code…), pass `file` instead of kind and content: it opens as a card backed by that file, in the viewer for its format. ' +
       HTML_PANEL_API_DOC,
     inputSchema: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['doc', 'html'], description: 'Card kind to create.' },
+        kind: { type: 'string', enum: ['doc', 'html'], description: 'Card kind to create (not needed with file).' },
         title: { type: 'string', description: 'Concise card title.' },
         content: { type: 'string', description: 'Markdown for doc (HTML is converted to Markdown); complete HTML/CSS/JS snippet for html.' },
+        file: { type: 'string', description: 'Open an existing file as the card instead: absolute, or relative to the project folder.' },
         placement: PLACEMENT_SCHEMA,
         near: NEAR_SCHEMA,
       },
-      required: ['kind', 'title', 'content'],
+      required: ['title'],
       additionalProperties: false,
     },
   },
@@ -185,6 +189,18 @@ const TOOLS = [
         title: { type: 'string', description: 'Optional updated title.' },
         content: { type: 'string', description: 'Complete updated content (Markdown for doc, HTML is converted; full HTML for html).' },
       },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'card_delete',
+    description:
+      'Delete one card by id when the user asks to remove it. Backing files stay on disk. Ordinary subcards move up one level, locked subcards are removed, and running work on the deleted card stops.',
+    annotations: { destructiveHint: true, readOnlyHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', minLength: 1, description: 'Exact card id from board_list.' } },
       required: ['id'],
       additionalProperties: false,
     },
@@ -421,7 +437,7 @@ function createBrowserMcpServer(browserOps, extra = {}) {
     }
 
     // ─── Board & Card MCP Tools ──────────────────────────────────────────────
-    if (name === 'board_list' || name === 'card_read' || name === 'thread_read' || name === 'card_create' || name === 'card_update') {
+    if (name === 'board_list' || name === 'card_read' || name === 'thread_read' || name === 'card_create' || name === 'card_update' || name === 'card_delete') {
       if (!boardBridge) throw new Error('Board MCP bridge is not connected.')
       const value = await boardBridge.call({
         op: name,

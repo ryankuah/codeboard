@@ -96,8 +96,430 @@ async function boardWhere(pred, what) {
 async function send(scope, text) {
   const box = scope.getByLabel('Message', { exact: true })
   if (!(await box.count())) await scope.locator('.rf-card-title').first().click()
-  await box.fill(text)
+  if (await box.locator('.ref-pill').count()) {
+    await box.press('Control+End')
+    await page.keyboard.insertText(text)
+  } else await box.fill(text)
   await box.press('Enter')
+}
+
+// Deselecting a focused card can animate back to the previous board view. Wait for that
+// move to finish before positioning the pointer and measuring whether the wheel moves the board.
+async function centerInactive(card) {
+  await pane().click({ position: await emptyPanePoint({ x: 40, y: 60 }) })
+  await page.locator('.rf-board.is-moving').waitFor({ state: 'hidden' })
+  const id = await card.getAttribute('data-frame-id')
+  await page.evaluate(id => window.__codeboardCamera.fit([id], { padding: 90, maxZoom: 0.8, top: 70 }), id)
+  await settle()
+  assert.equal(await card.getAttribute('data-active'), null)
+}
+
+// Select a substring in the document that owns the node, including sandboxed widget frames.
+// The context click itself goes through Chromium so the viewer and board both see the real event.
+async function rightClickPassage(locator, text, frame) {
+  const position = await locator.evaluate((el, text) => {
+    const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+    for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+      const start = node.data.indexOf(text)
+      if (start < 0) continue
+      const range = document.createRange()
+      range.setStart(node, start)
+      range.setEnd(node, start + text.length)
+      getSelection().removeAllRanges()
+      getSelection().addRange(range)
+      const box = el.getBoundingClientRect()
+      const r = range.getClientRects()[0]
+      return { x: (r.left + r.width / 2 - box.left), y: (r.top + r.height / 2 - box.top), w: box.width, h: box.height }
+    }
+    throw new Error('missing selection: ' + text)
+  }, text)
+  if (frame) {
+    // Playwright reports child frame coordinates before the board's scale transform.
+    const outer = await frame.boundingBox()
+    const point = await locator.evaluate((el, pos) => {
+      const r = el.getBoundingClientRect()
+      return { x: (r.left + pos.x) / innerWidth, y: (r.top + pos.y) / innerHeight }
+    }, position)
+    await page.mouse.click(outer.x + point.x * outer.width, outer.y + point.y * outer.height, { button: 'right' })
+    return
+  }
+  const bounds = await locator.boundingBox()
+  await page.mouse.click(bounds.x + position.x * bounds.width / position.w, bounds.y + position.y * bounds.height / position.h, { button: 'right' })
+}
+
+async function expectSelectionFork(source, quote) {
+  const sourceId = await source.getAttribute('data-frame-id')
+  const b = await boardWhere(b => {
+    const childId = cardOfBoard(b, sourceId)?.activeChildId
+    return childId && cardOfBoard(b, childId)?.props?.forkOf?.quote === quote
+  }, 'fork of ' + quote)
+  const child = cardOfBoard(b, cardOfBoard(b, sourceId).activeChildId)
+  assert.deepEqual(child.props.messages, [], 'right-click does not send a message')
+  assert.equal(child.parentId, sourceId)
+  const fork = cardById(child.id)
+  await fork.locator('.message-editor:focus').waitFor()
+  assert.equal(await fork.locator('.fork-selection').textContent(), quote)
+  return fork
+}
+
+async function checkWidgetEmbeds() {
+  await addFromMenu(220, 150, 'HTML')
+  const widget = page.locator('.rf-card.kind-html[data-active="true"]').first()
+  await widget.waitFor()
+  const id = await widget.getAttribute('data-frame-id')
+  const html = cardById(id)
+  const code = html.getByRole('button', { name: 'Show HTML code' })
+  const save = html.getByRole('button', { name: /Save & run/ })
+  await code.click()
+  const source = html.getByLabel('HTML element source')
+  await source.fill('<h3>Workspace</h3>')
+  await source.press('Control+End')
+  await html.getByLabel('Insert card').selectOption('doc')
+  await source.getByText(/codeboard-card/).first().waitFor()
+  await source.fill(`<style>codeboard-card {height:180px} codeboard-card[kind=thread] {height:260px;margin-top:12px}</style>
+    <codeboard-card key="notes" kind="doc" title="Notes">Original notes</codeboard-card>
+    <div id="chat"></div><script>codeboard.embedCard(document.querySelector('#chat'), {key:'chat',kind:'thread'})</script>`)
+  await save.click()
+  const embedded = page.locator(`[data-embedded="${id}"]`)
+  const doc = embedded.locator('.rf-card.kind-doc')
+  const chat = embedded.locator('.rf-card.kind-thread')
+  await doc.getByText('Original notes').first().waitFor()
+  await chat.waitFor()
+  await settle()
+  await shot('embedded-workspace')
+  const docId = await doc.getAttribute('data-frame-id')
+  const chatId = await chat.getAttribute('data-frame-id')
+  await doc.getByText('Original notes').first().click()
+  await doc.getByLabel('Document text').fill('Edited inside the widget')
+  await chat.getByLabel('Message', { exact: true }).click()
+  await send(chat, 'Embedded chat request')
+  await chat.locator('.msg.agent').waitFor()
+  await idle()
+  await chat.getByLabel('Message', { exact: true }).fill('Persistent draft')
+  await html.locator('.rf-card-head').first().click()
+  await code.click()
+  await embedded.first().waitFor({ state: 'detached' })
+  await save.click()
+  await doc.getByText('Edited inside the widget').first().waitFor()
+  assert.equal(await doc.getAttribute('data-frame-id'), docId)
+  assert.equal(await chat.getAttribute('data-frame-id'), chatId)
+  assert.equal(await chat.getByLabel('Message', { exact: true }).innerText(), 'Persistent draft')
+  assert.equal(await chat.locator('.msg.agent').count(), 1)
+  const board = await boardWhere(b => cardOfBoard(b, chatId)?.props.draft?.text === 'Persistent draft', 'saved embedded draft')
+  assert.equal(board.cards.filter(c => c.parentId === id).length, 2)
+  await shot('embedded-edits')
+  // An existing card returns to its normal placement when the widget stops displaying it.
+  await code.click()
+  await source.fill(`<div style="height:650px">Scroll down</div><codeboard-card card-id="${chatId}"></codeboard-card>`)
+  await save.click()
+  const frame = html.frameLocator('iframe.el-iframe')
+  await frame.getByText('Scroll down').waitFor()
+  await settle()
+  await chat.waitFor({ state: 'hidden' })
+  await frame.locator('body').evaluate(() => window.scrollTo(0, 9999))
+  await chat.waitFor()
+  assert.equal(await chat.getAttribute('data-frame-id'), chatId)
+  assert.equal(await chat.getByLabel('Message', { exact: true }).innerText(), 'Persistent draft')
+  await shot('embedded-scrolled')
+  const inline = await rightClickNewThread(240, 140, 'test inline embed')
+  const inlineId = await inline.getAttribute('data-frame-id')
+  await idle()
+  const note = page.locator(`[data-embedded="${inlineId}"] .rf-card.kind-doc`)
+  await note.getByText('Inline notes').first().waitFor()
+  await settle()
+  await note.getByText('Inline notes').first().click()
+  await note.getByLabel('Document text').fill('Edited inline')
+  await shot('embedded-inline')
+}
+
+async function checkProviderPanel() {
+  const chat = await rightClickNewThread(240, 140)
+  await settle(450)
+  const trigger = chat.getByRole('button', { name: 'Model selector' })
+  const panel = page.getByRole('dialog', { name: 'Model selector' })
+  const window = await app.browserWindow(page)
+  const original = await window.evaluate(win => win.getBounds())
+  async function place(x, y) {
+    await trigger.evaluate((button, { x, y }) => {
+      const cam = globalThis.__codeboardCamera
+      const vp = cam.get()
+      const r = button.getBoundingClientRect()
+      cam.set({ ...vp, x: vp.x + x - r.right, y: vp.y + y - r.top - r.height / 2 })
+    }, { x, y })
+    await settle(160)
+  }
+  async function checkBounds() {
+    const bounds = await panel.evaluate(el => {
+      const r = el.getBoundingClientRect()
+      const controls = ['.model-search', '.model-thinking-head', '.model-panel-footer']
+      return {
+        margins: [r.left, r.top, innerWidth - r.right, innerHeight - r.bottom],
+        fits: controls.every(selector => {
+          const rect = el.querySelector(selector).getBoundingClientRect()
+          return rect.top >= r.top && rect.bottom <= r.bottom && rect.height > 0
+        }),
+      }
+    })
+    assert.ok(bounds.margins.every(n => n >= 11), JSON.stringify(bounds))
+    assert.ok(bounds.fits, 'model search, thinking header and footer remain visible')
+  }
+  try {
+    await page.evaluate(() => globalThis.__codeboardCamera.set({ x: 50, y: 20, zoom: 0.55 }))
+    await settle(200)
+    await place(880, 340)
+    await trigger.click()
+    await panel.waitFor()
+    await checkBounds()
+    await shot('provider-panel')
+    await window.evaluate(win => win.setSize(840, 630))
+    await settle(300)
+    await checkBounds()
+    await place(450, 315)
+    await checkBounds()
+    // Exercise a catalog taller than either side of this window, even with the small fake provider.
+    const models = panel.getByRole('listbox', { name: 'Models' })
+    await models.evaluate(list => {
+      const row = list.querySelector('.model-row')
+      for (let i = 0; i < 20; i++) list.append(row.cloneNode(true))
+      list.scrollTop = list.scrollHeight
+    })
+    assert.ok(await models.evaluate(list => list.scrollTop > 0), 'long model catalog scrolls inside the panel')
+    await checkBounds()
+    await shot('provider-panel-compact')
+    const high = panel.getByRole('radio', { name: 'High', exact: true })
+    await high.click()
+    await panel.waitFor({ state: 'hidden' })
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+    await trigger.click()
+    assert.equal(await high.getAttribute('aria-checked'), 'true')
+    await place(810, 90)
+    await checkBounds()
+    assert.ok((await panel.boundingBox()).y > (await trigger.boundingBox()).y)
+    await place(810, 570)
+    await checkBounds()
+    const rect = await panel.boundingBox()
+    assert.ok(rect.y + rect.height < (await trigger.boundingBox()).y)
+    await high.press('Enter')
+    await panel.waitFor({ state: 'hidden' })
+  } finally {
+    await window.evaluate((win, bounds) => win.setBounds(bounds), original)
+  }
+}
+
+async function checkSlashCommands() {
+  const dir = join(repoPath, '.agents', 'skills', 'fixture')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'SKILL.md'), '---\nname: test-skill\ndescription: Inspect a test fixture\n---\nRead the fixture.')
+  const chat = await rightClickNewThread(240, 140, 'Ordinary first message')
+  const id = await chat.getAttribute('data-frame-id')
+  await idle()
+  await settle()
+  const box = chat.getByLabel('Message', { exact: true })
+  const list = page.getByRole('listbox', { name: 'Chat commands' })
+  await box.fill('/')
+  await list.waitFor()
+  await shot('slash-commands')
+  await box.press('Escape')
+  await list.waitFor({ state: 'hidden' })
+  await box.fill('/sk')
+  await box.press('Tab')
+  await list.getByText('/test-skill').click()
+  await page.keyboard.insertText('check it')
+  await box.press('Enter')
+  const before = await boardWhere(b => cardOfBoard(b, id)?.props.messages.length === 4, 'skill request')
+  const props = cardOfBoard(before, id).props
+  assert.equal(props.messages[2].text, '/skill test-skill check it')
+  assert.equal(props.messages[2].skillPaths[0], join(dir, 'SKILL.md'))
+  await idle()
+  await send(chat, '/history')
+  await boardWhere(b => cardOfBoard(b, id)?.props.hideWorkHistory, 'hidden history')
+  await send(chat, '/clear')
+  const dialog = page.getByRole('dialog').filter({ hasText: 'Clear thread history?' })
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  assert.equal(await chat.locator('.msg.agent').count(), 2)
+  await send(chat, '/clear')
+  await dialog.getByRole('button', { name: 'Clear history' }).click()
+  await boardWhere(b => cardOfBoard(b, id)?.props.messages.length === 0, 'cleared history')
+  await send(chat, 'Fresh chat')
+  await idle()
+  const after = await boardWhere(b => cardOfBoard(b, id)?.props.messages.length === 2 && cardOfBoard(b, id).props.agentThread, 'new session')
+  assert.notEqual(cardOfBoard(after, id).props.agentThread, props.agentThread)
+  await send(chat, '/attach')
+  await chat.getByRole('menu', { name: 'Reference elements' }).waitFor()
+  await box.press('Escape')
+  await box.click()
+  await send(chat, 'ask question')
+  await chat.getByText('Which styling system should we use?').waitFor()
+  await send(chat, '/clear')
+  assert.equal(await dialog.count(), 0)
+  await send(chat, '/stop')
+  await chat.getByText('Stopped.', { exact: true }).waitFor()
+  await send(chat, '/fork')
+  const fork = page.locator('.rf-thread-card.is-fork[data-active="true"]').first()
+  await fork.locator('.rf-fork-quote').waitFor()
+  await send(fork, '/test-skill from fork')
+  await idle()
+  const forkId = await fork.getAttribute('data-frame-id')
+  await boardWhere(b => cardOfBoard(b, forkId)?.props.messages[0]?.skillPaths?.[0] === join(dir, 'SKILL.md'), 'fork skill')
+  await send(fork, '/new')
+  const fresh = page.locator('.rf-thread-card[data-active="true"]:not(.is-fork)').first()
+  await fresh.waitFor()
+  assert.notEqual(await fresh.getAttribute('data-frame-id'), id)
+  assert.equal(await fresh.locator('.msg').count(), 0)
+}
+
+async function checkSelectionForks() {
+  const chat = await rightClickNewThread(160, 160, 'Explain these selected words please')
+  await idle()
+  await settle()
+  await rightClickPassage(chat.locator('.msg.user p'), 'selected words')
+  const fork = await expectSelectionFork(chat, 'selected words')
+  await send(fork, 'Explain')
+  await idle()
+  await fork.locator('.msg.agent').filter({ hasText: 'About “selected words”' }).waitFor()
+  await settle()
+  await rightClickPassage(fork.locator('.msg.agent .msg-body'), 'Smallest change first')
+  await expectSelectionFork(fork, 'Smallest change first')
+  await shot('nested-selection')
+
+  await addFromMenu(220, 150, 'HTML')
+  const widget = page.locator('.rf-card.kind-html[data-active="true"]').first()
+  await widget.waitFor()
+  const html = cardById(await widget.getAttribute('data-frame-id'))
+  await html.getByRole('button', { name: 'Show HTML code' }).click()
+  await html.getByLabel('HTML element source').fill('<p id="passage">Before **literal text** after</p>')
+  await html.getByRole('button', { name: /Save & run/ }).click()
+  const passage = html.frameLocator('iframe.el-iframe').locator('#passage')
+  await passage.waitFor()
+  await settle()
+  await rightClickPassage(passage, '**literal text**', html.locator('iframe.el-iframe'))
+  const widgetFork = await expectSelectionFork(html, '**literal text**')
+  await shot('widget-selection')
+  await send(widgetFork, 'test inline selection')
+  await idle()
+  const inline = widgetFork.locator('.live-widget-frame')
+  const content = inline.contentFrame().locator('p')
+  await content.waitFor()
+  await settle()
+  await rightClickPassage(content, 'inline passage', inline)
+  await expectSelectionFork(widgetFork, 'inline passage')
+}
+
+async function checkCardScrolling(chat) {
+  const camera = () => page.evaluate(() => window.__codeboardCamera.get())
+  const wheelOver = async (locator, dx, dy) => {
+    const bounds = await locator.boundingBox()
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+    await page.mouse.wheel(dx, dy)
+    await settle(300)
+  }
+  const top = (locator) => locator.evaluate(el => el.scrollTop)
+  await send(chat, 'Check wrapping https://example.com/?tracking=' + 'x'.repeat(420))
+  const body = chat.locator('.chat-scroll')
+  await body.locator('.msg.agent').last().locator('pre').waitFor()
+  await idle()
+  await centerInactive(chat)
+  assert.ok(await chat.getByLabel('Message', { exact: true }).isVisible(), 'empty composer remains visible when deselected')
+  assert.ok(await chat.getByRole('button', { name: 'Send', exact: true }).isVisible())
+  const cardHeight = (await chat.boundingBox()).height
+  await body.evaluate(el => { el.scrollTop = el.scrollHeight })
+  const before = await camera()
+  const end = await top(body)
+  await wheelOver(body, 0, -250)
+  assert.ok(await top(body) < end, 'inactive chat scrolls without selection')
+  await wheelOver(body, 200, 0)
+  assert.equal(await body.evaluate(el => el.scrollLeft), 0)
+  assert.deepEqual(await camera(), before)
+  assert.equal(await chat.getAttribute('data-active'), null)
+  const checkWidths = async () => {
+    const overflow = await body.evaluate(el => [el, ...el.querySelectorAll('.msg.user, .msg.user p, .rich-table-wrap, pre, .rich-body')]
+      .filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className || node.tagName))
+    assert.deepEqual(overflow, [], 'thread content fits within its container')
+  }
+  await checkWidths()
+  await body.locator('.msg.user').last().evaluate(el => el.scrollIntoView({ block: 'start' }))
+  await shot('wrapped-thread')
+  await chat.locator('.rf-card-head').click({ position: { x: 12, y: 12 } })
+  await settle()
+  assert.equal(await chat.getAttribute('data-active'), 'true')
+  assert.equal((await chat.boundingBox()).height, cardHeight, 'selecting a chat does not resize it')
+  await checkWidths()
+
+  const path = join(repoPath, 'scroll-test.md')
+  await writeFile(path, 'Scrollable document.\n\n'.repeat(100))
+  await app.evaluate(({ dialog }, p) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] }) }, path)
+  await addFromMenu(250, 180, 'Open file')
+  const board = await boardWhere(b => b.cards.some(c => c.props?.file === 'scroll-test.md'), 'long document')
+  const doc = cardById(board.cards.find(c => c.props?.file === 'scroll-test.md').id)
+  const preview = doc.locator('.rf-doc-preview')
+  await preview.waitFor()
+  await centerInactive(doc)
+  const docView = await camera()
+  await wheelOver(preview, 0, 230)
+  const docTop = await top(preview)
+  assert.ok(docTop > 0, 'inactive document scrolls')
+  assert.equal(await doc.getAttribute('data-active'), null)
+  assert.deepEqual(await camera(), docView)
+
+  // Dispatch synchronously so both events belong to the same gesture even on a slow machine.
+  await body.evaluate(el => { el.scrollTop = 0 })
+  await page.evaluate(ids => {
+    for (const id of ids) document.querySelector('[data-frame-id="' + id + '"] .rf-card-head')
+      .dispatchEvent(new WheelEvent('wheel', { deltaY: 80, bubbles: true, cancelable: true }))
+  }, [await chat.getAttribute('data-frame-id'), await doc.getAttribute('data-frame-id')])
+  assert.equal(await top(body), 160, 'both wheel events scroll the first card')
+  assert.equal(await top(preview), docTop)
+}
+
+async function checkCardDeletion(chat) {
+  const threadId = await chat.getAttribute('data-frame-id')
+  await send(chat, 'test card deletion')
+  await idle()
+  const saved = await boardWhere((x) => cardOfBoard(x, threadId)?.props.messages.at(-2)?.text === 'test card deletion' &&
+    cardOfBoard(x, threadId)?.props.messages.at(-1)?.text, 'card deletion reply')
+  const result = JSON.parse(cardOfBoard(saved, threadId).props.messages.at(-1).text)
+  assert.equal((await readFile(result.file, 'utf8')).trim(), 'Keep this file.')
+  assert.match(await readFile(join(repoPath, '.codeboard', 'elements', result.widgetId, 'index.html'), 'utf8'), /Keep this widget/)
+  assert.ok(!saved.cards.some((c) => c.id === result.widgetId || c.title === 'Temporary note'))
+}
+
+async function checkWorkHistory(chat) {
+  // Live and settled work history. Group by MCP server, method, then individual call.
+  await send(chat, 'ask question with tools')
+  const working = chat.locator('.msg.agent.running')
+  const server = working.locator('.trace-server')
+  const question = working.getByText('Which styling system should we use?')
+  await question.waitFor()
+  await server.getByText('24 calls').waitFor()
+  await server.getByText('1 failed').waitFor()
+  assert.equal(await server.locator('.trace-method').count(), 0)
+  await server.locator('.trace-line').first().click()
+  assert.equal(await server.locator('.trace-method').count(), 3)
+  assert.equal(await server.getByText('8 calls').count(), 3)
+  await shot('grouped-tools')
+  const snapshots = server.locator('.trace-method').filter({ hasText: 'snapshot' })
+  await snapshots.locator('.trace-line').first().click()
+  await snapshots.getByText('Step 4', { exact: true }).click()
+  await snapshots.getByText('Result from tab 4').waitFor()
+  await shot('tool-details')
+  await working.locator('.trace-turn-header').click()
+  assert.equal(await working.locator('.trace-work-list, .tasks-bar').count(), 0)
+  await working.getByText('I checked the pages.').waitFor()
+  await chat.getByRole('button', { name: 'Collapse work history' }).click()
+  assert.equal(await chat.locator('.trace-turn-header').count(), 0)
+  assert.equal(await working.locator('.msg-working:last-child').innerText(), 'Waiting for input')
+  await question.waitFor()
+  await working.getByText('Submit answer').click()
+  await idle()
+  await chat.locator('.msg.agent').last().getByText(/proceeding with/).waitFor()
+  assert.equal(await chat.locator('.trace-turn-header').count(), 0)
+  await chat.getByRole('button', { name: 'Show work history' }).click()
+  const settled = chat.locator('.msg.agent').last()
+  assert.equal(await settled.locator('.trace-work-list').count(), 0)
+  await settled.locator('.trace-turn-header').click()
+  await settled.getByText('24 calls').waitFor()
+  await settled.locator('.trace-turn-header').click()
+  assert.equal(await settled.locator('.trace-work-list, .tasks-bar').count(), 0)
 }
 
 async function dragCardToThread(fromId, toThreadId, { fromRight = true } = {}) {
@@ -201,11 +623,13 @@ async function addFromMenu(x, y, label) {
 }
 
 async function rightClickNewThread(x, y, text) {
-  const before = await page.locator('.rf-thread-card').count()
+  const before = await page.locator('.rf-thread-card').evaluateAll((els) => els.map((el) => el.dataset.frameId))
   await addFromMenu(x, y, 'Thread')
-  await page.waitForFunction((n) => document.querySelectorAll('.rf-thread-card').length > n, before)
-  const card = page.locator('.rf-thread-card[data-active="true"]')
-  await card.waitFor()
+  const created = await page.waitForFunction((ids) => {
+    const card = document.querySelector('.rf-thread-card[data-active="true"]')
+    return card && !ids.includes(card.dataset.frameId) && card.querySelector('.message-editor:focus') && card.dataset.frameId
+  }, before)
+  const card = cardById(await created.jsonValue())
   if (text) {
     const box = card.getByLabel('Message', { exact: true })
     await box.fill(text)
@@ -285,9 +709,25 @@ try {
 
   const replyEl = cardById(mainId).locator('.msg.agent .msg-body').first()
   await replyEl.click({ button: 'right' })
-  const forkInput = page.getByLabel('Fork message')
+  const forkInput = page.locator('.rf-thread-card.is-fork .message-editor:focus')
   await forkInput.waitFor()
+  const fork = page.locator('.rf-thread-card.is-fork').first()
+  const forkId = await fork.getAttribute('data-frame-id')
+  const scrollCap = (el) => el.locator('.chat-scroll').evaluate((node) => getComputedStyle(node).maxHeight)
+  assert.equal(await scrollCap(fork), await scrollCap(mainThread))
+  await fork.locator('.rf-fork-quote').waitFor()
   await forkInput.fill('Explain the arc')
+  await forkInput.press('Shift+Enter')
+  await page.keyboard.insertText('Use this ')
+  await fork.getByRole('button', { name: 'Add reference' }).click()
+  await fork.locator('.ref-picker').getByText('How does the toss work?', { exact: true }).click()
+  await forkInput.locator('.ref-pill').waitFor()
+  await forkInput.press('Escape')
+  await boardWhere((x) => cardOfBoard(x, forkId)?.props.draft?.refs?.[0]?.id === mainId, 'first fork draft saved')
+  await cardById(mainId).locator('.fork-chip').first().click()
+  await forkInput.waitFor()
+  assert.match(await forkInput.textContent(), /^Explain the arc\nUse this How does the toss work/)
+  await shot('fork-draft')
   await forkInput.press('Enter')
   await idle()
   await settle()
@@ -298,11 +738,34 @@ try {
   assert.equal(b.cards.find((c) => c.id === mainId).sidebarOpen, true, 'parent sidebar opened on fork')
   assert.equal(await page.locator('.react-flow__edge').count(), 0, 'still zero relationship lines on the board')
 
+  assert.equal(forkCardData.props.messages[0].refs[0].id, mainId)
+  assert.equal(forkCardData.props.messages[0].refs[0].offset, 'Explain the arc\nUse this '.length)
+  // Both threads reach their own request before either receives an answer.
+  await send(fork, 'ask question')
+  await fork.locator('.trace-request-card.question').waitFor()
+  await send(mainThread, 'ask question')
+  await mainThread.locator('.trace-request-card.question').waitFor({ timeout: 6000 })
+  await page.evaluate(id => window.__codeboardCamera.fit([id], { padding: 65, maxZoom: 0.8, top: 70 }), mainId)
+  await settle(250)
+  await shot('parallel-questions')
+  await mainThread.getByRole('button', { name: 'Stop working' }).click()
+  await mainThread.getByText('Stopped.', { exact: true }).waitFor()
+  assert.equal(await mainThread.locator('.msg-working').count(), 0)
+  assert.ok(await fork.locator('.msg-working .spin').isVisible())
+  await fork.locator('.msg.running .trace-request-card.question').getByText('Submit answer').click()
+  await idle()
+  await fork.locator('.msg.agent').last().getByText(/proceeding with/).waitFor()
   // Clicking empty board deselects, but the side panel (with its tab row) MUST stay open!
   await pane().click({ position: { x: 40, y: 40 } })
   await settle(200)
   const panelTabs = () => cardById(forkCardData.id).locator('.panel-tabs')
   assert.equal(await panelTabs().isVisible(), true, 'side panel does not auto-close on deselect')
+  for (const thread of [mainThread, fork]) {
+    assert.equal(await thread.getAttribute('data-active'), null)
+    assert.ok(await thread.getByLabel('Message', { exact: true }).isVisible())
+    assert.ok(await thread.getByRole('button', { name: 'Add reference' }).isVisible())
+    assert.equal(await thread.locator('.msg-working').count(), 0)
+  }
   assert.equal(await panelTabs().getByRole('tab', { name: forkCardData.title }).getAttribute('aria-selected'), 'true')
 
   // Stamp DOM identity on the fork card before toggling sidebar closed & back open, and before promoting.
@@ -337,6 +800,7 @@ try {
     return document.querySelector(`.rf-card[data-frame-id="${fid}"]`) === window.__forkDomRef
   }, forkCardData.id)
   assert.equal(promotePreserved, true, 'promoting fork onto board does not unmount/remount it')
+  assert.equal(await scrollCap(fork), await scrollCap(mainThread))
   await shot('promoted-fork')
 
   // 4. A fresh thread writes a Doc card through the card_create MCP tool → it becomes an attached subcard of that thread.
@@ -402,7 +866,12 @@ try {
   assert.equal(placedSameDom, true, 'placing a picked-up card keeps exact same DOM node')
 
   // 7. Browser card + attached Terminal child: run a real shell command & verify zero unmount on sidebar toggle!
-  const srv = http.createServer((_req, res) => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/test-sign-in') {
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'test_session=active; Path=/; SameSite=Lax' })
+      res.end('<script>window.opener.postMessage("signed-in", location.origin); window.close()</script>')
+      return
+    }
     res.writeHead(200, { 'Content-Type': 'text/html' })
     res.end('<html><head><title>Dev Preview</title></head><body><h1>Hello Localhost</h1><div style="height:4000px"></div></body></html>')
   })
@@ -418,6 +887,14 @@ try {
     const brData = b.cards.find((c) => c.kind === 'browser')
     await settle(400)
 
+    const signedIn = await cardById(brData.id).locator('webview').evaluate((wv) =>
+      wv.executeJavaScript(`new Promise(resolve => {
+        window.addEventListener('message', e => resolve(e.data === 'signed-in' && document.cookie.includes('test_session=active')), { once: true })
+        if (!window.open('/test-sign-in')) resolve(false)
+        setTimeout(() => resolve(false), 5000)
+      })`, true))
+    assert.equal(signedIn, true, 'the sign-in popup shares cookies and can message its opener')
+    await cardById(brData.id).getByRole('button', { name: 'Open in default browser' }).click()
     // Attach a Terminal child from the browser's "attach a subcard" menu; it opens in the side panel.
     await cardById(brData.id).getByRole('button', { name: /^Attach a subcard to/ }).click()
     await cardById(brData.id).getByRole('menuitem', { name: 'Terminal' }).click()
@@ -461,9 +938,7 @@ try {
     assert.equal(await cardById(termData.id).locator('.xterm-rows').getByText('browser-child-42').isVisible(), true)
 
     // A scroll starting over an unselected browser card scrolls its page (the board stays put).
-    await pane().click({ position: { x: 20, y: 20 } })
-    await settle(400)
-    assert.equal(await cardById(brData.id).getAttribute('data-active'), null, 'browser card not selected')
+    await centerInactive(cardById(brData.id))
     const wvBox = await cardById(brData.id).locator('.rf-browser-viewport').boundingBox()
     const vpBeforeWv = await page.evaluate(() => document.querySelector('.react-flow__viewport').style.transform)
     await page.mouse.move(wvBox.x + wvBox.width / 2, wvBox.y + wvBox.height / 2)
@@ -507,13 +982,18 @@ try {
   await devThreadCard.locator('.rf-card-title').first().click()
   const devBox = devThreadCard.getByLabel('Message', { exact: true })
   await devBox.click()
+  await devBox.fill('Check this: ')
+  await devBox.press('End')
   await page.keyboard.press('Meta+V')
   await devThreadCard.locator('.composer-refs .ref-pill', { hasText: 'Dev server' }).waitFor()
-  assert.equal(await devBox.inputValue(), '', 'the reference attaches instead of pasting text')
+  assert.ok(!(await devBox.innerText()).includes('codeboard://'), 'the reference attaches instead of pasting a URL')
+  assert.match(await devBox.textContent(), /^Check this:\s*Dev server/)
   await devThreadCard.getByRole('button', { name: 'Remove reference Dev server' }).click()
+  assert.equal(await devBox.locator('.ref-pill').count(), 0)
+  await devBox.fill('')
 
   // Drag-select on empty board draws a box above the cards and selects the cards it touches.
-  await pane().click({ position: { x: 20, y: 20 } })
+  await pane().click({ position: await emptyPanePoint({ x: 60, y: 60 }) })
   await page.evaluate((ids) => window.__codeboardCamera.fit(ids, { padding: 120, maxZoom: 0.6 }), [devTerm.id, devThreadId])
   await settle(300)
   const termBox = await cardById(devTerm.id).boundingBox()
@@ -538,7 +1018,7 @@ try {
   const selectedNow = await page.evaluate(() => [...document.querySelectorAll('.rf-card.selected')].map((el) => el.getAttribute('data-frame-id')))
   assert.ok(selectedNow.includes(devTerm.id) && selectedNow.includes(devThreadId), `both cards the box touched are selected (${selectedNow.join(', ')})`)
   await shot('marquee-selected')
-  await pane().click({ position: { x: 20, y: 20 } })
+  await pane().click({ position: await emptyPanePoint({ x: 60, y: 60 }) })
 
   // 7b'. Wheel gestures keep the target they started on. A pan that starts on empty board keeps panning when a card
   //      slides in under the pointer; a scroll that starts in a card scrolls the card and leaves the board alone.
@@ -581,8 +1061,7 @@ try {
   await page.keyboard.type('for i in $(seq 1 120); do echo scroll-line-$i; done; echo http://localhost:4599/')
   await page.keyboard.press('Enter')
   await cardById(placedTerm.id).locator('.xterm-rows').getByText('scroll-line-120').waitFor({ timeout: 10_000 })
-  await pane().click({ position: { x: 20, y: 20 } })
-  await settle(400)
+  await centerInactive(cardById(placedTerm.id))
   const xtermBox = await placedXterm.boundingBox()
   const vpBeforeTermWheel = await viewportNow()
   await page.mouse.move(xtermBox.x + xtermBox.width / 2, xtermBox.y + xtermBox.height / 2)
@@ -1260,6 +1739,13 @@ try {
   await subRow.getByText('Read config.json').waitFor()
   await shot('subagents')
 
+  // Keep a new thread with an unsent draft through deselection and restart.
+  const drafting = await rightClickNewThread(200, 160)
+  const draftId = await drafting.getAttribute('data-frame-id')
+  await drafting.getByLabel('Message', { exact: true }).fill('Draft remains')
+  await pane().click({ position: await emptyPanePoint({ x: 110, y: 120 }) })
+  await boardWhere((x) => cardOfBoard(x, draftId)?.props.draft?.text === 'Draft remains', 'draft after deselection')
+
   // 8. Restart Electron and verify board persistence.
   await app.close()
   app = null
@@ -1271,6 +1757,57 @@ try {
   await cardById(notes.id).getByText('Back again.').waitFor({ timeout: 10_000 })
   assert.equal(cardOfBoard(await readBoard(), notes.id).body, '')
   assert.equal(await page.locator('.react-flow__edge').count(), 0, 'zero edges after restart')
+  const chat = cardById(draftId)
+  const input = chat.getByLabel('Message', { exact: true })
+  await page.evaluate((id) => window.__codeboardCamera.fit([id], { padding: 100, maxZoom: 0.8 }), draftId)
+  await settle()
+  await input.click()
+  assert.equal(await input.innerText(), 'Draft remains')
+  await send(chat, 'ask question')
+  await chat.getByText('Which styling system should we use?').waitFor()
+  await send(chat, 'first queued')
+  await send(chat, 'second queued')
+  assert.equal(await chat.locator('.queued-message').count(), 2)
+  await input.fill('adjust the scope')
+  await chat.getByRole('button', { name: 'Steer', exact: true }).click()
+  await chat.locator('.msg.user', { hasText: 'adjust the scope' }).waitFor()
+  await chat.getByText('Tailwind', { exact: true }).click()
+  await chat.getByText('Submit answer').click()
+  await chat.locator('.msg.user', { hasText: 'second queued' }).waitFor()
+  await idle()
+  await chat.locator('.msg.agent', { hasText: 'proceeding with Tailwind' }).waitFor()
+  await send(chat, 'ask question')
+  await chat.getByText('Which styling system should we use?').waitFor()
+  await send(chat, 'queue on stop')
+  await chat.getByRole('button', { name: 'Stop working' }).click()
+  await chat.getByText('Stopped.', { exact: true }).waitFor()
+  await chat.getByText('Resume', { exact: true }).click()
+  await idle()
+  await send(chat, 'stream long reply')
+  await chat.getByText(/Paragraph 3/).first().waitFor()
+  const loader = chat.locator('.msg.agent.running > .msg-working:last-child')
+  assert.ok(await loader.locator('.spin').isVisible())
+  assert.equal(await loader.innerText(), 'Working…')
+  assert.ok(await loader.evaluate(el => {
+    const bounds = el.getBoundingClientRect()
+    const pane = el.closest('.chat-scroll')
+    return bounds.top >= pane.querySelector('.msg-body.streaming').getBoundingClientRect().bottom &&
+      bounds.bottom <= pane.getBoundingClientRect().bottom
+  }), 'loader follows streamed text into view')
+  const distance = () => chat.locator('.chat-scroll').evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)
+  assert.ok((await distance()) < 3, 'follow text appended to an existing message')
+  await chat.locator('.chat-scroll').evaluate((el) => { el.scrollTop = 0 })
+  await idle()
+  assert.equal(await chat.locator('.msg-working').count(), 0)
+  assert.ok((await distance()) > 500, 'stay up after manual scroll')
+
+  await checkWorkHistory(chat)
+  await checkCardDeletion(chat)
+  await checkCardScrolling(chat)
+  await checkSelectionForks()
+  await checkWidgetEmbeds()
+  await checkSlashCommands()
+  await checkProviderPanel()
   assert.deepEqual(errors, [], `unexpected console/page errors: ${errors.join('; ')}`)
   console.log('ALL DESKTOP CHECKS PASSED')
 } catch (e) {

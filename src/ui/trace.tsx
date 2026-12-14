@@ -27,6 +27,8 @@ import {
 } from 'lucide-react'
 import { markdownToHtml } from '../core/html'
 import type { Message, PlanTask, ToolCategory, TraceItem } from '../core/model'
+import { groupTrace } from '../core/trace'
+import type { TraceGroup } from '../core/trace'
 import { RichBody } from './rich'
 
 const EMPTY_ITEMS: TraceItem[] = []
@@ -116,13 +118,35 @@ function renderToolSummary(category: ToolCategory, summary: string) {
   return summary
 }
 
-function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
+function GroupRow({ group, server, children }: { group: TraceGroup; server?: boolean; children(): React.ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className={`trace-row ${server ? 'trace-server' : 'trace-method'}`}>
+      <button type="button" className="trace-line" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span className="trace-icon">
+          {group.busy ? <Loader2 size={13} className="spin" /> : server ? <Hammer size={13} /> : <CircleDot size={11} />}
+        </span>
+        <span className="trace-label">
+          {server && group.label && <span className="trace-verb">MCP · </span>}
+          {group.label || 'Other tools'}
+        </span>
+        {group.failed > 0 && <span className="trace-exit-badge">{group.failed} failed</span>}
+        <span className="trace-step-count">{group.count} call{group.count === 1 ? '' : 's'}</span>
+        <span className="trace-chevron">{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>
+      </button>
+      {open && <div className="trace-children">{children()}</div>}
+    </div>
+  )
+}
+
+function ToolRow({ item, step }: { item: Extract<TraceItem, { kind: 'tool' }>; step?: number }) {
   const [open, setOpen] = useState(false)
   const expandable = Boolean(item.input || item.output || item.exitCode !== undefined)
   const showExitBadge = typeof item.exitCode === 'number' && item.exitCode !== 0
   const isError = item.status === 'failed' || item.status === 'declined' || showExitBadge
   const isBusy = item.status === 'running' || item.status === 'pending'
   const summary = item.title || item.input?.split('\n')[0] || item.name
+  const preview = step && (item.title && item.title !== item.name ? item.title : item.input?.replace(/\s+/g, ' ').trim())
   return (
     <div className={`trace-row${isError ? ' err' : ''}`}>
       <button
@@ -133,7 +157,9 @@ function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
         onClick={() => expandable && setOpen((v) => !v)}
       >
         <span className="trace-icon">{isBusy ? <Loader2 size={13} className="spin" /> : categoryIcon(item.category)}</span>
-        <span className="trace-label">{renderToolSummary(item.category, summary)}</span>
+        <span className="trace-label">
+          {step ? <><span className="trace-verb">Step {step}</span> · {preview || item.status}</> : renderToolSummary(item.category, summary)}
+        </span>
         {showExitBadge && <span className="trace-exit-badge">exit {item.exitCode}</span>}
         {isError && !showExitBadge && <XCircle size={12} className="trace-err-icon" />}
         <span className="trace-chevron">{expandable ? (open ? <ChevronDown size={12} /> : <ChevronRight size={12} />) : null}</span>
@@ -153,7 +179,7 @@ function ToolRow({ item }: { item: Extract<TraceItem, { kind: 'tool' }> }) {
  * A native subagent (Claude's Task/Agent tool, Codex's spawn_agent): one row with its step count; opened, the prompt,
  * the steps it took (nested, any depth) and what it reported back.
  */
-function SubagentRow({ item, steps, renderStep }: { item: Extract<TraceItem, { kind: 'tool' }>; steps: TraceItem[]; renderStep(it: TraceItem): React.ReactNode }) {
+function SubagentRow({ item, steps, renderSteps }: { item: Extract<TraceItem, { kind: 'tool' }>; steps: TraceItem[]; renderSteps(items: TraceItem[]): React.ReactNode }) {
   const [open, setOpen] = useState(false)
   const isBusy = item.status === 'running' || item.status === 'pending'
   const isError = item.status === 'failed' || item.status === 'declined'
@@ -174,7 +200,7 @@ function SubagentRow({ item, steps, renderStep }: { item: Extract<TraceItem, { k
       {open && (
         <div className="trace-subagent-body">
           {item.input && <pre className="trace-details trace-code-in nodrag nowheel">{item.input}</pre>}
-          {steps.length > 0 && <div className="trace-subagent-steps">{steps.map(renderStep)}</div>}
+          {steps.length > 0 && <div className="trace-children">{renderSteps(steps)}</div>}
           {item.output && <pre className="trace-details trace-code-out nodrag nowheel">{item.output}</pre>}
         </div>
       )}
@@ -493,23 +519,20 @@ function TasksPlanBar({ tasks }: { tasks: PlanTask[] }) {
   )
 }
 
-/**
- * Renders the structured work log of an agent Message:
- * - While running: shows live "Working for Xs" header + live items + inline pending requests
- * - When settled: folds intermediate work (reasoning/tools/fileChanges/notices) under "Worked for Xs"
- *   (or "Stopped after Xs"), while keeping pending requests always visible.
- */
+/** Requests and reply text remain visible at every level of history disclosure. */
 export function MessageTrace({
   message,
+  hideHistory,
   boardId,
   codebasePath,
-  onCancel,
   onRespondRequest,
+  children,
 }: {
+  children?: React.ReactNode
   message: Message
+  hideHistory?: boolean
   boardId: string
   codebasePath?: string
-  onCancel?(): void
   onRespondRequest?: RequestResponseHandler
 }) {
   const running = message.status === 'running'
@@ -524,8 +547,12 @@ export function MessageTrace({
     for (const it of items) {
       if (it.kind === 'text' || it.kind === 'plan' || (it.kind === 'request' && it.status === 'pending')) continue
       const p = parentOf(it)
-      if (p) steps.set(p, [...(steps.get(p) ?? []), it])
-      else top.push(it)
+      if (!p) top.push(it)
+      else {
+        const children = steps.get(p)
+        if (children) children.push(it)
+        else steps.set(p, [it])
+      }
     }
     return { workItems: top, stepsOf: steps }
   }, [items])
@@ -541,16 +568,32 @@ export function MessageTrace({
     return undefined
   }, [items])
 
-  const [expanded, setExpanded] = useState(false)
+  const [liveOpen, setLiveOpen] = useState(true)
+  const [settledOpen, setSettledOpen] = useState(false)
+  const expanded = running ? liveOpen : settledOpen
   const compacting = running && workItems.some((it) => it.kind === 'notice' && it.noticeKind === 'compaction' && it.status === 'running')
   const durationMs =
     message.startedAt && message.finishedAt && message.finishedAt >= message.startedAt
       ? message.finishedAt - message.startedAt
       : undefined
 
+  const renderSteps = (steps: TraceItem[]): React.ReactNode => groupTrace(steps).map((entry) => {
+    if (entry.kind === 'item') return renderItem(entry.item)
+    const { group } = entry
+    return (
+      <GroupRow key={'server:' + group.label} group={group} server>
+        {() => Array.from(group.tools.values(), (tool) => (
+          <GroupRow key={tool.label} group={tool}>
+            {() => tool.calls.map(({ item, step }) => <ToolRow key={item.id} item={item} step={step} />)}
+          </GroupRow>
+        ))}
+      </GroupRow>
+    )
+  })
+
   const renderItem = (it: TraceItem): React.ReactNode => {
     if (it.kind === 'reasoning') return <ReasoningRow key={it.id} item={it} boardId={boardId} codebasePath={codebasePath} />
-    if (it.kind === 'tool' && it.category === 'subagent') return <SubagentRow key={it.id} item={it} steps={stepsOf.get(it.id) ?? EMPTY_ITEMS} renderStep={renderItem} />
+    if (it.kind === 'tool' && it.category === 'subagent') return <SubagentRow key={it.id} item={it} steps={stepsOf.get(it.id) ?? EMPTY_ITEMS} renderSteps={renderSteps} />
     if (it.kind === 'tool') return <ToolRow key={it.id} item={it} />
     if (it.kind === 'fileChange') return <FileChangeRow key={it.id} item={it} />
     if (it.kind === 'notice') return <NoticeRow key={it.id} item={it} />
@@ -564,7 +607,8 @@ export function MessageTrace({
     return null
   }
 
-  const showFold = !running && (workItems.length > 0 || durationMs !== undefined)
+  const foldable = workItems.length > 0 || Boolean(latestPlan)
+  const showHeader = !hideHistory && (running || foldable || durationMs !== undefined)
   const foldLabel =
     message.status === 'cancelled'
       ? durationMs !== undefined
@@ -574,46 +618,36 @@ export function MessageTrace({
         ? `Worked for ${formatDurationMs(durationMs)}`
         : 'Worked'
 
-  const showItems = running || expanded
-  if (!running && !showFold && !latestPlan && !pendingRequests.length) return null
+  if (!showHeader && !pendingRequests.length && !children) return null
 
   return (
     <div className="msg-trace">
-      {running && (
-        <div className="trace-turn-header running">
-          <span className="trace-turn-left">
-            {compacting ? <Minimize2 size={13} className="spin-slow" /> : <Loader2 size={13} className="spin" />}
-            <span>
-              {compacting ? 'Compacting for ' : 'Working for '}
-              {message.startedAt ? <LiveElapsed startedAt={message.startedAt} /> : '…'}
-            </span>
-          </span>
-          {onCancel && (
-            <button type="button" className="linkish" onClick={onCancel}>
-              Stop
-            </button>
-          )}
-        </div>
-      )}
-
-      {showFold && (
+      {showHeader && (
         <button
           type="button"
-          className="trace-turn-header settled"
-          disabled={!workItems.length}
-          aria-expanded={workItems.length > 0 ? expanded : undefined}
-          onClick={() => workItems.length > 0 && setExpanded((v) => !v)}
+          className={`trace-turn-header ${running ? 'running' : 'settled'}`}
+          disabled={!foldable}
+          aria-expanded={foldable ? expanded : undefined}
+          onClick={() => (running ? setLiveOpen : setSettledOpen)((v) => !v)}
         >
           <span className="trace-turn-left">
-            {workItems.length > 0 && (expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
-            <span>{foldLabel}</span>
+            {foldable && (expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
+            {running ? (
+              <>
+                {compacting ? <Minimize2 size={13} className="spin-slow" /> : <Loader2 size={13} className="spin" />}
+                <span>
+                  {compacting ? 'Compacting for ' : 'Working for '}
+                  {message.startedAt ? <LiveElapsed startedAt={message.startedAt} /> : '…'}
+                </span>
+              </>
+            ) : <span>{foldLabel}</span>}
             {workItems.length > 0 && (
               <span className="trace-step-count">
                 · {workItems.length} step{workItems.length === 1 ? '' : 's'}
               </span>
             )}
           </span>
-          {message.usage?.outputTokens ? (
+          {!running && message.usage?.outputTokens ? (
             <span className="trace-usage-pill" title="Tokens (input / output)">
               {Math.round((message.usage.inputTokens || 0) / 1000)}k in · {message.usage.outputTokens} out
             </span>
@@ -621,10 +655,10 @@ export function MessageTrace({
         </button>
       )}
 
-      {latestPlan && <TasksPlanBar tasks={latestPlan.tasks} />}
+      {showHeader && expanded && latestPlan && <TasksPlanBar tasks={latestPlan.tasks} />}
+      {showHeader && expanded && workItems.length > 0 && <div className="trace-work-list">{renderSteps(workItems)}</div>}
 
-      {showItems && workItems.length > 0 && <div className="trace-work-list">{workItems.map(renderItem)}</div>}
-
+      {children}
       {pendingRequests.map(renderItem)}
     </div>
   )

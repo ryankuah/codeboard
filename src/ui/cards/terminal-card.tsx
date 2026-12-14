@@ -11,6 +11,7 @@ import { terminalPropsOf } from '../../core/model'
 import { selectDropTarget, useDropTarget } from '../drop-targets'
 import { openExternalUrl, terminalBridge } from '../bridge'
 import type { TerminalEvent } from '../bridge'
+import { useSelectionMenu } from '../card-selection'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
 
@@ -240,6 +241,7 @@ function TerminalCardBody({ card, codebasePath, active, autoFocus, actions }: Ca
   const tp = terminalPropsOf(card)
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
+  const selectionMenu = useSelectionMenu(() => termRef.current?.getSelection())
   const actionsRef = useRef(actions)
   actionsRef.current = actions
   const initialCwd = tp.cwd || codebasePath || ''
@@ -396,7 +398,8 @@ function TerminalCardBody({ card, codebasePath, active, autoFocus, actions }: Ca
 
   return (
     <div
-      className={`terminal-card nodrag${active ? ' nowheel' : ''}`}
+      className="terminal-card nodrag nowheel"
+      onContextMenuCapture={selectionMenu}
       aria-label={card.title}
       // Keys typed into the terminal belong to the shell, not the board's shortcuts.
       onKeyDown={(e) => e.stopPropagation()}

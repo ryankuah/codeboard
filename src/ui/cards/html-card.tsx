@@ -57,10 +57,10 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
   const abs = useElementPath(board.projectId, card.id)
   const doc = useFileDoc(abs, textIO)
   const [reload, setReload] = useState(0)
+  const insert = useRef<((text: string) => void) | null>(null)
   const prevShowCode = useRef(showCode)
   const docRef = useRef(doc)
   docRef.current = doc
-  const scrollCls = `nodrag${active ? ' nowheel' : ''}`
   // The widget reruns when its file changes on disk (an agent edited it), but not on load.
   const reloadToken = reload + Math.max(0, doc.version - 1)
 
@@ -80,9 +80,31 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
   return (
     <div className="element-stage" aria-label={card.title}>
       {showCode ? (
-        <div className={`code-editor-wrap ${scrollCls}`}>
+        <div className="code-editor-wrap nodrag nowheel">
           <div className="code-editor-bar">
             <span title={abs}>{card.htmlFile || `.codeboard/elements/${card.id}/index.html`}</span>
+            <select
+              aria-label="Insert card"
+              value=""
+              disabled={doc.status !== 'ready'}
+              onChange={(event) => {
+                const option = event.target.value
+                if (!option) return
+                const attrs = option.startsWith('existing:')
+                  ? `card-id="${option.slice(9).replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"`
+                  : `kind="${option}" key="${option}-${crypto.randomUUID().slice(0, 8)}"`
+                insert.current?.(`<codeboard-card ${attrs}></codeboard-card>`)
+              }}
+            >
+              <option value="">Insert card…</option>
+              <option value="doc">New document</option>
+              <option value="thread">New thread</option>
+              <optgroup label="Existing card">
+                {board.cards.filter((c) => !c.archived && c.kind !== 'html' && !c.lockedToParent && c.id !== card.parentId).map((c) => (
+                  <option key={c.id} value={`existing:${c.id}`}>{c.title}</option>
+                ))}
+              </optgroup>
+            </select>
             <button
               type="button"
               className="action"
@@ -98,7 +120,7 @@ function HtmlCardBody({ board, card, active, isCanvasDragging, showCode, onCodeS
           </div>
           <FileDocBanner doc={doc} absPath={abs} />
           {doc.status === 'ready' && doc.content !== undefined && (
-            <CodeEditor value={doc.content} version={doc.version} ext="html" editable={active} label="HTML element source" onChange={doc.change} />
+            <CodeEditor insertRef={insert} value={doc.content} version={doc.version} ext="html" editable={active} label="HTML element source" onChange={doc.change} />
           )}
         </div>
       ) : (

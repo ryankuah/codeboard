@@ -290,15 +290,45 @@ body {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow-wrap: anywhere;
 }
 .chat-scroll {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 14px 18px 16px;
   display: flex;
   flex-direction: column;
   gap: 11px;
+}
+/* Keep long URLs, code and tables inside the conversation at every card width. */
+.chat-scroll > * {
+  min-width: 0;
+  flex-shrink: 0;
+}
+.chat :is(.chip, .clink, .changed-file-chip) {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.chat .rich-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
+}
+.chat :is(.rich-table-wrap, .viz-timeline, .trace-details, .trace-request-code) {
+  overflow-x: hidden;
+}
+.chat .rich-table-wrap table {
+  table-layout: fixed;
+}
+.chat .rich-table-wrap :is(th, td:first-child) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chat .viz-timeline-track {
+  min-width: 0;
+  flex-wrap: wrap;
 }
 /* Codeboard's own message in a thread: delegated tasks that finished and woke it. */
 .msg.wake {
@@ -326,12 +356,19 @@ body {
   text-decoration-color: #5a5f6d;
   text-underline-offset: 2px;
 }
+.msg-working,
 .msg-waiting {
   display: flex;
   align-items: center;
   gap: 7px;
   color: #8c91a0;
   font-size: 12px;
+}
+.msg-working {
+  color: var(--text-soft);
+}
+.msg-working .spin {
+  color: var(--orange);
 }
 .msg.user {
   align-self: flex-end;
@@ -898,14 +935,14 @@ html:has(.rf-card.drop-insert-target) .block-ghost.out::before {
 }
 
 /* ─── Reference Pills & Picker in Chat ─── */
-.msg-refs,
-.composer-refs {
+.msg-refs {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
   margin-bottom: 6px;
 }
 .ref-pill {
+  vertical-align: middle;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -915,7 +952,7 @@ html:has(.rf-card.drop-insert-target) .block-ghost.out::before {
   border-radius: 999px;
   font-size: 11.5px;
   color: #c8d6ee;
-  max-width: 220px;
+  max-width: min(220px, 100%);
 }
 .ref-pill span {
   overflow: hidden;
@@ -1094,15 +1131,71 @@ button.ref-pill:hover {
   border-color: rgba(242, 171, 116, 0.45);
 }
 .composer-input-row {
-  display: flex;
-  align-items: flex-end;
+  position: relative;
   width: 100%;
 }
-.composer-input-row textarea {
-  flex: 1;
-  width: 100%;
-  min-width: 0;
+.message-editor {
+  outline: none;
+  font-size: 14px;
+  line-height: 1.45;
+  min-height: 24px;
+  max-height: 140px;
   padding: 2px 4px 2px 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
+.composer-input-row[data-placeholder]::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  top: 2px;
+  color: #a6acb9;
+  font-size: 14px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+.message-editor .ref-x {
+  line-height: 1;
+  font-size: 14px;
+}
+.turn-action {
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 7px;
+  padding: 6px 8px;
+  color: var(--orange);
+  background: rgba(242, 171, 116, 0.09);
+}
+.turn-action:hover:enabled {
+  background: rgba(242, 171, 116, 0.18);
+}
+.turn-action:disabled {
+  color: var(--muted);
+  background: transparent;
+}
+.message-queue {
+  flex: none;
+  max-height: 96px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  margin: 0 14px 6px;
+}
+.queued-message {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.queued-message span:nth-child(2) {
+  flex: 1;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .composer-bar {
   display: flex;
@@ -1115,14 +1208,14 @@ button.ref-pill:hover {
   display: inline-flex;
   align-items: center;
   min-width: 0;
-  flex: none;
+  flex: 0 1 auto;
 }
 .composer-agent .dot,
 .model-footer-status .dot {
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  flex: none;
+  flex: 0 1 auto;
 }
 .composer-agent .dot.green,
 .model-footer-status .dot.green {
@@ -1133,6 +1226,7 @@ button.ref-pill:hover {
   background: #e0b050;
 }
 .model-trigger {
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -1198,8 +1292,9 @@ button.ref-pill:hover {
 .model-panel-body {
   display: grid;
   grid-template-columns: 52px minmax(0, 1.3fr) minmax(215px, 0.9fr);
-  min-height: 280px;
-  max-height: min(400px, calc(100vh - 140px));
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  max-height: 400px;
 }
 .model-rail {
   display: flex;
@@ -1434,6 +1529,7 @@ button.ref-pill:hover {
   color: #e4e6ed;
 }
 .model-panel-footer {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1468,7 +1564,7 @@ button.ref-pill:hover {
   color: #ffffff;
 }
 
-/* Right-click a reply: a small box that forks only once its message is sent. */
+/* Ask about selected card content. */
 .fork-prompt {
   position: fixed;
   z-index: 80;
@@ -1600,6 +1696,9 @@ button.ref-pill:hover {
   min-height: 0;
   flex: 1 0 auto;
 }
+.rf-thread-card > .card-main-col {
+  flex: 1 1 0;
+}
 .rf-card:hover {
   border-color: rgba(255, 255, 255, 0.14);
 }
@@ -1609,17 +1708,6 @@ button.ref-pill:hover {
     0 0 0 1px rgba(242, 171, 116, 0.16),
     0 16px 40px rgba(0, 0, 0, 0.58),
     inset 0 1px 0 rgba(255, 255, 255, 0.06);
-}
-.rf-card.is-fork {
-  background: #17181d;
-  border-color: rgba(255, 255, 255, 0.085);
-}
-.rf-card.is-fork.selected {
-  border-color: rgba(242, 171, 116, 0.44);
-}
-/* Only the selected card scrolls; over the others the wheel pans the board. */
-.rf-card:not(.active) :is(.chat-scroll, .rf-doc-preview) {
-  overflow: hidden;
 }
 .rf-card-head {
   display: flex;
@@ -1720,6 +1808,9 @@ button.ref-pill:hover {
 .rf-fork-quote {
   padding: 8px 12px 0;
 }
+.rf-fork-quote .fork-selection {
+  white-space: pre-wrap;
+}
 .rf-fork-quote blockquote {
   margin: 0;
   padding: 4px 0 4px 10px;
@@ -1746,11 +1837,14 @@ button.ref-pill:hover {
 }
 
 /* ─── Cards on the board: the whole card, the same zoomed in or out ─── */
-.rf-board .react-flow__node :is(.chat-scroll, .rf-doc-preview, .rf-fork-quote) {
+.rf-card > .card-main-col {
+  user-select: text;
+}
+.rf-card :is(.chat-scroll, .rf-doc-preview, .rf-fork-quote) {
   user-select: text;
   cursor: text;
 }
-.rf-board .react-flow__node :is(textarea, input) {
+.rf-card :is(textarea, input) {
   user-select: text;
 }
 .rf-card-chat {
@@ -1761,44 +1855,18 @@ button.ref-pill:hover {
 .rf-thread-card .chat {
   flex: none;
 }
+.rf-thread-card.split-child-card:not(.sized) :is(.rf-card-chat, .chat, .chat-scroll) {
+  flex: 1 0 auto;
+}
 .rf-thread-card .chat-scroll {
   position: relative;
   flex: none;
   min-height: 72px;
   max-height: 560px;
-  padding: 12px 16px 14px;
-}
-.rf-thread-card.is-fork .chat-scroll {
-  max-height: 440px;
+  padding: 12px 16px 16px;
 }
 .rf-thread-card .chat .composer {
   margin: 0 12px 12px;
-}
-.rf-thread-card.active .chat-scroll {
-  padding-bottom: 16px;
-}
-.thread-idle-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 0 12px 12px;
-  padding: 8px 10px 8px 12px;
-  min-height: 44px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #14151a;
-  color: #a6acb9;
-  font-size: 12.5px;
-  user-select: none;
-}
-.thread-idle-send {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.085);
-  color: rgba(255, 255, 255, 0.52);
 }
 .rf-card.sized .rf-card-chat,
 .rf-card.sized .rf-card-chat .chat {
@@ -1835,10 +1903,6 @@ button.ref-pill:hover {
   overflow: auto;
   padding: 16px 22px 22px;
   background: var(--surface-card);
-}
-.rf-card.active .rf-doc-preview {
-  -webkit-mask-image: none;
-  mask-image: none;
 }
 .rf-card.sized .rf-doc-preview {
   flex: 1;
@@ -3346,10 +3410,6 @@ button.ref-pill:hover {
   scrollbar-width: thin;
   scrollbar-color: #2c2f38 transparent;
 }
-/* Over an unselected card the wheel pans the board instead of scrolling. */
-.rf-card:not(.active) .terminal-xterm .xterm-viewport {
-  overflow-y: hidden !important;
-}
 .terminal-stop-btn {
   color: #f08a83;
   border-color: rgba(229, 115, 107, 0.45);
@@ -3364,6 +3424,9 @@ button.ref-pill:hover {
   margin-bottom: 11px;
 }
 
+.msg.running .msg-trace {
+  margin-bottom: 0;
+}
 .trace-turn-header {
   display: flex;
   align-items: center;
@@ -3375,10 +3438,10 @@ button.ref-pill:hover {
   color: #b2b7c6;
   text-align: left;
 }
-.trace-turn-header.settled {
+.trace-turn-header:not(:disabled) {
   cursor: pointer;
 }
-.trace-turn-header.settled:hover {
+.trace-turn-header:not(:disabled):hover {
   color: var(--ink);
 }
 .trace-turn-left {
@@ -3449,7 +3512,7 @@ button.ref-pill:hover {
 .trace-line:disabled {
   cursor: default;
 }
-.trace-row.err .trace-icon,
+.trace-row.err > .trace-line .trace-icon,
 .trace-err-icon {
   color: #f87171;
 }
@@ -3502,16 +3565,16 @@ button.ref-pill:hover {
 .trace-diff-stats .del {
   color: #f87171;
 }
-/* A native subagent's steps, indented under its row with a guide line. */
+/* Indent each level of tool calls and subagent steps. */
 .trace-subagent-body {
   margin-left: 6px;
 }
-.trace-subagent-steps {
+.trace-children {
   margin: 2px 0 4px 16px;
   padding-left: 8px;
   border-left: 1px solid var(--line);
 }
-.trace-row.subagent .trace-step-count {
+.trace-row .trace-step-count {
   flex: none;
   font-size: 11px;
 }
@@ -5310,3 +5373,25 @@ select.prov-row-input {
   color: var(--muted);
   font-size: 11.5px;
 }
+
+.code-editor-bar { gap: 8px; }
+.code-editor-bar > span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.code-editor-bar select {
+  max-width: 35%; font: inherit; color: var(--text); background: #22242b;
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px;
+}
+.card-stage-item[data-embedded] .rf-card-head { cursor: default; }
+.card-stage-item[data-embedded] .rf-card { box-shadow: none; }
+.command-menu {
+  position: fixed; z-index: 10000; padding: 5px; overflow-y: auto; overscroll-behavior: contain;
+  max-height: min(240px, 45vh); background: #1e2027; border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 32px #0006; color: var(--muted); font-size: 12px;
+}
+.command-menu button, .command-menu > div {
+  width: 100%; display: flex; align-items: center; gap: 14px; padding: 8px 10px;
+  border: 0; background: transparent; border-radius: 6px; color: inherit; text-align: left;
+}
+.command-menu button[aria-selected=true] { background: #38302c; }
+.command-menu button:hover { background: #30323a; }
+.command-menu strong { flex-shrink: 0; min-width: 66px; max-width: 55%; color: var(--orange); font: 12px var(--mono); }
+.command-menu span, .command-menu strong { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }

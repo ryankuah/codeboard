@@ -14,7 +14,7 @@ export type CardFileSpec = {
   binary?: boolean
   /** Extension for files created from the "New" menu; omit if the kind can't create files. */
   newExtension?: string
-  /** Binary Office formats can't be merged, so a running agent turn locks the file. */
+  /** Keep the embedded Office editor read-only while agents are working on the file. */
   lockable?: boolean
   /** Viewer only (PDF, slides): the card never writes the file. */
   readOnly?: boolean
@@ -145,12 +145,7 @@ export function docFileFormat(filePath: string): 'markdown' | 'text' {
   return extOf(filePath) === 'txt' ? 'text' : 'markdown'
 }
 
-/**
- * The thread holding a binary Office file's lock: a thread whose turn is running and whose latest message references
- * the file card. Office files can't be merged, so while it holds the lock the card is read-only and other threads'
- * turns that reference the same file wait (see Runner). When several running turns reference it, the one that started
- * first holds it; the others are queued behind it.
- */
+/** The first active agent to display in a read-only Office editor. Other agent turns may edit concurrently. */
 export function fileLockOf(board: Board, cardId: string, exceptThreadId?: string): { threadId: string; title: string } | undefined {
   let best: { threadId: string; title: string; at: number } | undefined
   for (const t of board.cards) {
@@ -215,14 +210,4 @@ export function settleFileSync(board: Board, cardId: string, sentBody: string, f
   const cards = [...board.cards]
   cards[idx] = next
   return { ...board, cards }
-}
-
-/** Card kinds whose file changes are locked while an agent turn that references them runs (binary Office files). */
-export function lockableFileOf(
-  card: Card | undefined,
-  codebasePath: string | undefined,
-  specOf: (kind: CardKind) => { files?: CardFileSpec } | undefined,
-): string | undefined {
-  if (!card || !specOf(cardKind(card))?.files?.lockable) return undefined
-  return cardAbsPath(card, codebasePath)
 }

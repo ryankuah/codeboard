@@ -39,10 +39,13 @@ export type ExecResult = {
   durationMs: number
 }
 
-/** A board tool call from the Codeboard MCP server (board_list, card_read, thread_read, card_create, card_update). */
+/** A board tool call from the Codeboard MCP server (board_list, card_read, thread_read, card_create, card_update, card_delete). */
 export type McpRequest = { requestId: string; op: string; projectId?: string; threadId?: string; args?: Record<string, unknown> }
 
+export type InstalledSkill = { name: string; path: string; description: string }
+
 export const boardStore = {
+  listSkills: (projectId: string, provider: string) => call<InstalledSkill[]>('board', 'listSkills', { projectId, provider }),
   available: () => Boolean(raw('board')),
   pathForFile: (file: File) => raw('board')?.pathForFile?.(file) || '',
   list: () => call<{ projects: Project[] }>('board', 'list'),
@@ -119,7 +122,8 @@ export function agentBridge(): AgentBridge | undefined {
     fork: (a) => call<{ sessionId: string; threadId?: string }>('agent', 'fork', a),
     respondRequest: (a) => call('agent', 'respondRequest', a),
     show: (a) => call<Show>('agent', 'show', a),
-    cancel: (thread) => call('agent', 'cancel', { thread }),
+    steer: (a) => call('agent', 'steer', a),
+    cancel: (thread, runId) => call('agent', 'cancel', { thread, runId }),
     onEvent: (cb) => {
       const b = raw('agent')
       if (!b?.onEvent) return () => {}

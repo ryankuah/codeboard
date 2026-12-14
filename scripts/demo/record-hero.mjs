@@ -66,7 +66,7 @@ try {
       const rb = await h.boxOf(reply)
       await h.moveTo(rb.x + 90, rb.y + 14, 16)
       await page.mouse.click(rb.x + 90, rb.y + 14, { button: 'right' })
-      await page.getByLabel('Fork message').waitFor()
+      await page.locator('.rf-thread-card.is-fork .message-editor:focus').waitFor()
       await h.type('What about spam protection?', 30)
       await page.keyboard.press('Enter')
       await h.wait(500)

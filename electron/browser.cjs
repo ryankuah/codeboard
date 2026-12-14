@@ -61,7 +61,7 @@ let securityInstalled = false
 function broadcast(payload) {
   try {
     for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('browser:event', payload)
+      if (!win.isDestroyed() && win.webContents.session === session.defaultSession) win.webContents.send('browser:event', payload)
     }
   } catch {
     /* ignore in unit tests */
@@ -217,6 +217,15 @@ function attachBrowserWindowSecurity(mainWindow) {
     wc.once('destroyed', () => {
       devtoolsWcIds.delete(wc.id)
     })
+    wc.on('did-create-window', (popup) => {
+      popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      popup.webContents.on('will-navigate', (event, url) => {
+        if (!isAllowedBrowserUrl(url)) event.preventDefault()
+      })
+      const close = () => { if (!popup.isDestroyed()) popup.destroy() }
+      wc.once('destroyed', close)
+      popup.once('closed', () => wc.removeListener('destroyed', close))
+    })
     wc.setWindowOpenHandler(({ url }) => {
       if (!isAllowedBrowserUrl(url)) return { action: 'deny' }
       return {
@@ -227,6 +236,7 @@ function attachBrowserWindowSecurity(mainWindow) {
           autoHideMenuBar: true,
           webPreferences: {
             partition: BROWSER_PARTITION,
+            webviewTag: false,
             nodeIntegration: false,
             contextIsolation: true,
             sandbox: true,

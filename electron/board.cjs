@@ -293,6 +293,9 @@ function readInlineWidget(name) {
 }
 
 const ops = {
+  listSkills({ projectId, provider }) {
+    return require('./skills.cjs').listSkills(projectById(projectId)?.codebasePath, provider)
+  },
   putInlineWidget({ html }) {
     const buf = Buffer.from(String(html ?? ''), 'utf8')
     const name = `${crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24)}.html`

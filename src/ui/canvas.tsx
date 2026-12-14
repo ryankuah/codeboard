@@ -40,6 +40,7 @@ import { cardNodeWidth, cardOf, rootCards, rootOfCard, threadCards } from '../co
 import { DrawingNode } from './board-nodes'
 import type { CardRect, CodeboardNode } from './board-nodes'
 import { boardStore } from './bridge'
+import { dropIntoComposer } from './drop-targets'
 import { cardRefOf } from './card-ref'
 import { CardStage } from './card-stage'
 import type { PickedUpState } from './card-stage'
@@ -57,42 +58,72 @@ const WHEEL_GESTURE_GAP = 180
 
 type ElectronWebviewLike = HTMLElement & { sendInputEvent?(event: Record<string, unknown>): void }
 
-/**
- * Whether a wheel gesture starting on `t` belongs to a card rather than the board: it is inside a card and over
- * something that scrolls (or handles the wheel itself), in the gesture's direction or the other.
- */
-function wheelScrollsCard(t: HTMLElement, e: WheelEvent): boolean {
-  if (t.closest('.is-picked-up')) return true
-  const card = t.closest('.rf-card')
-  if (!card) return false
-  if (t.closest('.nowheel, .xterm, .rf-browser-viewport, .device-stream')) return true
-  for (let el: HTMLElement | null = t; el && el !== card.parentElement; el = el.parentElement) {
-    const cs = getComputedStyle(el)
-    const scrollsY = /(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 1
-    const scrollsX = /(auto|scroll|overlay)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 1
-    if (scrollsY || (scrollsX && Math.abs(e.deltaX) > Math.abs(e.deltaY))) return true
-  }
-  return false
+// Card bodies that handle wheel events themselves, including the two kinds of embedded page.
+const CUSTOM_WHEEL = '.xterm, .sheet-grid, .device-stream'
+const CARD_SCROLLER = '.chat-scroll, .rf-doc-preview, .cm-scroller, .pdf-pages, .pptx-viewer, .docx-page, .slides-fallback'
+const EMBED = 'webview, iframe.el-iframe'
+
+function scrollable(el: Element) {
+  const style = getComputedStyle(el)
+  return (el.scrollHeight > el.clientHeight && /auto|scroll/.test(style.overflowY)) ||
+    (el.scrollWidth > el.clientWidth && /auto|scroll/.test(style.overflowX))
 }
 
-/** Replay a wheel event into an Electron <webview>, at the same spot in the page (cards are drawn scaled). */
-function forwardWheelToWebview(webview: ElectronWebviewLike, e: WheelEvent) {
-  const r = webview.getBoundingClientRect()
-  const scale = webview.offsetWidth ? r.width / webview.offsetWidth : 1
-  const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1
-  try {
-    webview.sendInputEvent!({
-      type: 'mouseWheel',
-      x: Math.round((e.clientX - r.left) / scale),
-      y: Math.round((e.clientY - r.top) / scale),
-      // Chromium wheel deltas point the other way from DOM ones (positive scrolls up / left).
-      deltaX: -e.deltaX * unit,
-      deltaY: -e.deltaY * unit,
-      hasPreciseScrollingDeltas: e.deltaMode === 0,
-      canScroll: true,
-    })
-  } catch {
-    /* webview not attached yet */
+/** Prefer the pane under the pointer. Card chrome and empty margins use the card's main scroller. */
+function cardWheelTarget(t: Element): HTMLElement | null {
+  const card = t.closest<HTMLElement>('.rf-card')
+  if (!card) return null
+  for (let el: Element | null = t; el && el !== card; el = el.parentElement) {
+    if (el instanceof HTMLElement && (el.matches(CUSTOM_WHEEL) || scrollable(el))) return el
+  }
+  const body = card.querySelector<HTMLElement>(CARD_SCROLLER)
+  if (body && scrollable(body)) return body
+  const host = card.closest<HTMLElement>('[data-embedded]')?.dataset.embedded
+  if (host) return document.querySelector<HTMLElement>(`[data-stage-card="${CSS.escape(host)}"] :is(.rf-html-preview iframe, .chat-scroll)`)
+  return card.querySelector<HTMLElement>(EMBED + ', ' + CUSTOM_WHEEL) ??
+    (card.closest('.is-picked-up') ? card : null)
+}
+
+/** Coordinates in the embedded page, including when scrolling over the card's header. */
+function localPoint(el: HTMLElement, e: WheelEvent) {
+  const r = el.getBoundingClientRect()
+  if (e.clientX < r.left || e.clientX >= r.right || e.clientY < r.top || e.clientY >= r.bottom) {
+    return { x: Math.floor(el.offsetWidth / 2), y: Math.floor(el.offsetHeight / 2) }
+  }
+  const scale = el.offsetWidth ? r.width / el.offsetWidth : 1
+  return {
+    x: Math.round((e.clientX - r.left) / scale),
+    y: Math.round((e.clientY - r.top) / scale),
+  }
+}
+
+function forwardWheel(target: HTMLElement, point: { x: number; y: number }, e: WheelEvent) {
+  const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? target.clientHeight : 1
+  const dx = e.deltaX * unit
+  const dy = e.deltaY * unit
+  if (target.matches('webview')) {
+    try {
+      // Electron's input deltas have the opposite sign to DOM wheel events.
+      ;(target as ElectronWebviewLike).sendInputEvent?.({
+        type: 'mouseWheel', ...point, deltaX: -dx, deltaY: -dy,
+        hasPreciseScrollingDeltas: e.deltaMode === 0, canScroll: true,
+      })
+    } catch {
+      /* webview not attached yet */
+    }
+  } else if (target instanceof HTMLIFrameElement) {
+    target.contentWindow?.postMessage({ codeboardWheel: { ...point, dx, dy } }, '*')
+  } else if (target.matches('.panel-tab-list')) {
+    target.scrollLeft += dx || dy
+  } else if (target.matches('.sheet-grid, .xterm')) {
+    const inner = target.querySelector('.xterm-screen, canvas') ?? target
+    const rect = inner.getBoundingClientRect()
+    inner.dispatchEvent(new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, deltaX: dx, deltaY: dy,
+      clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+    }))
+  } else {
+    target.scrollBy(dx, dy)
   }
 }
 
@@ -301,20 +332,20 @@ function BoardFlow(props: CanvasProps) {
   // events with no pause longer than WHEEL_GESTURE_GAP, trackpad momentum included) keeps the target it started on:
   // - Pinch / Cmd+wheel anywhere zooms the board around the pointer.
   // - Started on empty board: pans the board for the whole gesture, even as cards slide in under the pointer.
-  // - Started on a card over something that scrolls (a message list, the terminal, a doc, a page in a browser card):
+  // - Started anywhere on a scrollable card, selected or not (chat, editor, terminal, browser…):
   //   scrolls that for the whole gesture and never pans the board. Over a card with nothing to scroll, it pans.
   useEffect(() => {
     const wrap = wrapRef.current
     if (!wrap) return
-    let gesture: { mode: 'board' | 'card'; last: number } | null = null
+    let gesture: { target: HTMLElement | null; point: { x: number; y: number }; last: number } | undefined
+    let forwarding = false
     const onWheel = (e: WheelEvent) => {
-      const t = e.target as HTMLElement | null
+      if (forwarding) return
+      const t = e.target as Element | null
       // Toolbars and menus over the board keep their own behaviour.
       if (!t?.closest('.react-flow, .card-stage')) return
-      const now = performance.now()
-      if (!gesture || now - gesture.last > WHEEL_GESTURE_GAP) gesture = { mode: wheelScrollsCard(t, e) ? 'card' : 'board', last: now }
-      gesture.last = now
       if (e.ctrlKey || e.metaKey) {
+        gesture = undefined
         e.preventDefault()
         e.stopPropagation()
         const r = wrap.getBoundingClientRect()
@@ -327,16 +358,26 @@ function BoardFlow(props: CanvasProps) {
         void rf.setViewport(next)
         return
       }
-      if (gesture.mode === 'card') {
-        // An unselected browser card's page doesn't take the pointer (a click selects the card first): hand it the wheel.
-        const webview = t.closest('.rf-browser-viewport.passive')?.querySelector('webview') as ElectronWebviewLike | null
-        if (webview?.sendInputEvent) {
-          e.preventDefault()
-          e.stopPropagation()
-          forwardWheelToWebview(webview, e)
+      const now = performance.now()
+      if (!gesture || now - gesture.last > WHEEL_GESTURE_GAP) {
+        const target = cardWheelTarget(t)
+        const point = target && target.matches(EMBED) ? localPoint(target, e) : { x: 0, y: 0 }
+        gesture = { target, point, last: now }
+      }
+      gesture.last = now
+      const { target, point } = gesture
+      if (target) {
+        // Keep native scrolling in the original pane. Crossing a boundary must not scroll a second card.
+        if (target.contains(t) && !target.matches(EMBED)) return
+        e.preventDefault()
+        e.stopPropagation()
+        if (!target.isConnected) return
+        forwarding = true
+        try {
+          forwardWheel(target, point, e)
+        } finally {
+          forwarding = false
         }
-        // Otherwise the card scrolls natively. Wheel events that land outside the card mid-gesture are dropped.
-        else if (!t.closest('.rf-card')) e.preventDefault()
         return
       }
       e.preventDefault()
@@ -639,12 +680,8 @@ function BoardFlow(props: CanvasProps) {
     propsRef.current.onConsumedInitialRefs()
   }, [focus?.id, focus?.initialRefs])
 
-  const onAddComposerRef = useCallback((threadId: string, ref: MessageRef) => {
-    setPendingRefsByCard((old) => {
-      const prev = old[threadId] ?? []
-      if (prev.some((r) => r.id === ref.id)) return old
-      return { ...old, [threadId]: [...prev, ref] }
-    })
+  const onAddComposerRef = useCallback((threadId: string, ref: MessageRef, point: { x: number; y: number }) => {
+    dropIntoComposer(threadId, { refs: [ref], point })
     setSelectedIds(new Set([threadId]))
     setAutoFocusId(threadId)
   }, [])

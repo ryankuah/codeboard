@@ -3,14 +3,16 @@
 // with zero second address bar. Shares a persistent partition (persist:codeboard-browser) and
 // registers its webContentsId with electron/browser.cjs for screenshot + console + MCP control.
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Globe, Hand, Loader2, Monitor, RotateCw, ShieldCheck, Smartphone, SquareTerminal, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, ArrowRight, Bot, ExternalLink, Globe, Hand, Loader2, Monitor, RotateCw, ShieldCheck, Smartphone, SquareTerminal, X } from 'lucide-react'
 import { browserPropsOf, browserTitleFromUrl, isLocalhostUrl, normalizeBrowserUrl } from '../../core/cards'
-import { browserBridge } from '../bridge'
+import { browserBridge, openExternalUrl } from '../bridge'
 import type { BrowserDiagnostics } from '../bridge'
+import { useWebviewSelection } from '../card-selection'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps, CardHeaderProps } from '../card-registry'
 
-const BROWSER_PARTITION = 'persist:codeboard-browser'
+// React drops an unrecognized boolean attribute. Electron reads allowpopups when the guest attaches.
+const WEBVIEW_ATTRIBUTES: Record<string, string> = { partition: 'persist:codeboard-browser', allowpopups: 'true' }
 
 type ElectronWebviewElement = HTMLWebViewElement & {
   src: string
@@ -239,6 +241,16 @@ function BrowserHeaderActions({ board, card, actions }: CardHeaderProps) {
       </button>
       <button
         type="button"
+        className="iconbtn"
+        aria-label="Open in default browser"
+        title="Open in default browser for sites that require it. Sign-in stays there."
+        disabled={!/^https?:\/\//i.test(ui.url)}
+        onClick={() => void openExternalUrl(ui.url)}
+      >
+        <ExternalLink size={13} />
+      </button>
+      <button
+        type="button"
         className={`iconbtn${devToolsOpen ? ' on' : ''}`}
         aria-pressed={devToolsOpen}
         aria-label="Inspect & Console"
@@ -258,6 +270,7 @@ function BrowserCardBody({ board, card, active, isCanvasDragging, actions }: Car
   const artifact = card
   const props = browserPropsOf(artifact)
   const webviewRef = useRef<ElectronWebviewElement | null>(null)
+  useWebviewSelection(webviewRef)
   const initialUrlRef = useRef(props.url)
   const lastNavUrlRef = useRef(props.url)
   const registeredRef = useRef(false)
@@ -551,9 +564,8 @@ function BrowserCardBody({ board, card, active, isCanvasDragging, actions }: Car
               webviewRef.current = el as ElectronWebviewElement | null
             }}
             className={`browser-webview${interactive ? '' : ' passive'}`}
+            {...WEBVIEW_ATTRIBUTES}
             src={initialUrlRef.current}
-            partition={BROWSER_PARTITION}
-            allowpopups={true}
           />
         ) : (
           <iframe

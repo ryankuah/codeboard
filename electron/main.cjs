@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell, session } = require('electron')
 const crypto = require('node:crypto')
 const path = require('node:path')
 const { createAgentBridge } = require('./agent.cjs')
@@ -33,10 +33,13 @@ const ALLOWED_EMBED_PREFIXES = [
   'https://www.loom.com/embed/',
 ]
 
+// Sign-in popups are BrowserWindows too. Only the app renderer receives board requests and agent events.
+function boardWindows() {
+  return BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && win.webContents.session === session.defaultSession)
+}
+
 function sendToWindows(channel, payload) {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(channel, payload)
-  }
+  for (const win of boardWindows()) win.webContents.send(channel, payload)
 }
 
 function openWindow() {
@@ -89,7 +92,7 @@ ipcMain.handle('board:mcp-reply', (_event, payload) => {
 
 const mcpBoardBridge = {
   call({ op, projectId, threadId, args }) {
-    const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+    const win = boardWindows()[0]
     if (!win) return Promise.reject(new Error('No Codeboard window is open'))
     const id = 'bmcp-' + crypto.randomBytes(8).toString('hex')
     return new Promise((resolve, reject) => {
@@ -176,7 +179,7 @@ app.on('before-quit', (event) => {
 // save the same boards. Opening it again brings the running window forward instead.
 if (!app.requestSingleInstanceLock()) app.quit()
 app.on('second-instance', () => {
-  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+  const win = boardWindows()[0]
   if (!win) return
   if (win.isMinimized()) win.restore()
   win.focus()
@@ -214,7 +217,7 @@ app.whenReady().then(() => {
     app.once('will-quit', () => clearInterval(timer))
   }
   app.on('activate', () => {
-    if (!BrowserWindow.getAllWindows().length) openWindow()
+    if (!boardWindows().length) openWindow()
   })
 })
 app.on('window-all-closed', () => {

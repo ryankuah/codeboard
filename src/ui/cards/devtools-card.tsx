@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Bug } from 'lucide-react'
 import { browserBridge } from '../bridge'
+import { useWebviewSelection } from '../card-selection'
 import { registerCardUI } from '../card-registry'
 import type { CardBodyProps } from '../card-registry'
 
@@ -12,6 +13,7 @@ type ElectronWebviewElement = HTMLWebViewElement & {
 
 function DevToolsCardBody({ card, active, isCanvasDragging }: CardBodyProps) {
   const webviewRef = useRef<ElectronWebviewElement | null>(null)
+  useWebviewSelection(webviewRef)
   const attachedRef = useRef(false)
   const [error, setError] = useState('')
   const useWebview = browserBridge.available()

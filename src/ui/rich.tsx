@@ -1,6 +1,8 @@
 // Read-only renderer for Markdown/HTML replies and reasoning traces: tables, images, video,
 // charts (bar, timeline, flow), sandboxed live widgets, file links, and section references.
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useWidgetLayout } from './widget-cards'
+import { useForkSelection } from './card-selection'
 import { Lexer } from 'marked'
 import { ArrowRight, Code2, ExternalLink, LayoutPanelTop, Maximize2, Play, RefreshCw, X } from 'lucide-react'
 import { ensureHtmlBody, parseVideoUrl, sectionIdFromHref } from '../core/html'
@@ -105,7 +107,7 @@ const ALLOWED_HTML_TAGS = new Set([
   'summary',
 ])
 
-const WIDGET_HOST_PREAMBLE = `<!doctype html><meta charset="utf-8"><style>
+const WIDGET_HOST_PREAMBLE = `<style>
 :root {
   color-scheme: dark;
   --background: #141517; --foreground: #eceef2; --card: #1d1e22; --card-foreground: #eceef2;
@@ -136,7 +138,7 @@ button, input, select { font: inherit; color: inherit; }
     if (e.data.ok) p.resolve(e.data.value);
     else p.reject(new Error(e.data.error || 'Request failed'));
   });
-  window.codeboard = {
+  window.codeboard = { ...window.codeboard,
     peek(targetId, label) { post({ peek: String(targetId || ''), label: label ? String(label) : '' }); },
     fetch(url, opts = {}) {
       const id = ++reqSeq;
@@ -182,6 +184,7 @@ function LiveHtmlWidget({
   const [showCode, setShowCode] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
   const frameRef = useRef<HTMLIFrameElement>(null)
+  const fork = useForkSelection()
   const largeFrameRef = useRef<HTMLIFrameElement>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
 
@@ -191,6 +194,12 @@ function LiveHtmlWidget({
       const largeWin = largeFrameRef.current?.contentWindow
       const win = event.source === inlineWin ? inlineWin : event.source === largeWin ? largeWin : null
       if (!win || !event.data?.codeboard) return
+      if (typeof event.data.forkSelection === 'string') {
+        if (win === largeWin) dialogRef.current?.close()
+        const messageId = frameRef.current?.closest<HTMLElement>('[data-msg-id]')?.dataset.msgId
+        fork?.(event.data.forkSelection, messageId)
+        return
+      }
       if (win === inlineWin && typeof event.data.height === 'number' && event.data.height > 0) {
         setHeight(Math.min(Math.max(event.data.height, 90), 820))
       }
@@ -220,7 +229,7 @@ function LiveHtmlWidget({
     }
     window.addEventListener('message', onMsg)
     return () => window.removeEventListener('message', onMsg)
-  }, [boardId, onOpenSection])
+  }, [boardId, onOpenSection, fork])
 
   useEffect(() => {
     const dlg = dialogRef.current
@@ -244,6 +253,7 @@ function LiveHtmlWidget({
     }
   }, [asset, code, boardId])
   const srcUrl = asset ? resolveAssetUrl(boardId, asset) : inlineUrl
+  const embedded = useWidgetLayout(frameRef, reloadKey)
   const label = title || asset || 'Live widget'
 
   return (
@@ -262,9 +272,9 @@ function LiveHtmlWidget({
               <Code2 size={12} />
             </button>
           )}
-          <button type="button" className="iconbtn" title="Enlarge widget" aria-label={`Enlarge ${label}`} onClick={() => setLarge(true)}>
+          {!embedded && <button type="button" className="iconbtn" title="Enlarge widget" aria-label={`Enlarge ${label}`} onClick={() => setLarge(true)}>
             <Maximize2 size={12} />
-          </button>
+          </button>}
         </div>
       </div>
       {showCode && code && (

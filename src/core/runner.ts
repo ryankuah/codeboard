@@ -1,5 +1,5 @@
 // Runs replies through the native agent runtimes (Claude Agent SDK, Codex app-server, Antigravity ACP).
-// Each thread card is one agent session. Event-driven streaming with one-active-writer-per-project serialization.
+// Each thread card is one agent session. Turns queue within a thread and run independently across threads.
 import {
   cancelReply,
   failReply,
@@ -13,13 +13,18 @@ import {
   updateReplyUsage,
   upsertReplyItem,
 } from './board.ts'
-import { getCardCore } from './cards.ts'
-import { cardAbsPath, isFileBacked, lockableFileOf } from './files.ts'
+import { cardAbsPath, isFileBacked } from './files.ts'
 import type { Connection, ProviderKind, Show, Started } from './connections.ts'
 import type { Board, MessageRef, TraceItem, TurnUsage } from './model.ts'
-import { cardOf, deviceRefOf, isThreadCard, refCardKind, threadPropsOf } from './model.ts'
+import { cardOf, deviceRefOf, isRunning, isThreadCard, newId, refCardKind, threadPropsOf } from './model.ts'
 import type { ResolvedRef } from './prompts.ts'
 import { formatUserTurnMessage, transcript } from './prompts.ts'
+
+function withSkills(message: string, paths?: string[]) {
+  if (!paths?.length) return message
+  return message + '\n\nUse the requested skills for this task. Read and follow each SKILL.md before starting:\n' +
+    paths.map((path) => JSON.stringify(path)).join('\n')
+}
 
 // Streamed reply text arrives as text items (mode 'append_text'); the reply's text is built from them.
 export type AgentEvent =
@@ -88,7 +93,8 @@ export type AgentApi = {
     feedback?: string
   }): Promise<unknown>
   show(a: { thread: string; messages?: number }): Promise<Show>
-  cancel(thread: string): Promise<unknown>
+  steer?(a: { thread: string; runId: string; message: string }): Promise<void>
+  cancel(thread: string, runId?: string): Promise<unknown>
   onEvent?(cb: (event: AgentEvent) => void): () => void
 }
 
@@ -122,31 +128,14 @@ type Active = {
   agentThread: string
   runId?: string
   provider: ProviderKind
-  isWriter: boolean
   lastEventAt: number
   /** An approval or question is waiting for the user. */
   waitingOnUser: boolean
   changedFiles: Set<string>
 }
 
-type PendingWriter = {
-  replyId: string
-  run: () => void
-}
-
-type FileWaiter = {
-  replyId: string
-  paths: string[]
-  run: () => void
-}
-
 export class Runner {
   private active = new Map<string, Active>()
-  private activeWriters = new Map<string, string>()
-  private writeQueue = new Map<string, PendingWriter[]>()
-  /** Binary Office files a running turn references: path (lower-cased) → reply holding it. Other turns wait. */
-  private fileLocks = new Map<string, string>()
-  private fileWaiters: FileWaiter[] = []
   private earlyEvents: AgentEvent[] = []
   private timer?: ReturnType<typeof setInterval>
   private polling = false
@@ -168,41 +157,90 @@ export class Runner {
     this.subscribedAgent = undefined
   }
 
-  send(projectId: string, threadId: string, text: string, quote?: string, refs?: MessageRef[]): void {
+  send(projectId: string, threadId: string, text: string, quote?: string, refs?: MessageRef[], skillPath?: string): void {
     if (!text.trim()) return
     let replyId = ''
     this.host.commit(projectId, (b) => {
-      const r = sendMessage(b, threadId, text, quote, refs)
+      const thread = cardOf(b, threadId)
+      if (!thread || !isThreadCard(thread)) return b
+      const running = threadPropsOf(thread).messages.find((m) => m.status === 'running')
+      if (running) {
+        const entry = { id: newId('q'), text, quote, refs, skillPath }
+        return patchThreadProps(b, threadId, (tp) => ({
+          ...tp, queue: [...(tp.queue ?? []), entry], queueAfter: tp.queue?.length ? tp.queueAfter : running.id,
+        }))
+      }
+      const r = sendMessage(b, threadId, text, quote, refs, undefined, skillPath)
       replyId = r.replyId
       return r.board
     })
-    if (replyId) void this.enqueueStart(projectId, threadId, replyId)
+    if (replyId) void this.start(projectId, threadId, replyId)
+  }
+
+  removeQueued(projectId: string, threadId: string, id: string): void {
+    this.host.commit(projectId, (b) => patchThreadProps(b, threadId, (tp) => ({
+      ...tp, queue: tp.queue?.filter((entry) => entry.id !== id),
+    })))
+  }
+
+  /** Only successful completion advances the queue. Stop and errors leave it available to resume. */
+  resumeQueue(projectId: string, threadId: string, completedId?: string): void {
+    let replyId = ''
+    this.host.commit(projectId, (b) => {
+      const thread = cardOf(b, threadId)
+      const { queue, queueAfter } = threadPropsOf(thread)
+      if (completedId && completedId !== queueAfter) return b
+      const next = queue?.[0]
+      if (!thread || thread.archived || isRunning(thread) || !next) return b
+      const sent = sendMessage(b, threadId, next.text, next.quote, next.refs, undefined, next.skillPath)
+      replyId = sent.replyId
+      return patchThreadProps(sent.board, threadId, (tp) => ({
+        ...tp, queue: tp.queue?.slice(1), queueAfter: tp.queue?.length === 1 ? undefined : replyId,
+      }))
+    })
+    if (replyId) void this.start(projectId, threadId, replyId)
+  }
+
+  async steer(projectId: string, threadId: string, replyId: string, text: string, refs?: MessageRef[], skillPath?: string): Promise<void> {
+    const a = this.active.get(replyId)
+    const board = this.host.board(projectId)
+    const agent = this.host.agent()
+    if (!a?.runId || a.threadId !== threadId || a.projectId !== projectId || !board || !agent?.steer) {
+      throw new Error('The turn is not ready for steering. Queue the message or try again.')
+    }
+    if (refs?.some((r) => r.device)) throw new Error('Queue this message to connect the device on the next turn.')
+    const resolved = await this.resolveRefPaths(projectId, board, refs)
+    if (this.active.get(replyId) !== a) throw new Error('The turn ended. Send this as a new message.')
+    await agent.steer({ thread: a.agentThread, runId: a.runId, message: formatUserTurnMessage({ message: withSkills(text, skillPath ? [skillPath] : undefined), refs: resolved }) })
+    // Preserve the user/reply pair for retry and fork transcripts.
+    this.host.commit(projectId, (b) => patchThreadProps(b, threadId, (tp) => {
+      const i = tp.messages.findIndex((m) => m.id === replyId) - 1
+      const ask = tp.messages[i]
+      if (ask?.role !== 'user') return tp
+      const prefix = ask.text + '\n\n'
+      const extra = refs?.map((r) => r.offset === undefined ? r : { ...r, offset: prefix.length + r.offset }) ?? []
+      const messages = tp.messages.slice()
+      messages[i] = { ...ask, text: prefix + text, skillPaths: skillPath ? [...(ask.skillPaths ?? []), skillPath] : ask.skillPaths, refs: [...(ask.refs ?? []), ...extra] }
+      return { ...tp, messages }
+    }))
   }
 
   /** Start the turn for a reply that's already on the board (a delegated task's first message, a wake). */
   startReply(projectId: string, threadId: string, replyId: string): void {
-    void this.enqueueStart(projectId, threadId, replyId)
+    void this.start(projectId, threadId, replyId)
   }
 
   retry(projectId: string, threadId: string, replyId: string): void {
+    const board = this.host.board(projectId)
+    if (!board || isRunning(cardOf(board, threadId))) return
     this.host.commit(projectId, (b) => retryReply(b, threadId, replyId))
-    void this.enqueueStart(projectId, threadId, replyId)
+    void this.start(projectId, threadId, replyId)
   }
 
   cancel(projectId: string, threadId: string, replyId: string): void {
-    // Remove from write queue if waiting for a sibling writer in the same project.
-    const q = this.writeQueue.get(projectId)
-    if (q) {
-      const nextQ = q.filter((w) => w.replyId !== replyId)
-      if (nextQ.length) this.writeQueue.set(projectId, nextQ)
-      else this.writeQueue.delete(projectId)
-    }
-    this.fileWaiters = this.fileWaiters.filter((w) => w.replyId !== replyId)
     const a = this.active.get(replyId)
     this.active.delete(replyId)
-    if (a?.isWriter) this.releaseWriter(a.projectId, a.replyId)
-    this.releaseFiles(replyId)
-    if (a?.agentThread) void this.host.agent()?.cancel(a.agentThread).catch(() => {})
+    if (a?.agentThread) void this.host.agent()?.cancel(a.agentThread, a.runId).catch(() => {})
     this.host.commit(projectId, (b) => cancelReply(b, threadId, replyId))
   }
 
@@ -230,6 +268,10 @@ export class Runner {
               .filter(Boolean)
               .join(' · ') || 'Answered'
           : 'Responded')
+    if (a) {
+      a.waitingOnUser = false
+      a.lastEventAt = Date.now()
+    }
     const status = response.decision === 'cancel' ? 'cancelled' : 'resolved'
     this.host.commit(projectId, (b) => resolveReplyRequest(b, threadId, replyId, requestId, resolution, status))
     if (a?.agentThread) {
@@ -299,8 +341,6 @@ export class Runner {
     }
     if (ev.type === 'cancelled') {
       this.active.delete(a.replyId)
-      if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
-      this.releaseFiles(a.replyId)
       this.host.commit(a.projectId, (b) => cancelReply(b, a.threadId, a.replyId))
     }
   }
@@ -314,70 +354,6 @@ export class Runner {
       if (entry && ev.threadId === entry.agentThread) this.handleEvent(ev)
       else if (starting) this.earlyEvents.push(ev)
     }
-  }
-
-  private releaseWriter(projectId: string, replyId: string): void {
-    if (this.activeWriters.get(projectId) !== replyId) return
-    this.activeWriters.delete(projectId)
-    const q = this.writeQueue.get(projectId)
-    const next = q?.shift()
-    if (q && !q.length) this.writeQueue.delete(projectId)
-    next?.run()
-  }
-
-  /** Lockable (binary Office) files the user's message for this reply references. */
-  private lockPathsFor(projectId: string, threadId: string, replyId: string): string[] {
-    const board = this.host.board(projectId)
-    const t = board && cardOf(board, threadId)
-    if (!board || !t || !isThreadCard(t)) return []
-    const msgs = threadPropsOf(t).messages
-    const ask = msgs[msgs.findIndex((m) => m.id === replyId) - 1]
-    const codebasePath = this.host.codebasePath(projectId)
-    const paths = (ask?.refs ?? []).flatMap((r) => {
-      if (r.kind === 'drawing') return []
-      const p = lockableFileOf(cardOf(board, r.id), codebasePath, (k) => getCardCore(k))
-      return p ? [p.toLowerCase()] : []
-    })
-    return [...new Set(paths)]
-  }
-
-  /** Free the files a turn held and start any turns that were waiting on them. */
-  private releaseFiles(replyId: string): void {
-    let freed = false
-    for (const [p, holder] of this.fileLocks) {
-      if (holder === replyId) {
-        this.fileLocks.delete(p)
-        freed = true
-      }
-    }
-    if (!freed || !this.fileWaiters.length) return
-    const waiting = this.fileWaiters
-    this.fileWaiters = []
-    for (const w of waiting) w.run()
-  }
-
-  /** Reply waiting for another turn to finish with a file it references (for tests and UI). */
-  isWaitingForFile(replyId: string): boolean {
-    return this.fileWaiters.some((w) => w.replyId === replyId)
-  }
-
-  private async enqueueStart(projectId: string, threadId: string, replyId: string): Promise<void> {
-    // Office files can't be merged: a turn that references one that another running turn is editing waits for it.
-    const paths = this.lockPathsFor(projectId, threadId, replyId)
-    if (paths.some((p) => (this.fileLocks.get(p) ?? replyId) !== replyId)) {
-      this.fileWaiters.push({ replyId, paths, run: () => void this.enqueueStart(projectId, threadId, replyId) })
-      return
-    }
-    for (const p of paths) this.fileLocks.set(p, replyId)
-    const planDir = this.host.codebasePath(projectId) ?? ''
-    const isWriter = Boolean(planDir)
-    if (isWriter && this.activeWriters.has(projectId) && !this.parentWaitsOn(projectId, threadId)) {
-      const q = this.writeQueue.get(projectId) ?? []
-      q.push({ replyId, run: () => void this.start(projectId, threadId, replyId) })
-      this.writeQueue.set(projectId, q)
-      return
-    }
-    await this.start(projectId, threadId, replyId)
   }
 
   private async resolveRefPaths(
@@ -421,14 +397,13 @@ export class Runner {
     const agent = this.host.agent()
     const board = this.host.board(projectId)
     const t = board && cardOf(board, threadId)
-    if (!board || !t || !isThreadCard(t)) return this.releaseFiles(replyId)
+    if (!board || !t || !isThreadCard(t)) return
     const tp = threadPropsOf(t)
     const connection = this.connectionFor(tp)
     const idx = tp.messages.findIndex((m) => m.id === replyId)
     const ask = tp.messages[idx - 1]
-    if (idx < 0 || !ask || ask.role !== 'user') return this.releaseFiles(replyId)
+    if (!ask || ask.role !== 'user' || tp.messages[idx]?.status !== 'running' || this.active.has(replyId)) return
     if (!agent || !connection) {
-      this.releaseFiles(replyId)
       const why = tp.agentConnection
         ? `This thread runs on ${tp.agentConnection.provider}, which has no connection. Add it in Settings, then retry.`
         : 'Add an agent connection first, then retry.'
@@ -438,10 +413,6 @@ export class Runner {
 
     const planDir = this.host.codebasePath(projectId) ?? ''
     const readOnly = !planDir
-    // A task its waiting parent let run alongside it (see parentWaitsOn) doesn't take the parent's writer slot.
-    const isWriter = !readOnly && !this.activeWriters.has(projectId)
-    if (isWriter) this.activeWriters.set(projectId, replyId)
-
     const hasEvents = this.ensureEventSubscription(agent)
     const fresh = !tp.agentThread
     const entry: Active = {
@@ -450,7 +421,6 @@ export class Runner {
       replyId,
       agentThread: '',
       provider: connection.provider,
-      isWriter,
       lastEventAt: Date.now(),
       waitingOnUser: false,
       changedFiles: new Set(),
@@ -463,12 +433,16 @@ export class Runner {
       // Attempt native provider fork on the first turn of a forked thread.
       let forkedSessionId: string | undefined = tp.agentSession
       let legacyForkContext: string | undefined
-      if (fresh && tp.forkOf && !forkedSessionId) {
+      if (fresh && tp.forkOf?.threadId && !forkedSessionId) {
         const parentCard = cardOf(board, tp.forkOf.threadId)
         const parentTp = parentCard && isThreadCard(parentCard) ? threadPropsOf(parentCard) : undefined
         const parentSession = parentTp?.agentSession
         const parentProvider = parentTp?.agentProvider
+        // A user message or unfinished reply has no settled provider boundary. Forking the
+        // latest session here could include later answers that the user didn't select.
+        const source = parentTp?.messages.find((m) => m.id === tp.forkOf?.messageId)
         const canNativeFork =
+          source?.role === 'agent' && !source.status &&
           Boolean(agent.fork && parentSession) && (!parentProvider || parentProvider === connection.provider)
         if (canNativeFork && parentSession) {
           try {
@@ -513,9 +487,9 @@ export class Runner {
       const resolvedRefs = await this.resolveRefPaths(projectId, board, ask.refs)
       if (stopped()) return
       const message = formatUserTurnMessage({
-        message: ask.text,
+        message: withSkills(ask.text, ask.skillPaths),
         refs: resolvedRefs,
-        quote: ask.quote,
+        quote: ask.quote ?? (idx === 1 ? tp.forkOf?.quote : undefined),
         legacyForkContext,
       })
 
@@ -550,7 +524,7 @@ export class Runner {
           })
       // Stopped while the agent was starting: cancel() already released the turn, so stop the agent run too.
       if (stopped()) {
-        void agent.cancel(started.threadId).catch(() => {})
+        void agent.cancel(started.threadId, started.runId).catch(() => {})
         this.replayEarlyEvents()
         return
       }
@@ -570,23 +544,9 @@ export class Runner {
     } catch (e) {
       if (stopped()) return
       this.active.delete(replyId)
-      if (isWriter) this.releaseWriter(projectId, replyId)
-      this.releaseFiles(replyId)
       this.replayEarlyEvents()
       this.host.commit(projectId, (b) => failReply(b, threadId, replyId, e instanceof Error ? e.message : String(e)))
     }
-  }
-
-  /**
-   * A delegate_task "wait" task whose parent holds the project's writer slot: the parent is blocked in the tool call
-   * waiting for it, so queued behind the parent it could never start.
-   */
-  private parentWaitsOn(projectId: string, threadId: string): boolean {
-    const board = this.host.board(projectId)
-    const task = board ? threadPropsOf(cardOf(board, threadId)).task : undefined
-    if (!task || task.mode !== 'wait') return false
-    const writer = this.activeWriters.get(projectId)
-    return Boolean(writer && this.active.get(writer)?.threadId === task.parentId)
   }
 
   /** The connection a thread runs on: its own agent if it has one (a delegated task's target), else the current one. */
@@ -616,7 +576,7 @@ export class Runner {
       for (const a of [...this.active.values()]) {
         if (!a.agentThread || !agent) continue
         if (!a.waitingOnUser && Date.now() - a.lastEventAt > QUIET_TIMEOUT_MS) {
-          void agent.cancel(a.agentThread).catch(() => {})
+          void agent.cancel(a.agentThread, a.runId).catch(() => {})
           this.finish(a, undefined, 'The agent did nothing for 20 minutes, so it was stopped.')
           continue
         }
@@ -626,7 +586,7 @@ export class Runner {
         } catch {
           continue
         }
-        if (!this.active.has(a.replyId)) continue
+        if (this.active.get(a.replyId) !== a) continue
         const th = show.thread
         const mine = a.runId ? th.latestRunId === a.runId : true
         if ((th.status === 'completed' || th.status === 'idle') && mine) {
@@ -636,8 +596,6 @@ export class Runner {
           this.finish(a, undefined, 'The agent run failed.', th.sessionId, a.provider)
         } else if ((th.status === 'interrupted' || th.status === 'cancelled') && mine) {
           this.active.delete(a.replyId)
-          if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
-          this.releaseFiles(a.replyId)
           this.host.commit(a.projectId, (b) => cancelReply(b, a.threadId, a.replyId))
         }
       }
@@ -665,10 +623,8 @@ export class Runner {
       finishedAt?: number
     },
   ) {
-    if (!this.active.has(a.replyId)) return
+    if (this.active.get(a.replyId) !== a) return
     this.active.delete(a.replyId)
-    if (a.isWriter) this.releaseWriter(a.projectId, a.replyId)
-    this.releaseFiles(a.replyId)
     let writtenHtml: { id: string; html: string } | undefined
     this.host.commit(a.projectId, (b) => {
       let next: Board
@@ -688,6 +644,7 @@ export class Runner {
       }
       return next
     })
+    if (!error) this.resumeQueue(a.projectId, a.threadId, a.replyId)
     if (writtenHtml) {
       void this.host.writeElementHtml?.(a.projectId, writtenHtml.id, writtenHtml.html).catch(() => {})
     }

@@ -155,3 +155,53 @@ test('Codex MCP elicitation answers: accept with empty form, persistence choices
   assert.deepEqual(mcpElicitationResponse(required, 'accept'), { action: 'cancel' })
 })
 
+
+test('Codex bridge enables questions, steers the matching turn and interrupts only that run', { timeout: 8000 }, async (t) => {
+  const { createAgentBridge } = require('../electron/agent.cjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeboard-codex-turn-'))
+  const command = path.join(dir, 'codex')
+  const log = path.join(dir, 'requests')
+  fs.writeFileSync(command, `#!${process.execPath}
+    const send = (value) => console.log(JSON.stringify(value))
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      require('node:fs').appendFileSync(${JSON.stringify(log)}, line + '\\n')
+      const { method, id } = JSON.parse(line)
+      if (!method || id === undefined) return
+      if (method === 'thread/start') return send({ id, result: { thread: { id: 'session' } } })
+      if (method === 'turn/start') {
+        send({ id, result: { turn: { id: 'turn' } } })
+        return send({ id: 80, method: 'item/tool/requestUserInput', params: {
+          threadId: 'session', turnId: 'turn', questions: [{ id: 'q', question: 'Which file?' }],
+        } })
+      }
+      send({ id, result: {} })
+    })
+  `, { mode: 0o755 })
+  const question = Promise.withResolvers()
+  const stopped = Promise.withResolvers()
+  const bridge = createAgentBridge({ emitAgentEvent(ev) {
+    if (ev.item?.requestKind === 'question') question.resolve(ev.item)
+    if (ev.type === 'cancelled') stopped.resolve()
+  } })
+  t.after(() => { bridge.close(); fs.rmSync(dir, { recursive: true, force: true }) })
+  const { value } = await bridge.handle('start', { planDir: dir, message: 'start', connection: { provider: 'codex', command } })
+  const { requestId } = await question.promise
+  const run = { thread: value.threadId, runId: value.runId }
+  await bridge.handle('respondRequest', { requestId, answers: { q: 'Resume.pdf' } })
+  assert.equal((await bridge.handle('steer', { ...run, runId: 'stale', message: 'late' })).ok, false)
+  await bridge.handle('cancel', { ...run, runId: 'stale' })
+  assert.equal((await bridge.handle('steer', { ...run, message: 'only summarize' })).ok, true)
+  await bridge.handle('cancel', run)
+  await stopped.promise
+  const requests = () => fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse)
+  for (let i = 0; i < 50 && !requests().some((r) => r.method === 'turn/interrupt'); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  const calls = requests()
+  assert.equal(calls.find((r) => r.method === 'thread/start').params.config['features.default_mode_request_user_input'], true)
+  assert.deepEqual(calls.find((r) => r.id === 80).result.answers.q.answers, ['Resume.pdf'])
+  assert.deepEqual(calls.filter((r) => r.method === 'turn/steer').map((r) => r.params), [
+    { threadId: 'session', expectedTurnId: 'turn', input: [{ type: 'text', text: 'only summarize' }] },
+  ])
+  assert.deepEqual(calls.find((r) => r.method === 'turn/interrupt').params, { threadId: 'session', turnId: 'turn' })
+})

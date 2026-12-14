@@ -136,6 +136,8 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
       onItem,
       onUsage,
       onFileChange,
+      onSteer,
+      onSession,
       signal,
     }) {
       const sdk = await loadClaudeSdk()
@@ -208,14 +210,10 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
         [Symbol.asyncIterator]() {
           return {
             async next() {
-              if (inputQueue.length) {
-                return { value: inputQueue.shift(), done: false }
+              while (!inputEnded && !inputQueue.length) {
+                await new Promise((resolve) => { finishInput = resolve })
               }
-              if (inputEnded) return { value: undefined, done: true }
-              await new Promise((resolve) => {
-                finishInput = resolve
-              })
-              return { value: undefined, done: true }
+              return inputEnded ? { value: undefined, done: true } : { value: inputQueue.shift(), done: false }
             },
             async return() {
               inputEnded = true
@@ -301,7 +299,7 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
             }
             emitItem(item)
             const answer = await waitForUser(requestId, callbackOptions.signal)
-            if (answer.cancelled) {
+            if (answer.cancelled || answer.decision === 'cancel') {
               emitItem({ ...item, status: 'cancelled' })
               return { behavior: 'deny', message: 'User cancelled the question.', toolUseID }
             }
@@ -401,6 +399,15 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
       logger.write('out', { op: 'query', model: cleanModel, effort: cleanEffort, readOnly, resume: Boolean(sessionId), message })
       const q = withoutShadowedWarning(() => sdk.query({ prompt: promptIterable, options }))
 
+      onSteer?.((text) => {
+        if (inputEnded) throw new Error('Claude has finished this turn.')
+        inputQueue.push({
+          type: 'user', uuid: crypto.randomUUID(), session_id: nextSessionId,
+          parent_tool_use_id: null, message: { role: 'user', content: text },
+        })
+        finishInput?.()
+      })
+
       // Iterate Query directly (avoids raw generator return() deadlock noted in ClaudeAdapterV2).
       const directIterable = { [Symbol.asyncIterator]: () => q }
 
@@ -409,7 +416,10 @@ function createClaudeRuntime({ resolveCommand, envForCli }) {
           if (!ev || typeof ev !== 'object') continue
           watchdog.touch()
           logger.write('in', ev)
-          if (typeof ev.session_id === 'string' && ev.session_id) nextSessionId = ev.session_id
+          if (typeof ev.session_id === 'string' && ev.session_id && nextSessionId !== ev.session_id) {
+            nextSessionId = ev.session_id
+            onSession?.(nextSessionId)
+          }
 
           // ── Streaming partial events ──
           if (ev.type === 'stream_event' && !ev.parent_tool_use_id) {

@@ -78,7 +78,7 @@ await record({
     await page.mouse.up()
     await h.wait(600)
     await page.mouse.click(r.x1 - 30, r.y1, { button: 'right' })
-    await page.getByLabel('Fork message').waitFor()
+    await page.locator('.rf-thread-card.is-fork .message-editor:focus').waitFor()
     await h.wait(400)
     await h.type('Can Astro handle a bean subscription, or do I need Next.js?')
     await page.keyboard.press('Enter')

@@ -8,6 +8,8 @@
 // - Dragging any card onto a Thread card inserts a reference chip in its chat composer
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
+import { WidgetLayout, type WidgetSlot } from './widget-cards'
+import { forkHighlightedText } from './card-selection'
 import type { Viewport } from '@xyflow/react'
 import {
   Archive,
@@ -48,7 +50,7 @@ import {
 import { cardRefOf } from './card-ref'
 import { getCardUI, renderCardIcon } from './card-registry'
 import { isTerminalRunning, subscribeTerminals } from './cards/terminal-card'
-import { ForkPrompt } from './chat'
+import { CardQuestionPrompt } from './chat'
 import type { AgentControlProps } from './connections'
 import { dropTargetAt, setDropSelect, showDropHint } from './drop-targets'
 import type { DropTarget } from './drop-targets'
@@ -142,12 +144,15 @@ function springOpener(open: (cardId: string) => void) {
   }
 }
 
+type Embedded = WidgetSlot & { hostId: string }
 type CardPlacement = {
+  embedded?: Embedded
   mode: 'canvas' | 'picked' | 'child-canvas' | 'child-picked' | 'hidden'
   x: number
   y: number
   w: number
   h?: number
+  minH?: number
   zIndex: number
   visible: boolean
 }
@@ -181,7 +186,7 @@ export type CardStageProps = {
   onMovePickedCard(id: string, x: number, y: number): void
   onResizePickedCard(id: string, rect: { x: number; y: number; w: number; h?: number }): void
   onBringPickedToFront(id: string): void
-  onAddComposerRef(threadId: string, ref: MessageRef): void
+  onAddComposerRef(threadId: string, ref: MessageRef, point: { x: number; y: number }): void
   onDragStateChange(dragging: boolean): void
 }
 
@@ -482,11 +487,13 @@ const PanelTabs = memo(function PanelTabs({
 // Placement goes in as plain values (not the placement object): its x/y move through transforms, not renders, so
 // dragging or resizing one card doesn't re-render the others.
 type CardShellProps = {
+  embedded?: Embedded
   board: Board
   card: Card
   codebasePath?: string
   width: number
   height?: number
+  minHeight?: number
   zIndex: number
   visible: boolean
   selected: boolean
@@ -524,6 +531,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
     codebasePath,
     width,
     height,
+    minHeight,
     zIndex,
     visible,
     selected,
@@ -581,7 +589,8 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
     [kind, card.id, childrenCards],
   )
   const runningTerminals = useRunningTerminals(terminalIds)
-  const selfBusy = isRunning(card) || runningTerminals.has(card.id)
+  const activeReply = isThread && threadPropsOf(card).messages.find((m) => m.status === 'running')
+  const selfBusy = activeReply || runningTerminals.has(card.id)
   const childBusy = hasRunningDescendant(board, card.id) || childrenCards.some((k) => runningTerminals.has(k.id))
 
   const setRef = useCallback(
@@ -605,6 +614,10 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
     return () => ro.disconnect()
   }, [card.id, onMeasureHeight])
 
+  const forkSelection = useCallback((quote: string, messageId?: string) => {
+    if (visible && quote.trim()) actions.fork(card.id, messageId, quote, true)
+  }, [actions, card.id, visible])
+
   const submitAsk = (text: string) => {
     if (!ask) return
     const id = actions.addChildCard(card.id, 'thread')
@@ -616,14 +629,10 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
     (forkId: string) => {
       const f = cardOf(board, forkId)
       if (!f) return
-      if (f.parentId) {
-        actions.selectChild(f.parentId, forkId)
-        onSelect(forkId)
-      } else {
-        onOpen(forkId)
-      }
+      if (f.parentId) actions.selectChild(f.parentId, forkId)
+      onOpen(forkId)
     },
-    [board, actions, onSelect, onOpen],
+    [board, actions, onOpen],
   )
 
   return (
@@ -631,10 +640,12 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
       ref={setRef}
       className={`card-stage-item${isPickedUp ? ' is-picked-up' : ''}${isSplitChild ? ' is-split-child' : ''}${!visible ? ' is-hidden-card' : ''}${isDraggingSelf ? ' is-dragging-self' : ''}`}
       data-stage-card={card.id}
+      data-embedded={props.embedded?.hostId}
       style={{
         width,
         ...(height ? { height } : {}),
         zIndex,
+        clipPath: props.embedded ? `inset(${props.embedded.clip.map(v => v + 'px').join(' ')})` : undefined,
         visibility: visible ? 'visible' : 'hidden',
         pointerEvents: visible ? 'auto' : 'none',
       }}
@@ -646,14 +657,16 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
     >
       <div
         className={`rf-card${isThread ? ' rf-thread-card' : ' rf-artifact-card'} kind-${kind}${isFork ? ' is-fork' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}${height ? ' sized' : ''}${hasOpenSplitChild ? ' has-split-child' : ''}${hasOpenSplitChild && splitFlushBottom ? ' split-flush-bottom' : ''}${isSplitChild ? ' split-child-card' : ''}${isPickedUp ? ' picked-up-card' : ''}${dropTargetKind === 'reference' ? ' drop-ref-target' : ''}${dropTargetKind === 'attach' ? ' drop-attach-target' : ''}`}
+        style={minHeight ? { minHeight } : undefined}
         aria-label={isFork ? `Fork: ${card.title}` : `${coreSpec.label}: ${card.title}`}
         data-frame-id={card.id}
+        onContextMenuCapture={(e) => forkHighlightedText(e, forkSelection)}
         data-card-kind={kind}
         data-node-kind={isFork ? 'fork' : isThread ? 'thread' : 'artifact'}
         data-active={active ? 'true' : undefined}
         data-picked-up={isPickedUp ? 'true' : undefined}
       >
-        {(selected || isSplitChild) && (
+        {!props.embedded && (selected || isSplitChild) && (
           <CardResizeHandles
             dirs={isSplitChild ? PANEL_DIRS : ALL_DIRS}
             selected={selected}
@@ -670,10 +683,10 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
             onPointerDown={(e) => {
               if (e.button !== 0 || isLocked) return
               if ((e.target as HTMLElement).closest('button, input, textarea, select, form, .nodrag')) return
-              onStartHeaderDrag(card, e)
+              if (!props.embedded) onStartHeaderDrag(card, e)
             }}
             onDoubleClick={() => {
-              if (!isPickedUp && !isSplitChild) onOpen(card.id)
+              if (!isPickedUp && !isSplitChild) onOpen(props.embedded?.hostId ?? card.id)
             }}
             onContextMenu={(e) => {
               e.preventDefault()
@@ -715,7 +728,19 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                     </>
                   ) : (
                     <>
-                      <Loader2 size={11} className="spin" /> Thinking
+                      <Loader2 size={11} className="spin" />
+                      {activeReply && (
+                        <button
+                          type="button"
+                          className="linkish"
+                          aria-label="Stop working"
+                          // Selecting another thread inserts header actions and moves Stop before pointer-up.
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={() => actions.cancel(card.id, activeReply.id)}
+                        >
+                          Stop
+                        </button>
+                      )}
                     </>
                   )}
                 </span>
@@ -844,7 +869,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
                   title="Zoom to fit"
                   onClick={(e) => {
                     e.stopPropagation()
-                    onOpen(card.id)
+                    onOpen(props.embedded?.hostId ?? card.id)
                   }}
                 >
                   <Maximize2 size={13} />
@@ -904,6 +929,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
             onConsumedInitialRefs={consumeRefs}
             agentControls={agentControls}
             onCodeSaved={() => onToggleCode(card.id, false)}
+            onForkSelection={forkSelection}
             onAsk={(quote, point) => setAsk({ quote, ...point })}
             onOpenFork={onOpenFork}
             actions={actions}
@@ -923,10 +949,7 @@ const CardShell = memo(function CardShell(props: CardShellProps) {
         )}
 
         {ask && (
-          <ForkPrompt
-            title="Ask about this"
-            placeholder="Ask about it… (Enter to open attached thread)"
-            inputLabel="Question"
+          <CardQuestionPrompt
             x={ask.x}
             y={ask.y}
             quote={ask.quote}
@@ -997,7 +1020,8 @@ export function CardStage(props: CardStageProps) {
   const liveCards = useMemo(() => board.cards.filter((c) => !c.archived), [board.cards])
 
   const raiseGroup = useCallback((cardId: string) => {
-    const c = cardOf(boardRef.current, cardId)
+    const owner = cardElsRef.current.get(cardId)?.dataset.embedded
+    const c = cardOf(boardRef.current, owner || cardId)
     if (!c) return
     const rootId = rootOfCard(boardRef.current, c).id
     // Every press inside a card lands here; the group already on top needs no re-render.
@@ -1037,7 +1061,7 @@ export function CardStage(props: CardStageProps) {
   const applyIntent = useCallback(
     (intent: DropIntent, card: Card, at: { x: number; y: number }): boolean => {
       if (!intent) return false
-      if (intent.kind === 'reference') onAddComposerRef(intent.targetId, cardRefOf(card))
+      if (intent.kind === 'reference') onAddComposerRef(intent.targetId, cardRefOf(card), at)
       else if (intent.kind === 'attach') actions.attachCard(card.id, intent.targetId)
       else if (intent.kind === 'tab') {
         if (actions.moveTab) actions.moveTab(card.id, intent.targetId, intent.index)
@@ -1076,6 +1100,20 @@ export function CardStage(props: CardStageProps) {
     return out
   }, [groupZ])
 
+  const [layouts, setLayouts] = useState<Map<HTMLIFrameElement, { hostId: string; slots: WidgetSlot[] }>>(new Map())
+  const ensure = useRef(actions.ensureWidgetChildren)
+  ensure.current = actions.ensureWidgetChildren
+  const updateLayout = useCallback<React.ContextType<typeof WidgetLayout>>((frame, host, slots, children) => {
+    const bound = cardOf(boardRef.current, host)?.props?.widgetCards
+    if (children.some(child => !bound || !Object.hasOwn(bound, child.key))) ensure.current(host, children)
+    setLayouts((old) => {
+      if (!slots.length && !old.has(frame)) return old
+      const next = new Map(old)
+      if (slots.length) next.set(frame, { hostId: host, slots })
+      else next.delete(frame)
+      return next
+    })
+  }, [])
   const placements = useMemo<Record<string, CardPlacement>>(() => {
     const out: Record<string, CardPlacement> = {}
     const rootRect = (c: Card) => {
@@ -1091,6 +1129,27 @@ export function CardStage(props: CardStageProps) {
     }
 
     const byId = new Map(liveCards.map((c) => [c.id, c]))
+    // A slot temporarily places the existing card. Never clone its editor or change its stored canvas position.
+    const embeds = new Map<string, Embedded>()
+    for (const { hostId, slots } of layouts.values()) {
+      const host = byId.get(hostId)
+      if (!host || codeIds.has(hostId)) continue
+      const bindings = host.props?.widgetCards as Record<string, string> | undefined
+      for (const slot of slots) {
+        const id = slot.id || bindings?.[slot.key]
+        const target = id && byId.get(id)
+        if (!target || target.lockedToParent || embeds.has(target.id)) continue
+        if (target.kind === 'html') continue
+        // Follow both panel and embed parents to reject cyclic placements.
+        let ancestor: Card | undefined = host
+        while (ancestor && ancestor.id !== target.id) {
+          ancestor = byId.get(embeds.get(ancestor.id)?.hostId ?? ancestor.parentId ?? '')
+        }
+        if (ancestor) continue
+        if (!slot.id && target.parentId !== hostId) continue
+        embeds.set(target.id, { ...slot, hostId })
+      }
+    }
     const treeZ = (c: Card) => normalizedGroupZ[rootOfCard(board, c).id] ?? 10
     const hidden = (w: number, h = 420): CardPlacement => ({ mode: 'hidden', x: -9999, y: -9999, w, h, zIndex: 1, visible: false })
 
@@ -1104,6 +1163,20 @@ export function CardStage(props: CardStageProps) {
         const r = rootRect(c)
         return (out[c.id] = { mode: 'picked', x: r.x, y: r.y, w: r.w, h: r.h, zIndex: draggingId === c.id ? 95 : r.z, visible: true })
       }
+      const slot = embeds.get(c.id)
+      if (slot) {
+        const pr = place(byId.get(slot.hostId)!, depth + 1)
+        if (pr.embedded) {
+          const [t, r, b, l] = pr.embedded.clip
+          const edges = [t - slot.y, r + slot.x + slot.w - pr.w, b + slot.y + slot.h - (pr.h ?? 0), l - slot.x]
+          slot.clip = slot.clip.map((v, i) => Math.max(v, edges[i]))
+        }
+        return (out[c.id] = {
+          mode: pr.mode === 'picked' || pr.mode === 'child-picked' ? 'child-picked' : 'child-canvas',
+          x: pr.x + slot.x, y: pr.y + slot.y, w: slot.w, h: slot.h,
+          zIndex: pr.zIndex + 1, visible: pr.visible && slot.visible, embedded: slot,
+        })
+      }
       if (!c.parentId) {
         const r = rootRect(c)
         const baseZ = draggingId === c.id ? 90 : r.z + (selectedIds.has(c.id) ? 2 : 0)
@@ -1115,8 +1188,8 @@ export function CardStage(props: CardStageProps) {
       if (!parent) return (out[c.id] = hidden(childW))
       const pr = place(parent, depth + 1)
       const parentH = pr.h ?? measuredHeights[parent.id] ?? 480
-      // Attached panels share their parent's exact height until resized, forming a clean unified split pane.
-      const childH = childLive?.h ?? c.cardH ?? parentH
+      // A short parent must not squeeze a conversation down to a few lines. Let chat grow like a main thread.
+      const childH = childLive?.h ?? c.cardH ?? (c.kind === 'thread' ? undefined : parentH)
       if (!pr.visible || parent.activeChildId !== c.id) return (out[c.id] = hidden(childW, childH))
       const childDrag = dragPos[c.id]
       const picked = pr.mode === 'picked' || pr.mode === 'child-picked'
@@ -1126,13 +1199,14 @@ export function CardStage(props: CardStageProps) {
         y: childDrag ? childDrag.y : pr.y,
         w: childW,
         h: childH,
-        zIndex: draggingId === c.id ? 95 : picked ? pr.zIndex + (pr.mode === 'picked' ? 1 : 0) : treeZ(c) + (selectedIds.has(c.id) ? 2 : 1),
+        minH: childH === undefined ? parentH : undefined,
+        zIndex: draggingId === c.id ? 95 : pr.embedded ? pr.zIndex + 1 : picked ? pr.zIndex + (pr.mode === 'picked' ? 1 : 0) : treeZ(c) + (selectedIds.has(c.id) ? 2 : 1),
         visible: true,
       })
     }
     for (const c of liveCards) place(c)
     return out
-  }, [liveCards, board, pickedUp, liveSize, dragPos, draggingId, measuredHeights, normalizedGroupZ, selectedIds])
+  }, [layouts, codeIds, liveCards, board, pickedUp, liveSize, dragPos, draggingId, measuredHeights, normalizedGroupZ, selectedIds])
 
   const placementsRef = useRef(placements)
   placementsRef.current = placements
@@ -1143,6 +1217,7 @@ export function CardStage(props: CardStageProps) {
       if (!pl || pl.mode !== 'canvas') continue
       // Footprint of the whole open panel chain, for fit-to-view and overlap checks.
       let totalW = pl.w
+      let h = pl.h ?? measuredHeights[c.id] ?? 420
       const seen = new Set([c.id])
       let cur: Card | undefined = c
       while (cur?.activeChildId && !seen.has(cur.activeChildId)) {
@@ -1150,9 +1225,9 @@ export function CardStage(props: CardStageProps) {
         if (!kid || kid.archived || pickedUp[kid.id] || kid.parentId !== cur.id) break
         seen.add(kid.id)
         totalW += placements[kid.id]?.w ?? cardNodeWidth(kid, true)
+        h = Math.max(h, placements[kid.id]?.h ?? measuredHeights[kid.id] ?? 0)
         cur = kid
       }
-      const h = pl.h ?? measuredHeights[c.id] ?? 420
       measuredRef.current[c.id] = { width: totalW, height: h }
     }
   }, [liveCards, placements, board, pickedUp, measuredHeights, measuredRef])
@@ -1308,7 +1383,8 @@ export function CardStage(props: CardStageProps) {
           if (child.parentId) {
             const parent = cardOf(boardRef.current, child.parentId)
             if (parent?.activeChildId !== child.id) actions.selectChild(child.parentId, child.id)
-            handleSelectCard(child.id, false)
+            if (child.kind === 'thread') onOpenCard(child.id)
+            else handleSelectCard(child.id, false)
           }
           return
         }
@@ -1325,7 +1401,7 @@ export function CardStage(props: CardStageProps) {
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
     },
-    [actions, applyIntent, handleSelectCard, onDragStateChange, screenToFlow, showIntent],
+    [actions, applyIntent, handleSelectCard, onOpenCard, onDragStateChange, screenToFlow, showIntent],
   )
 
   // ─── Resize Handles (independent width + height on both main cards & attached panels) ─
@@ -1444,11 +1520,12 @@ export function CardStage(props: CardStageProps) {
         )
       })}
 
+      <WidgetLayout.Provider value={updateLayout}>
       <div className="card-stage">
         {liveCards.map((card) => {
           const pl = placements[card.id]
           const isPicked = Boolean(pickedUp[card.id])
-          const isSplitChild = Boolean(card.parentId) && !isPicked
+          const isSplitChild = Boolean(card.parentId) && !isPicked && !pl.embedded
           const openChild = card.activeChildId ? cardOf(board, card.activeChildId) : undefined
           const openChildPl = openChild && !openChild.archived && !pickedUp[openChild.id] ? placements[openChild.id] : undefined
           const selfH = pl.h ?? measuredHeights[card.id]
@@ -1462,8 +1539,10 @@ export function CardStage(props: CardStageProps) {
               board={board}
               card={card}
               codebasePath={codebasePath}
+              embedded={pl.embedded}
               width={pl.w}
               height={pl.h}
+              minHeight={pl.minH}
               zIndex={pl.zIndex}
               visible={pl.visible}
               selected={selectedIds.has(card.id)}
@@ -1496,6 +1575,8 @@ export function CardStage(props: CardStageProps) {
           )
         })}
       </div>
+
+      </WidgetLayout.Provider>
 
       {childGhost &&
         createPortal(

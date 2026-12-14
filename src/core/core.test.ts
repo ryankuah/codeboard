@@ -10,6 +10,7 @@ import {
   convertForkToDoc,
   createCardFromChatDrop,
   createThreadSubcard,
+  ensureWidgetChildren,
   finishReplyDetailed,
   forkThread,
   moveCard,
@@ -129,6 +130,30 @@ test('forks attach as subcards of the parent thread and become normal standalone
   assert.equal(promoted.cardW, NODE_FORK_W)
   assert.equal(rootCards(b).length, 2)
   assert.equal(cardOf(b, id)!.activeChildId, undefined)
+})
+
+test('card selection forks persist the literal passage without a message or provider session', () => {
+  const widget = addCard(emptyBoard('p'), { kind: 'html', title: 'Chart', x: 0, y: 0 })
+  const quote = '**literal** <example>\n' + 'abc'.repeat(600)
+  const result = forkThread(widget.board, widget.id, undefined, quote)
+  const board = normalizeBoard(JSON.parse(JSON.stringify(result.board)), 'p')
+  const child = cardOf(board, result.id!)!
+  assert.equal(cardOf(board, widget.id)?.activeChildId, child.id)
+  assert.equal(child.parentId, widget.id)
+  assert.match(child.title, /^\*\*literal\*\* <example>/)
+  assert.deepEqual(threadPropsOf(child), { messages: [], forkOf: { cardId: widget.id, quote, plainText: true } })
+  assert.equal(forkThread(board, widget.id, undefined, '   ').board, board)
+  assert.equal(forkThread(board, widget.id, 'wrong-message', 'text').board, board)
+})
+
+test('forking selected user text stops the transcript before the answer', () => {
+  const t = addThread(emptyBoard('p'), { x: 0, y: 0 })
+  const b = chat(t.board, t.id, 'Original question', 'Later answer')
+  const user = threadPropsOf(cardOf(b, t.id)).messages[0]
+  const fork = forkThread(b, t.id, user.id, 'Original', 123, true)
+  const props = threadPropsOf(cardOf(fork.board, fork.id!))
+  assert.equal(props.forkOf?.messageId, user.id)
+  assert.equal(props.context, 'User: Original question')
 })
 
 test('dragging a reply block out of chat creates a standalone doc or html/chart card, not a fork', () => {
@@ -772,4 +797,20 @@ test('delegated tasks: a linked child thread on its own agent; settled tasks wak
   b = markTaskCancelled(r3.board, r3.id, 61)
   assert.equal(taskStateOf(b.cards.find((c) => c.id === r3.id)!).status, 'cancelled')
   assert.ok(!pendingWakes(b).some((w) => w.tasks.some((c) => c.id === r3.id)))
+})
+
+test('widget keys survive reload, preserve side panels and respect removal of an embedded card', () => {
+  const widget = addCard(emptyBoard('p'), { kind: 'html', title: 'Host', x: 20, y: 40 })
+  const earlier = addThread(widget.board, { parentId: widget.id })
+  const chatSlot = { key: 'chat', title: 'Discuss', kind: 'thread' as const, body: '' }
+  const docSlot = { key: 'notes', title: 'Notes', kind: 'doc' as const, body: 'Initial notes' }
+  const created = ensureWidgetChildren(earlier.board, widget.id, [docSlot, chatSlot, chatSlot])
+  assert.equal(cardOf(created, widget.id)?.activeChildId, earlier.id)
+  assert.equal(childrenOf(created, widget.id).length, 3)
+  const { notes, chat: thread } = cardOf(created, widget.id)?.props?.widgetCards as Record<string, string>
+  const loaded = normalizeBoard(JSON.parse(JSON.stringify(chat(created, thread, 'Hello', 'Hi'))), 'p')
+  assert.equal(ensureWidgetChildren(loaded, widget.id, [chatSlot, { ...docSlot, body: 'Replacement' }]), loaded)
+  assert.equal(threadPropsOf(cardOf(loaded, thread)).messages.length, 2)
+  const removed = removeCard(loaded, notes)
+  assert.equal(ensureWidgetChildren(removed, widget.id, [docSlot]), removed)
 })

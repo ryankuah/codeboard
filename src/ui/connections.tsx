@@ -164,7 +164,6 @@ export function ComposerAgentControls({
   const [tab, setTab] = useState<string>(() => active?.id ?? 'favorites')
   const [query, setQuery] = useState('')
   const [favorites, setFavorites] = useState<string[]>(loadFavorites)
-  const [panelPos, setPanelPos] = useState<{ left: number; bottom?: number; top?: number; width: number }>({ left: 16, bottom: 64, width: 576 })
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -190,26 +189,34 @@ export function ComposerAgentControls({
     })
   }, [])
 
-  const updatePosition = useCallback(() => {
-    const btn = triggerRef.current
-    if (!btn) return
-    const rect = btn.getBoundingClientRect()
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    const width = Math.min(610, vw - 24)
-    const left = Math.max(12, Math.min(rect.right - width, vw - width - 12))
-    const spaceAbove = rect.top - 12
-    if (spaceAbove >= 250 || spaceAbove >= vh - rect.bottom) {
-      setPanelPos({ left, bottom: vh - rect.top + 8, width })
-    } else {
-      setPanelPos({ left, top: rect.bottom + 8, width })
-    }
-  }, [])
-
   useLayoutEffect(() => {
-    if (!open) return
-    updatePosition()
-  }, [open, updatePosition])
+    const trigger = triggerRef.current
+    const panel = panelRef.current
+    if (!open || !trigger || !panel) return
+
+    // Board pan, zoom and streaming replies can move the trigger without a resize or scroll event.
+    let frame = 0
+    const place = () => {
+      const rect = trigger.getBoundingClientRect()
+      const margin = 12
+      const gap = 8
+      const width = Math.min(610, window.innerWidth - 2 * margin)
+      const left = Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin))
+      const above = rect.top - gap
+      const below = window.innerHeight - rect.bottom - gap
+      const up = above >= below
+      const available = Math.min(Math.max(above, below) - margin, window.innerHeight - 2 * margin)
+      const offset = window.innerHeight - available - margin
+      panel.style.width = width + 'px'
+      panel.style.left = left + 'px'
+      panel.style.top = up ? 'auto' : offset + 'px'
+      panel.style.bottom = up ? offset + 'px' : 'auto'
+      panel.style.maxHeight = available + 'px'
+      frame = requestAnimationFrame(place)
+    }
+    place()
+    return () => cancelAnimationFrame(frame)
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -290,18 +297,13 @@ export function ComposerAgentControls({
         }
       }
     }
-    const onReflow = () => updatePosition()
     window.addEventListener('mousedown', onPointerDown)
     window.addEventListener('keydown', onKeyDown, true)
-    window.addEventListener('resize', onReflow)
-    window.addEventListener('scroll', onReflow, true)
     return () => {
       window.removeEventListener('mousedown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown, true)
-      window.removeEventListener('resize', onReflow)
-      window.removeEventListener('scroll', onReflow, true)
     }
-  }, [open, visibleEntries, selectModel, updatePosition])
+  }, [open, visibleEntries, selectModel])
 
   if (!active) {
     return (
@@ -357,11 +359,6 @@ export function ComposerAgentControls({
             className="model-panel nodrag nowheel"
             role="dialog"
             aria-label="Model selector"
-            style={{
-              left: panelPos.left,
-              width: panelPos.width,
-              ...(panelPos.bottom !== undefined ? { bottom: panelPos.bottom } : { top: panelPos.top }),
-            }}
             onKeyDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
@@ -482,7 +479,11 @@ export function ComposerAgentControls({
                         role="radio"
                         aria-checked={isOn}
                         className={`model-thinking-opt${isOn ? ' on' : ''}`}
-                        onClick={() => onEffortChange(inspectedConn.id, opt.id)}
+                        onClick={() => {
+                          onEffortChange(inspectedConn.id, opt.id)
+                          setOpen(false)
+                          triggerRef.current?.focus({ preventScroll: true })
+                        }}
                       >
                         <span>{label}</span>
                         {isOn && <Check size={14} className="model-thinking-check" />}

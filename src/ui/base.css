@@ -765,22 +765,6 @@ form textarea {
 .composer:focus-within {
   border-color: #896b54;
 }
-.composer textarea {
-  flex: 1;
-  min-width: 0;
-  resize: none;
-  background: transparent;
-  border: 0;
-  outline: none !important;
-  font-size: 14px;
-  line-height: 1.45;
-  padding: 3px 0;
-  max-height: 140px;
-  field-sizing: content;
-}
-.composer textarea::placeholder {
-  color: #a6acb9;
-}
 .send {
   display: grid;
   place-items: center;

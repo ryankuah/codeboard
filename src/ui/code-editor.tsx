@@ -1,5 +1,6 @@
 // Code and other text files, edited with CodeMirror 6. The language comes from the file extension.
 import React, { useEffect, useRef } from 'react'
+import { useSelectionMenu } from './card-selection'
 import { Compartment, EditorState } from '@codemirror/state'
 import type { Extension } from '@codemirror/state'
 import { drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view'
@@ -118,7 +119,9 @@ export function CodeEditor({
   editable,
   label,
   onChange,
+  insertRef,
 }: {
+  insertRef?: React.MutableRefObject<((text: string) => void) | null>
   /** The file's text. Shown on mount, and again whenever `version` changes (the file was reloaded from disk). */
   value: string
   version: number
@@ -171,7 +174,12 @@ export function CodeEditor({
       }),
     })
     viewRef.current = view
+    if (insertRef) insertRef.current = (text) => {
+      view.dispatch(view.state.replaceSelection(text))
+      view.focus()
+    }
     return () => {
+      if (insertRef) insertRef.current = null
       view.destroy()
       viewRef.current = null
     }
@@ -205,5 +213,11 @@ export function CodeEditor({
     }
   }, [version, value])
 
-  return <div ref={host} className="code-file-editor nokey" />
+  const selectionMenu = useSelectionMenu((target) => {
+    const view = viewRef.current
+    if (!view || !target.closest('.cm-content')) return
+    const pos = view.state.selection
+    return pos.ranges.map(r => view.state.sliceDoc(r.from, r.to)).join('\n')
+  })
+  return <div ref={host} className="code-file-editor nokey" onContextMenuCapture={selectionMenu} />
 }
